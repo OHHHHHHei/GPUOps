@@ -73,14 +73,29 @@ def test_submitted_fallback_is_labelled_and_expires():
     assert job_estimate(summary, NOW + timedelta(hours=4))["end_at"] is None
 
 
-def test_recognized_structured_progress_without_eta_blocks_submitted_fallback():
+def test_submitted_job_eta_keeps_the_reported_phase_progress():
     summary = JobSummary.from_record(managed_running_job())
     structured = {
         "format": "gpuops_progress",
+        "source_kind": "logs",
+        "scope": "phase",
+        "label": "未知",
         "end_at": None,
+        "progress": {"phase": "validation", "current": 3, "total": None},
         "reason": "当前阶段总量未知，无法估计完成时间",
     }
-    assert job_estimate(summary, NOW, structured) == structured
+    result = job_estimate(summary, NOW, structured)
+    assert result["source_kind"] == "submitted"
+    assert result["scope"] == "job"
+    assert result["end_at"] == "2026-09-19T13:00:00+00:00"
+    assert result["label"] == "提交时估计"
+    assert result["format"] == structured["format"]
+    assert result["progress"] == structured["progress"]
+    assert result["reason"] == structured["reason"]
+
+    without_duration = summary.model_copy(update={"expected_duration": None})
+    assert job_estimate(without_duration, NOW, structured) == structured
+    assert job_estimate(summary, NOW + timedelta(hours=4), structured) == structured
 
 
 @pytest.mark.parametrize(

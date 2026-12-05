@@ -48,9 +48,9 @@ GPU Ops needs at least two consistent reports whose `current` and
 `elapsed_seconds` both strictly increase to measure recent speed. Samples remain
 consistent while `phase` and `total` stay the same and the counter and monotonic
 clock do not regress. A phase change, total change, counter reset, or elapsed-time
-reset starts a new measurement; samples from the previous sequence are not mixed
-into its ETA. The report timestamp anchors the ETA, so unrelated log writes and
-file modification-time changes do not move it.
+reset starts a new measurement. A repeated count updates the last observation.
+GPUOps measures the full interval between advances and anchors the ETA to the
+report where the counter last advanced.
 
 The phase name controls the displayed scope:
 
@@ -64,6 +64,12 @@ for a later phase. A record with `total: null`, no measured advance, inconsisten
 samples, or no report for more than ten minutes has unknown ETA. If the amount
 of work cannot be known, report `null`; do not manufacture a total just to
 display an estimate.
+
+For a running GPUOps job, the dashboard uses the log ETA when available. If
+the logs cannot predict an end time, it uses the actual start time plus the
+optional `schedule.expected_duration` while that estimate is still in the
+future. The dashboard labels this as a submission estimate for the whole job
+and keeps the phase and counter from the logs, including a completed phase.
 
 Structured records are evidence, not scheduling promises. They do not change
 queue state, reserve a GPU, set a time limit, or replace

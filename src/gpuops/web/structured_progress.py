@@ -156,11 +156,14 @@ def estimate(
             break
         series.append(previous)
     series.reverse()
-    deltas = [
-        (b["elapsed_seconds"] - a["elapsed_seconds"]) / (b["current"] - a["current"])
-        for a, b in zip(series, series[1:], strict=False)
-        if b["current"] > a["current"] and b["elapsed_seconds"] > a["elapsed_seconds"]
-    ]
+    deltas = []
+    last_change = series[0]
+    for record in series[1:]:
+        if record["current"] > last_change["current"]:
+            elapsed = record["elapsed_seconds"] - last_change["elapsed_seconds"]
+            if elapsed > 0:
+                deltas.append(elapsed / (record["current"] - last_change["current"]))
+            last_change = record
     if not deltas:
         return _unknown(
             "结构化进度样本不足，至少需要两次递增报告",
@@ -170,7 +173,9 @@ def estimate(
         )
     seconds = statistics.median(deltas[-5:])
     try:
-        end = latest["timestamp"] + (latest["total"] - latest["current"]) * seconds
+        # Repeated counters refresh observation time without restarting the unit
+        # interval or moving the completion time anchored to the last advance.
+        end = last_change["timestamp"] + (latest["total"] - latest["current"]) * seconds
     except OverflowError:
         end = math.inf
     end_at = _iso(end) if math.isfinite(end) else None

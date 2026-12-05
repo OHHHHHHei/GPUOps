@@ -577,7 +577,7 @@ h4 {
 .gpu-table th:nth-child(10),
 .gpu-table td:nth-child(10) { width: 96px; }
 .gpu-table th:nth-child(11),
-.gpu-table td:nth-child(11) { width: 112px; }
+.gpu-table td:nth-child(11) { width: 176px; }
 
 .gpu-row:hover td,
 .queue-row:hover td {
@@ -1138,6 +1138,8 @@ h4 {
   .gpu-table .command-cell { order: 2; }
   .gpu-table .duration-cell,
   .gpu-table .eta-cell { order: 3; }
+
+  .gpu-table .eta-cell { grid-column: span 2; }
 
   .gpu-table .command-cell {
     overflow-wrap: anywhere;

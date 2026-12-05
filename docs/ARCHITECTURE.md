@@ -320,12 +320,12 @@ supervisors continue, and a restarted worker reconciles their receipts/results.
 ## ETA Contract
 
 - Managed job details reuse the already-requested bounded console logs and the
-  GPU overview's progress parser. Supported log progress takes precedence;
-  phase estimates explicitly remain phase estimates.
-- When no structured record is recognized, a running job can fall back to
-  `started_at + expected_duration`, labelled as a submission-time estimate with
-  low confidence. Past estimates are unknown. A recognized structured record
-  with unknown ETA blocks this fallback.
+  GPU overview's progress parser. A usable log ETA takes precedence and keeps
+  its training or phase scope.
+- When logs cannot estimate an end time, a running job can use
+  `started_at + expected_duration` if it is still in the future. The dashboard
+  labels this as a low-confidence submission estimate for the whole job and
+  displays any reported phase progress alongside it.
 - Queue rows reuse log samples from visited running jobs for at most 60 seconds,
   with a bounded in-memory cache. Queue reads never fetch logs for every job.
 - Waiting jobs have no predicted start/end: GPU availability, start windows,
@@ -361,7 +361,8 @@ Worker deployment is needed.
 completed-epoch timings, per-epoch duration summaries, timestamped step counts,
 or tqdm-style progress bars with speeds when no structured prefix is present.
 A recognized but invalid, stale, complete, or insufficient structured record
-stays unknown and blocks a misleading plain-log or submitted-duration fallback.
+leaves the log ETA unknown. Repeated counts update the observation time. The
+last counter advance anchors the structured ETA.
 Progress without whole-training evidence is labelled as a stage estimate.
 Explicit record or log-line timestamps anchor observations; safe untimestamped
 plain-log progress uses the log modification time, never the polling time. Old-run

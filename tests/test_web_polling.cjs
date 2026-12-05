@@ -25,6 +25,7 @@ class Element {
     this.parent = null;
   }
   setAttribute() {}
+  focus(options) { this.focusOptions = options; }
   addEventListener() {}
   querySelector(selector) {
     for (const child of this.children) {
@@ -916,9 +917,18 @@ test("managed job ETA displays source, phase and waiting states consistently", a
   assert.ok(definitions.children.some((line) => line.children[0].textContent === "阶段预计结束"));
   assert.ok(definitions.children.some((line) => line.children[1].textContent === "日志进度"));
   assert.match(app.context.formatJobEta(current), /^阶段约 /);
-  current.eta.source_kind = "submitted";
-  current.eta.scope = "job";
+  Object.assign(current.eta, {
+    source_kind: "submitted", scope: "job", format: "gpuops_progress",
+    progress: { phase: "validation", current: 12, total: 12 },
+  });
   assert.match(app.context.formatJobEta(current), /^提交时估计 /);
+  const fields = Object.fromEntries(app.context.jobDetailLines(current));
+  assert.equal(fields["估计来源"], "提交时长");
+  assert.match(fields["预计结束"], /^提交时估计 /);
+  assert.equal(fields["阶段进度"], "validation · 12/12（阶段已完成）");
+  const queueEta = app.context.queueRow(current, "active").children.at(-1);
+  assert.equal(queueEta.textContent, fields["预计结束"]);
+  assert.ok(queueEta.title.includes(fields["阶段进度"]));
   current.raw_state = "queued";
   assert.equal(app.context.formatJobEta(current), "等待调度");
   current.raw_state = "cancel_requested";
@@ -968,6 +978,24 @@ test("cards show managed jobs, their mode and the shared budget", async () => {
   assert.match(overview, /2\/2 · 余 1\.3G/);
   assert.match(overview, /7 · 10\.0G/);
   assert.match(texts(app.element("queue-body")), /共享 · 每卡 11,500 MiB/);
+});
+
+test("an idle GPU shows its job reservation until the worker releases it", async () => {
+  const app = await dashboard();
+  const show = (jobs) => {
+    app.context.renderSnapshot({
+      summary: { idle: 1 },
+      servers: [server("xmu11", { gpus: [
+        { index: 4, status: "idle", processes: [], capacity: { jobs } },
+      ] })],
+    });
+    return app.element("server-list").querySelector(".gpu-row");
+  };
+
+  const reserved = show([{ run_id: "precheck", exclusive: true, memory_mib: 22000 }]);
+  assert.equal(reserved.querySelector(".status-idle").textContent, "空闲");
+  assert.match(texts(reserved.querySelector(".capacity-cell")), /独占预留 21\.5G · precheck/);
+  assert.equal(show([]).querySelector(".capacity-cell").textContent, "-");
 });
 
 test("job details list the other jobs sharing each card", async () => {
@@ -1065,4 +1093,21 @@ test("refreshing one server keeps the other GPU table's sideways scroll", async 
   await app.poll();
   assert.equal(scroller("gpu01").scrollLeft, 260);
   assert.ok(!scroller("gpu02").scrollLeft);
+});
+
+test("a queue refresh keeps the focused row without scrolling the page", async () => {
+  const app = await dashboard();
+  const queue = (end) => ({
+    items: ["run-a", "run-b"].map((id) => queueItem(id, {
+      state: "running", raw_state: "running", estimated_end: end,
+    })),
+    servers: [],
+  });
+  app.context.renderQueue(queue("2026-09-20T12:00:00Z"));
+  app.context.document.activeElement = { closest: () => ({ dataset: { jobId: "run-b" } }) };
+  app.context.renderQueue(queue("2026-09-20T12:05:00Z"));
+
+  const rows = app.element("queue-body").children;
+  assert.equal(rows[0].focusOptions, undefined);
+  assert.equal(JSON.stringify(rows[1].focusOptions), JSON.stringify({ preventScroll: true }));
 });

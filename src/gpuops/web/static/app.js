@@ -262,11 +262,10 @@ function renderProcesses(gpu) {
 
 function formatProcessEta(process) {
   const eta = process.eta;
-  const progress = structuredProgress(eta);
-  if (progress && progress.total !== null && progress.current === progress.total) {
-    return "阶段已完成";
+  if (!eta?.end_at || new Date(eta.end_at).getTime() <= Date.now()) {
+    const progress = structuredProgress(eta);
+    return progress && progress.current === progress.total ? "阶段已完成" : "-";
   }
-  if (!eta?.end_at || new Date(eta.end_at).getTime() <= Date.now()) return "-";
   const prefix = eta.source_kind === "submitted" ? "提交时估计 "
     : eta.scope === "phase" ? "阶段约 " : "约 ";
   return prefix + formatDate(eta.end_at).slice(0, -3);
@@ -288,8 +287,9 @@ function formatStructuredProgress(eta) {
   const progress = structuredProgress(eta);
   if (!progress) return null;
   if (progress.total === null) return `${progress.phase} · ${progress.current}/总量未知`;
-  const percent = Math.floor((progress.current / progress.total) * 100);
-  return `${progress.phase} · ${progress.current}/${progress.total}（${percent}%）`;
+  const detail = progress.current === progress.total
+    ? "阶段已完成" : `${Math.floor((progress.current / progress.total) * 100)}%`;
+  return `${progress.phase} · ${progress.current}/${progress.total}（${detail}）`;
 }
 
 function processEtaDetails(process) {
@@ -313,15 +313,16 @@ function processStack(processes, valueFor, titleFor) {
   return stack;
 }
 
-function renderCapacity(capacity) {
+function renderCapacity({ capacity, status }) {
   if (!capacity?.jobs?.length) return "-";
   const stack = element("div", "process-stack");
   // Compact GiB so the card fits the screen; the tooltip keeps the exact MiB.
   const gb = (mib) => (Number.isFinite(mib) ? `${(mib / 1024).toFixed(1)}G` : "?");
   capacity.jobs.forEach((job) => {
     const mode = job.exclusive ? "独占" : "共享";
-    const line = element("span", "process-line", `${mode} ${gb(job.memory_mib)} · ${job.run_id}`);
-    line.title = `${job.run_id}：${mode}，每卡申请 ${formatMiB(job.memory_mib)}`;
+    const label = status === "idle" ? `${mode}预留` : mode;
+    const line = element("span", "process-line", `${label} ${gb(job.memory_mib)} · ${job.run_id}`);
+    line.title = `${job.run_id}：${mode}，每卡预留 ${formatMiB(job.memory_mib)}`;
     stack.appendChild(line);
   });
   if (capacity.jobs.every((job) => !job.exclusive)) {
@@ -343,7 +344,7 @@ function renderGpuRow(gpu) {
   const row = element("tr", `gpu-row gpu-${gpu.status}`);
   const process = renderProcesses(gpu);
   row.appendChild(valueCell("GPU", String(gpu.index), "gpu-index"));
-  row.appendChild(valueCell("状态", statusPill(gpu.status)));
+  row.appendChild(valueCell("实测状态", statusPill(gpu.status)));
   const utilization = gpu.utilization_percent;
   row.appendChild(valueCell("利用率", Number.isFinite(utilization)
     ? meter(`${utilization}%`, utilization / 100) : "-", "numeric"));
@@ -353,7 +354,7 @@ function renderGpuRow(gpu) {
       ? gpu.memory_used_mib / gpu.memory_total_mib : NaN,
     { warnAt: 0.9 },
   ), "numeric memory-cell"));
-  row.appendChild(valueCell("作业", renderCapacity(gpu.capacity), "capacity-cell"));
+  row.appendChild(valueCell("作业预留", renderCapacity(gpu), "capacity-cell"));
   const hot = Number.isFinite(gpu.temperature_c) && gpu.temperature_c >= 80;
   row.appendChild(valueCell("温度", Number.isFinite(gpu.temperature_c)
     ? `${gpu.temperature_c}°C` : "-", `numeric${hot ? " is-hot" : ""}`));
@@ -409,9 +410,9 @@ function renderServer(server) {
   const table = element("table", "data-table gpu-table");
   const head = document.createElement("thead");
   const headRow = document.createElement("tr");
-  ["GPU", "状态", "利用率", "显存", "作业", "温度", "用户", "PID", "命令", "运行", "预计结束"]
+  ["GPU", "实测状态", "利用率", "显存", "作业预留", "温度", "用户", "PID", "命令", "运行", "预计结束"]
     .forEach((label) => headRow.appendChild(element("th", "", label)));
-  headRow.children[4].title = "GPUOps 托管作业：模式、每卡申请显存；共享卡显示占用槽位和剩余预算";
+  headRow.children[4].title = "多卡作业在整项作业结束后统一释放预留。共享卡另显示作业数和剩余显存预算。";
   headRow.children[7].title = "进程 PID 与其显存占用";
   headRow.children[10].title = "根据可读日志粗估，约每 30 秒更新；后续任务可能继续占用 GPU。悬停时间查看依据";
   head.appendChild(headRow);
@@ -512,7 +513,8 @@ function queueRow(item, queueMode) {
     row.appendChild(valueCell("开始", item.estimated_start
       ? formatDate(item.estimated_start) : "等待调度"));
     const end = valueCell("预计结束", formatJobEta(item));
-    end.title = processEtaDetails(item);
+    const progress = item.eta?.source_kind === "submitted" && formatStructuredProgress(item.eta);
+    end.title = [processEtaDetails(item), progress].filter(Boolean).join("\n");
     row.appendChild(end);
   }
 
@@ -574,7 +576,9 @@ function renderQueuePage(queue, mode) {
   }
   const rows = items.map((item) => queueRow(item, mode));
   body.replaceChildren(...rows);
-  rows.find((row) => row.dataset.jobId === focusedJob)?.focus();
+  // A plain focus() scrolls the row into view and would yank the page back up
+  // on every poll while the reader is further down.
+  rows.find((row) => row.dataset.jobId === focusedJob)?.focus({ preventScroll: true });
 }
 
 function renderQueue(queue) {
@@ -766,9 +770,10 @@ function jobDetailLines(job) {
   if (!job.finished_at && job.eta) {
     const progress = formatStructuredProgress(job.eta);
     if (progress) lines.push(["阶段进度", progress]);
-    const source = job.eta.format === "gpuops_progress"
-      ? "GPUOps 结构化日志"
-      : { logs: "日志进度", submitted: "提交时长" }[job.eta.source_kind];
+    const source = {
+      submitted: "提交时长",
+      logs: job.eta.format === "gpuops_progress" ? "GPUOps 结构化日志" : "日志进度",
+    }[job.eta.source_kind];
     if (source) lines.push(["估计来源", source]);
     lines.push(["估计依据", processEtaDetails(job), "wrap-anywhere"]);
   }

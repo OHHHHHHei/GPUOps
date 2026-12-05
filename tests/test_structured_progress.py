@@ -90,6 +90,46 @@ def test_polling_and_unrelated_file_updates_do_not_move_structured_eta():
     assert first["end_at"] == later["end_at"]
 
 
+def test_repeated_counter_does_not_restart_unit_timing():
+    content = "\n".join(
+        [
+            line(current=10, total=20, elapsed_seconds=0, timestamp=NOW - 60),
+            line(current=10, total=20, elapsed_seconds=50, timestamp=NOW - 10),
+            line(current=11, total=20, elapsed_seconds=60, timestamp=NOW),
+        ]
+    )
+    result = predict(content)
+    assert "60.00 秒/单位" in result["basis"]
+    assert result["end_at"] == datetime.fromtimestamp(NOW + 540, timezone.utc).isoformat()
+
+
+def test_repeated_counter_refreshes_observation_without_resetting_eta():
+    content = "\n".join(
+        [
+            line(current=10, elapsed_seconds=0, timestamp=NOW - 760),
+            line(current=11, elapsed_seconds=60, timestamp=NOW - 700),
+        ]
+    )
+    first = predict(content, now=NOW - 700)
+    repeated = predict(content + "\n" + line(current=11, elapsed_seconds=760, timestamp=NOW))
+    assert first["end_at"] == datetime.fromtimestamp(NOW + 4640, timezone.utc).isoformat()
+    assert repeated["end_at"] == first["end_at"]
+    assert repeated["observed_at"] == datetime.fromtimestamp(NOW, timezone.utc).isoformat()
+
+
+def test_repeated_counter_does_not_revive_expired_eta():
+    content = "\n".join(
+        [
+            line(current=10, total=20, elapsed_seconds=0, timestamp=NOW - 30),
+            line(current=11, total=20, elapsed_seconds=10, timestamp=NOW - 20),
+            line(current=11, total=20, elapsed_seconds=30, timestamp=NOW),
+        ]
+    )
+    result = predict(content, now=NOW + 80)
+    assert result["end_at"] is None
+    assert "已超过结构化进度推算时间" in result["reason"]
+
+
 @pytest.mark.parametrize(
     "boundary",
     [
@@ -97,6 +137,7 @@ def test_polling_and_unrelated_file_updates_do_not_move_structured_eta():
         line(current=1, total=200, elapsed_seconds=1, timestamp=NOW - 20),
         line(current=1, elapsed_seconds=1, timestamp=NOW - 20),
         line(current=30, elapsed_seconds=1, timestamp=NOW - 20),
+        line(current=30, elapsed_seconds=30, timestamp=NOW - 35),
     ],
 )
 def test_phase_total_and_elapsed_or_counter_resets_start_a_new_series(boundary):

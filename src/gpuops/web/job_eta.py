@@ -45,17 +45,20 @@ def job_estimate(record: JobSummary, now: datetime, log_eta: dict | None = None)
             JobStatus.CANCEL_REQUESTED: "正在取消，等待进程退出",
         }[record.status]
         return unknown(reason)
-    if log_eta and (log_eta.get("end_at") or log_eta.get("format") == "gpuops_progress"):
+    log_eta = log_eta or {}
+    if log_eta.get("end_at"):
         return log_eta
     if record.started_at and record.expected_duration:
         end = record.started_at + record.expected_duration
         if end > now:
             return {
+                **log_eta,
+                "label": "提交时估计",
                 "end_at": end.isoformat(),
                 "source_kind": "submitted",
                 "scope": "job",
                 "confidence": "low",
                 "basis": "实际启动时间 + 提交时填写的预计时长",
-                "reason": "提交时估计，尚无可用的日志估时",
+                "reason": log_eta.get("reason") or "尚无可用的日志估时",
             }
     return log_eta or unknown("暂无足够的日志进度，提交时长也未提供有效估计")

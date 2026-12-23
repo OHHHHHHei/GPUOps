@@ -402,6 +402,36 @@ def test_history_cursor_uses_server_id_as_final_global_tiebreaker(tmp_path) -> N
     assert gpu01.history(server_id="gpu01", before=cursor) == [JobSummary.from_record(on_gpu01)]
 
 
+def test_record_and_warm_index_share_one_storage_scan(tmp_path, monkeypatch) -> None:
+    store = QueueStore(tmp_path)
+    assert store.count() == 0
+    scans = []
+    regular_files = StorageBudget._regular_files
+
+    def trace(directory):
+        scans.append(directory)
+        return regular_files(directory)
+
+    monkeypatch.setattr(StorageBudget, "_regular_files", staticmethod(trace))
+    store.enqueue(spec("new"), run_id="new", now=NOW)
+    assert store.count() == 1
+    assert scans == [tmp_path]
+
+
+def test_index_growth_cannot_block_the_job_record(tmp_path) -> None:
+    store = QueueStore(tmp_path)
+    assert store.count() == 0
+    limit = store.storage.usage().total_bytes + 4096
+    storage = StorageBudget(tmp_path, total_budget_bytes=limit, log_budget_bytes=limit)
+    constrained = QueueStore(tmp_path, storage=storage)
+
+    job = constrained.enqueue(spec("new"), run_id="new", now=NOW)
+    assert not (tmp_path / INDEX_FILENAME).exists()
+    assert constrained.get("new") == job
+    assert storage.usage().total_bytes <= limit
+    assert QueueStore(tmp_path).count() == 1
+
+
 def test_index_rebuild_obeys_shared_storage_budget_without_blocking_reads(tmp_path) -> None:
     state = tmp_path / "state"
     queue_root = state / "queue"

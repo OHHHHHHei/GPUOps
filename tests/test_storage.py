@@ -144,6 +144,26 @@ def test_global_high_water_cleanup_removes_logs_but_keeps_state(tmp_path) -> Non
     assert "logs/old.log" in report.removed_paths
 
 
+def test_cleanup_measures_usage_per_batch_instead_of_per_deletion(tmp_path, monkeypatch) -> None:
+    storage = StorageBudget(tmp_path, total_budget_bytes=1000, log_budget_bytes=1000)
+    write_bytes(tmp_path / "state.json", 400, mtime=0)
+    for i in range(60):
+        write_bytes(storage.logs_directory / f"{i}.log", 10, mtime=i)
+    scans = []
+    regular_files = StorageBudget._regular_files
+
+    def trace(directory):
+        scans.append(directory)
+        return regular_files(directory)
+
+    monkeypatch.setattr(StorageBudget, "_regular_files", staticmethod(trace))
+    report = storage.cleanup_high_watermark()
+    assert report.removed_paths == tuple(f"logs/{i}.log" for i in range(25))
+    assert report.after.total_bytes == 750
+    assert report.reclaimed_bytes == 250
+    assert scans.count(tmp_path) == 2
+
+
 def test_cleanup_ignores_symlinks_and_external_experiment_outputs(tmp_path) -> None:
     external = tmp_path.parent / "experiment-output.bin"
     external.write_bytes(b"important-result")

@@ -97,8 +97,7 @@ class StorageBudget:
 
         target = self._safe_log_path(relative_path)
         with self._lock():
-            self._cleanup_unlocked(0, 0, set())
-            current = self._usage_unlocked()
+            current = self._cleanup_unlocked(0, 0, set()).after
             if current.total_bytes > self.total_budget_bytes:
                 raise StorageQuotaExceeded("GPUOps storage is already over its hard limit")
             target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -137,15 +136,7 @@ class StorageBudget:
                 if path.stat().st_size != size_bytes:
                     raise StorageError("log reservation already exists with a different size")
                 return path
-            report = self._cleanup_unlocked(size_bytes, size_bytes, set())
-            if report.after.total_bytes + size_bytes > self.total_budget_bytes:
-                raise StorageQuotaExceeded(
-                    f"GPUOps storage would exceed {self.total_budget_bytes} bytes"
-                )
-            if report.after.log_bytes + size_bytes > self.log_budget_bytes:
-                raise StorageQuotaExceeded(
-                    f"GPUOps logs would exceed {self.log_budget_bytes} bytes"
-                )
+            self._ensure_capacity_unlocked(size_bytes, size_bytes, set())
             descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
                 os.fchmod(descriptor, 0o600)
@@ -173,17 +164,34 @@ class StorageBudget:
         self._validate_additional(additional_bytes, additional_log_bytes)
         protected = {self._resolved(path) for path in protected_paths}
         with self._lock():
-            report = self._cleanup_unlocked(additional_bytes, additional_log_bytes, protected)
-            usage = report.after
-            if usage.total_bytes + additional_bytes > self.total_budget_bytes:
-                raise StorageQuotaExceeded(
-                    f"GPUOps storage would exceed {self.total_budget_bytes} bytes"
-                )
-            if usage.log_bytes + additional_log_bytes > self.log_budget_bytes:
-                raise StorageQuotaExceeded(
-                    f"GPUOps logs would exceed {self.log_budget_bytes} bytes"
-                )
-            return report
+            return self._ensure_capacity_unlocked(additional_bytes, additional_log_bytes, protected)
+
+    def _ensure_capacity_unlocked(
+        self, additional_bytes: int, additional_log_bytes: int, protected: set[Path]
+    ) -> CleanupReport:
+        report = self._cleanup_unlocked(additional_bytes, additional_log_bytes, protected)
+        if report.after.total_bytes + additional_bytes > self.total_budget_bytes:
+            raise StorageQuotaExceeded(
+                f"GPUOps storage would exceed {self.total_budget_bytes} bytes"
+            )
+        if report.after.log_bytes + additional_log_bytes > self.log_budget_bytes:
+            raise StorageQuotaExceeded(f"GPUOps logs would exceed {self.log_budget_bytes} bytes")
+        return report
+
+    @contextmanager
+    def queue_write(self, record_bytes: int) -> Iterator[Callable[[int], None]]:
+        """Share one usage scan between a required record and its optional index update."""
+        with self._lock():
+            usage = self._ensure_capacity_unlocked(record_bytes, 0, set()).after
+            remaining = int(self.total_budget_bytes * self.high_watermark) - usage.total_bytes
+
+            def ensure_index_capacity(growth: int) -> None:
+                # Counting the full replacement overestimates net growth. Near the
+                # watermark, check actual usage after the record has been replaced.
+                if record_bytes + growth > remaining:
+                    self._ensure_capacity_unlocked(growth, 0, set())
+
+            yield ensure_index_capacity
 
     def _cleanup_unlocked(
         self,
@@ -203,71 +211,72 @@ class StorageBudget:
         removed: list[str] = []
         protected = protected.union(self._active_log_paths_unlocked())
 
+        current = before
         if before.log_bytes + additional_log_bytes > log_high:
             log_target = max(
                 0,
                 int(self.log_budget_bytes * self.target_watermark) - additional_log_bytes,
             )
-            self._remove_oldest_until(
-                self._regular_files(self.logs_directory),
-                lambda: self._directory_size(self.logs_directory),
-                log_target,
-                protected,
-                removed,
-            )
-
-        current = self._usage_unlocked()
+            self._remove_oldest_until(log_target, protected, removed)
+            current = self._usage_unlocked()
         if current.total_bytes + additional_bytes > total_high:
             total_target = max(
                 0,
                 int(self.total_budget_bytes * self.target_watermark) - additional_bytes,
             )
             self._remove_oldest_until(
-                self._regular_files(self.logs_directory),
-                lambda: self._usage_unlocked().total_bytes,
-                total_target,
-                protected,
-                removed,
+                total_target, protected, removed, total_bytes=current.total_bytes
             )
+            current = self._usage_unlocked()
 
         self._remove_empty_directories(self.logs_directory)
-        after = self._usage_unlocked()
         return CleanupReport(
             before=before,
-            after=after,
+            after=current,
             removed_paths=tuple(removed),
-            reclaimed_bytes=max(0, before.total_bytes - after.total_bytes),
+            reclaimed_bytes=max(0, before.total_bytes - current.total_bytes),
         )
 
     def _remove_oldest_until(
         self,
-        candidates: Iterable[Path],
-        current_size: Callable[[], int],
         target_bytes: int,
         protected: set[Path],
         removed: list[str],
+        *,
+        total_bytes: int | None = None,
     ) -> None:
-        ordered = sorted(
-            (path for path in candidates if self._resolved(path) not in protected),
-            key=lambda path: (path.stat().st_mtime_ns, str(path)),
-        )
-        for path in ordered:
-            if current_size() <= target_bytes:
+        log_bytes = 0
+        ordered = []
+        for path in self._regular_files(self.logs_directory):
+            with suppress(FileNotFoundError):
+                info = path.stat()
+                log_bytes += info.st_size
+                if self._resolved(path) not in protected:
+                    ordered.append((info.st_mtime_ns, path, info.st_size))
+        # The log-only target applies to files on disk, excluding reservations.
+        current_size = log_bytes if total_bytes is None else total_bytes
+        for _, path, size in sorted(ordered):
+            if current_size <= target_bytes:
                 break
             try:
                 path.unlink()
             except FileNotFoundError:
                 continue
+            current_size -= size
             removed.append(str(path.relative_to(self.root)))
 
     def _usage_unlocked(self) -> StorageUsage:
-        return StorageUsage(
-            total_bytes=self._directory_size(self.root),
-            log_bytes=(
-                self._directory_size(self.logs_directory)
-                + self._directory_size(self.reservation_directory)
-            ),
-        )
+        total = logs = 0
+        for path in self._regular_files(self.root):
+            # Atomic state updates can remove a temporary file after enumeration.
+            with suppress(FileNotFoundError):
+                size = path.stat().st_size
+                total += size
+                if path.is_relative_to(self.logs_directory) or path.is_relative_to(
+                    self.reservation_directory
+                ):
+                    logs += size
+        return StorageUsage(total_bytes=total, log_bytes=logs)
 
     def _active_log_paths_unlocked(self) -> set[Path]:
         protected: set[Path] = set()
@@ -276,15 +285,6 @@ class StorageBudget:
             run_logs = self.logs_directory / run_id
             protected.update(self._resolved(path) for path in self._regular_files(run_logs))
         return protected
-
-    @classmethod
-    def _directory_size(cls, directory: Path) -> int:
-        total = 0
-        for path in cls._regular_files(directory):
-            # Atomic state updates can remove a temporary file after enumeration.
-            with suppress(FileNotFoundError):
-                total += path.stat().st_size
-        return total
 
     @staticmethod
     def _regular_files(directory: Path) -> list[Path]:

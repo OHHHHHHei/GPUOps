@@ -118,14 +118,15 @@ class QueueStore:
     def _write_unlocked(self, record: JobRecord) -> None:
         target = self._path(record.run_id)
         payload = (record.model_dump_json(indent=2) + "\n").encode("utf-8")
-        self.storage.ensure_capacity(additional_bytes=len(payload))
-        previous_signature = self.index.signature()
-        atomic_write_bytes(target, payload, prefix=f".{record.run_id}.")
-        self.index.record_written(
-            record,
-            previous_signature=previous_signature,
-            current_signature=self.index.signature(),
-        )
+        with self.storage.queue_write(len(payload)) as ensure_index_capacity:
+            previous_signature = self.index.signature()
+            atomic_write_bytes(target, payload, prefix=f".{record.run_id}.")
+            self.index.record_written(
+                record,
+                previous_signature=previous_signature,
+                current_signature=self.index.signature(),
+                ensure_capacity=ensure_index_capacity,
+            )
 
     def enqueue(
         self,

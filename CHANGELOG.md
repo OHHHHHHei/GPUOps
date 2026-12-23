@@ -22,6 +22,10 @@ for tested behavior and limits.
 - Restyle the Web console: one header bar, separate server cards, utilization
   and memory bars, dot status indicators, compact mobile GPU cards, and a dark
   theme that follows the system. Explanations move into tooltips.
+- With no configured target, `queue`, `history`, `fleet`, and `deploy` now exit 1
+  and report `no_servers_registered` instead of returning success with empty
+  results. Scripts that need to check for an empty registry can use
+  `gpuops server list --json`. Direct deployment via `--ssh-alias` still works.
 
 ## 0.4.0 — Unreleased
 

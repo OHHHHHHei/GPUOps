@@ -5,6 +5,11 @@ for tested behavior and limits.
 
 ## 0.5.0 — Unreleased
 
+- Show managed log estimates in the active queue without requiring a visit to
+  each job. Reuse GPU overview samples matched by server and launch receipt.
+  Repeated progress counts keep the previous timing baseline. When a log ETA
+  is unavailable, show a valid submission estimate with the phase progress.
+
 - Allow jobs to share a GPU with `resources.exclusive: false`. The Worker
   reserves each job's per-card `memory_mib`, accounts for external usage, and
   defaults to two managed jobs per GPU. Status, queue, and job queries show

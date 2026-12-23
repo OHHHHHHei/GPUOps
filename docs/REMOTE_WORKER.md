@@ -32,11 +32,11 @@ Monitoring uses the deployment's default
 state directory. A manually started Worker with a custom `--state-dir` does not
 feed fleet monitoring.
 
-The Worker queue is shared by one trusted Unix account. It observes and avoids
-visible external GPU processes, including other users' work, but does not
-provide OS-enforced exclusivity against those users or programs outside the
-queue. Use separate accounts as separate trust boundaries, rather than treating
-GPUOps as a multi-tenant service.
+The Worker queue belongs to one trusted Unix account. Exclusive jobs avoid
+visible external compute processes. Shared jobs may run alongside other users'
+processes when enough memory remains after accounting for their observed usage
+and the managed jobs' reservations. The Worker never mixes managed exclusive
+and shared jobs on one GPU. GPUOps cannot enforce isolation across accounts.
 
 Prerequisites for adding a server:
 

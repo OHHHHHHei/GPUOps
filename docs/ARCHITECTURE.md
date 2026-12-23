@@ -326,8 +326,12 @@ supervisors continue, and a restarted worker reconciles their receipts/results.
   `started_at + expected_duration` if it is still in the future. The dashboard
   labels this as a low-confidence submission estimate for the whole job and
   displays any reported phase progress alongside it.
-- Queue rows reuse log samples from visited running jobs for at most 60 seconds,
-  with a bounded in-memory cache. Queue reads never fetch logs for every job.
+- Running queue rows reuse the most recent matching sample from the GPU
+  overview (30 seconds) or job details (60 seconds). Overview samples must
+  match the server, SSH route and receipt-confirmed Run ID. A GPU index or PID
+  alone cannot identify a job. The queue makes no additional log requests.
+  The two endpoints refresh independently, so a new estimate can appear on the
+  next queue refresh.
 - Waiting jobs have no predicted start/end: GPU availability, start windows,
   deadlines, and other users' work make the former serial estimate misleading.
   Job explanations still describe the actual scheduling blockers.
@@ -347,7 +351,8 @@ snapshot response. The browser attaches estimates only when server, PID, and
 process start ticks match, and shows progress/sample times in the tooltip.
 
 `web/log_eta.py` samples logs through the existing SSH transport on demand, with
-a 30-second in-memory cache keyed by PID and process start ticks. The standalone
+a 30-second in-memory cache per server and SSH route. A change to the set of
+PIDs or process start ticks invalidates that sample. The standalone
 `web/_log_sample.py` discovers explicit log arguments and regular stdout/stderr
 destinations. It reads only a small header and tail (8/48 KiB), caps discovery at
 32 processes and 16 files per host, and reads shared DDP logs once. For a managed

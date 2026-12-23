@@ -65,6 +65,11 @@ samples, or no report for more than ten minutes has unknown ETA. If the amount
 of work cannot be known, report `null`; do not manufacture a total just to
 display an estimate.
 
+The queue reuses GPU overview samples for running jobs identified by the
+supervisor receipt. You can see the result on the next queue refresh without
+opening a job. The queue also uses newer samples from the job detail view.
+Processes whose logs cannot be linked to a job only appear in the GPU overview.
+
 For a running GPUOps job, the dashboard uses the log ETA when available. If
 the logs cannot predict an end time, it uses the actual start time plus the
 optional `schedule.expected_duration` while that estimate is still in the

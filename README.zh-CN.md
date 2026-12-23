@@ -10,37 +10,20 @@ GPUOps 负责运行已经准备好的实验命令。实验代码、运行环境�
 
 ## 安装
 
-0.5.0 发布前请使用下方的源码安装方式；下载链接用于正式发布后。
-
-控制端需要 Python 3.10+ 和 OpenSSH（`ssh`、`scp`）。使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装 [v0.5.0](https://github.com/OHHHHHHei/GPUOps/releases/tag/v0.5.0)，包含可选的 Web 控制台：
-
-```bash
-uv tool install 'gpuops[web] @ https://github.com/OHHHHHHei/GPUOps/releases/download/v0.5.0/gpuops-0.5.0-py3-none-any.whl'
-gpuops version --json
-```
-
-安装完成后，可以在任意目录运行 `gpuops`。如果 uv 提示可执行文件目录不在 `PATH` 中，运行 `uv tool update-shell`，然后重新打开终端。
-
-也可以从 Release 下载 wheel，安装到自己的虚拟环境：
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install './gpuops-0.5.0-py3-none-any.whl[web]'
-.venv/bin/gpuops version --json
-```
-
-GPUOps 目前通过 GitHub Releases 分发，尚未发布到 PyPI。安装好的客户端可以直接部署 Worker，不要求控制端或服务器额外安装 uv。
-
-如需从源码开发：
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.5.0 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
 cd GPUOps
-uv sync --all-extras --frozen
-uv run gpuops version --json
+uv tool install '.[web]'
+gpuops version --json
 ```
 
-使用源码环境时，在下文的 `gpuops` 命令前加上 `uv run`。从 0.3 升级时，按[一次性升级手册](docs/UPGRADE_0_4.md)操作。
+安装完成后，可以在任意目录运行 `gpuops`。如果 uv 提示可执行文件目录不在 `PATH` 中，运行 `uv tool update-shell` 并重新打开终端。
+
+如需正式版，请从 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) 下载对应版本的 wheel，并按该版本的说明安装。GPUOps 尚未发布到 PyPI。请保持控制端和 Worker 使用同一构建。从 0.3 升级前，请先阅读[一次性迁移手册](docs/UPGRADE_0_4.md)。
+
+如需参与开发，在仓库内运行 `uv sync --all-extras --frozen`，并在下文的 `gpuops` 命令前加上 `uv run`。详见[贡献指南](CONTRIBUTING.md)。
 
 ## 接入服务器
 
@@ -138,7 +121,7 @@ gpuops web
 
 打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，即可查看物理 GPU 编号、进程归属、当前任务、分页历史、任务状态说明和有长度上限的日志。运行 `gpuops web --demo` 可以查看固定的演示数据。Web 服务只允许绑定回环地址；如需远程访问，请通过可信的隧道连接。
 
-结束时间估计（ETA）是可选展示能力。可读取的训练日志可以提供阶段或训练进度，也可以用 `schedule.expected_duration` 为受管任务提供手动估计。对于新编写的训练代码，[结构化进度协议](docs/PROGRESS.md) 提供了简短的标准输出格式，以及不依赖额外包的示例输出函数。日志缺失、过期或信息不足时，ETA 保持未知。
+作业运行后，只要 GPU 概览采到的日志能明确关联到该作业，队列就能显示训练或阶段的预计结束时间（ETA），无需逐个点开详情。日志无法估时时，如果实际启动时间加上 `schedule.expected_duration` 仍在未来，Web 会标注“提交时估计”。两种依据都不足时显示未知，已有的阶段进度仍会保留。新编写的训练程序可直接使用[结构化进度输出示例](docs/PROGRESS.md)。
 
 ## 任务结束邮件
 

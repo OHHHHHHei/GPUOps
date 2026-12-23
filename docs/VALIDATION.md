@@ -1,5 +1,17 @@
 # Release Validation
 
+## 0.5.0 development checks
+
+Queue ETA tests use simulated GPU and SSH observations. They cover two jobs
+on one GPU, the same Run ID on different servers, cache expiry, and phase
+progress alongside a submission estimate. The queue reads no extra logs.
+For deployment validation, the [real-server procedure](ROADMAP.md#remote-acceptance-gate)
+covers execution and recovery. GPU sharing can be checked with overlapping
+jobs on one card and independent completion or cancellation. The historical
+validation below covers earlier builds.
+
+## 0.2.0 validation
+
 GPUOps 0.2.0 has been validated with automated tests and a controlled reinstall
 on a shared Linux NVIDIA server. This summary omits private host identities,
 usernames, experiment paths, and process records.
@@ -20,7 +32,7 @@ installation using pip 22.0.2. Worker environments do not inherit system Python
 packages. These automated tests need no GPU; they use synthetic observations
 for scheduling and real local processes for lifecycle checks.
 
-## Controlled Real-server Checks
+## Controlled Real-server Checks for 0.2.0
 
 A previously installed Worker was uninstalled and reinstalled through its SSH
 alias using a wheel-installed client outside the checkout. Historical state was
@@ -43,7 +55,7 @@ Pre-existing GPU processes retained their process identities. No unrelated
 training was cancelled, and the other server's Worker was left unchanged.
 No acceptance tasks remained active after the checks.
 
-## Findings Included in This Release
+## Findings Included in 0.2.0
 
 - Isolating Worker virtual environments fixed source builds that accidentally
   imported an older system `packaging` module.

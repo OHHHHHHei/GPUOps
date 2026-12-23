@@ -14,43 +14,30 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 ## Install
 
-You need Python 3.10+ and OpenSSH (`ssh` and `scp`) on the control machine.
-The following download commands apply when v0.5.0 is published; before publication,
-use the source installation below. Install the [v0.5.0 release](https://github.com/OHHHHHHei/GPUOps/releases/tag/v0.5.0)
-with [uv](https://docs.astral.sh/uv/getting-started/installation/), including the
-optional Web console:
-
-```bash
-uv tool install 'gpuops[web] @ https://github.com/OHHHHHHei/GPUOps/releases/download/v0.5.0/gpuops-0.5.0-py3-none-any.whl'
-gpuops version --json
-```
-
-This installs a standalone tool; subsequent `gpuops` commands work from any
-directory. If uv reports that its executable directory is not on `PATH`, run
-`uv tool update-shell` and reopen the terminal.
-
-Alternatively, download the wheel from the release and install it in your own
-virtual environment:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install './gpuops-0.5.0-py3-none-any.whl[web]'
-.venv/bin/gpuops version --json
-```
-
-GPUOps is distributed through GitHub Releases and is not published to PyPI.
-The installed client does not need uv to deploy Workers. For development:
+Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
+[uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
+machine. Version 0.5.0 is in development. Install this checkout with the Web
+console to use the features described here.
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
 cd GPUOps
-uv sync --all-extras --frozen
-uv run gpuops version --json
+uv tool install '.[web]'
+gpuops version --json
 ```
 
-Prefix the following commands with `uv run` when using that development setup.
-To upgrade an existing 0.3 installation, follow the one-time
-[0.4 upgrade guide](docs/UPGRADE_0_4.md).
+The standalone command works from any directory. If uv reports that the tool
+directory is missing from `PATH`, run `uv tool update-shell` and reopen the
+terminal.
+
+For a published version, download its wheel from
+[GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and use the
+instructions for that release. GPUOps is not published to PyPI. Keep the
+controller and Workers on the same build. For an existing 0.3 installation,
+read the [one-time migration guide](docs/UPGRADE_0_4.md) before upgrading.
+
+For development, run `uv sync --all-extras --frozen` in the repository and
+prefix the commands below with `uv run`. See [Contributing](CONTRIBUTING.md).
 
 ## Connect a server
 
@@ -172,11 +159,13 @@ paginated history, job explanations, and bounded logs.
 `gpuops web --demo` shows deterministic example data. The Web server accepts
 loopback binds only; use a trusted tunnel when you need remote access.
 
-ETA is optional. Readable training logs may provide a phase or training estimate,
-and `schedule.expected_duration` can supply a manual fallback for managed jobs.
-For new training code, [structured progress](docs/PROGRESS.md) provides a small
-stdout protocol and an emitter without extra dependencies. Missing, stale, or
-insufficient evidence stays unknown.
+Running jobs can show a training or phase ETA in the queue before you open
+their details. The queue reuses the GPU overview's log samples when it can
+match a process to the job. If logs cannot predict an end time, the dashboard
+shows a labeled estimate from the start time and `schedule.expected_duration`
+while it is still in the future. Otherwise the ETA is unknown. Phase progress
+remains visible when available. For new training code, use the
+[structured progress emitter](docs/PROGRESS.md).
 
 ## Get email when a job finishes
 

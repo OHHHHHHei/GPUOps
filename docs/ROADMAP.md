@@ -8,15 +8,13 @@ and checkpoints remain in the experiment project. The
 
 ## Release Status
 
-GPUOps 0.2.0 is the first public release, distributed through
-[GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases).
-It provides a general SSH-alias setup flow, deployment from an installed package,
-and a documented terminal-Agent CLI contract. The optional Codex skill adapts
-that same interface.
+The development branch targets 0.5.0. The [installation guide](../README.md#install)
+uses the source checkout until a wheel is published. Find released builds on
+[GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and check the
+[change log](../CHANGELOG.md) for upgrade constraints.
 
-[Release validation](VALIDATION.md) covers Linux CI, independent installations,
-and controlled real-server execution. Every new server still needs its own
-acceptance check. GPUOps is not published to PyPI.
+[Release validation](VALIDATION.md) distinguishes automated checks from
+controlled real-server execution. Each new server needs its own acceptance check.
 
 ## Existing Capabilities
 
@@ -28,13 +26,15 @@ acceptance check. GPUOps is not published to PyPI.
 - Active-job summaries, paginated history, project filtering, and explanations
   for waiting or failed work.
 - A loopback Web console with independent refresh of GPU, queue, health, and
-  optional log-based progress estimates.
+  optional log-based progress estimates. Running queue rows reuse verified
+  managed log samples even when nobody has opened the job details.
 - Optional server-side email for succeeded, failed, and cancelled jobs, with
   one-time SMTP configuration and persistent retry progress. The submission
   interface is unchanged; see [notification setup](NOTIFICATIONS.md).
 
-Queue coordination belongs to one trusted Unix account. Other users' processes
-are observed and avoided, without enforced GPU exclusivity against them.
+Queue coordination belongs to one trusted Unix account. Exclusive jobs avoid
+external compute processes. Shared jobs may run alongside them and account for
+their observed memory usage. GPUOps does not enforce isolation across users.
 Device retries cannot repair an NVIDIA driver or isolate its shared kernel
 locks. ETA remains a planning aid and does not reserve resources.
 
@@ -47,9 +47,6 @@ locks. ETA remains a planning aid and does not reserve resources.
 - Integrate optional structured progress in a controlled training run and compare
   its phase estimate with observed completion and GPU release, including
   validation, checkpoint saving, and early stopping.
-- Improve Web queue progress without requiring each job detail to be opened,
-  using bounded log reads and the existing progress evidence rules. Queue rows
-  currently reuse samples from recently visited running jobs.
 
 ## Outside the Current Release
 

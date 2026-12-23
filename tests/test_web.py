@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,9 +14,11 @@ from gpuops.control import RemoteTarget
 from gpuops.models import Allocation, JobRecord, JobSpec, JobStatus, JobSummary, LaunchInfo
 from gpuops.monitor import ServerTarget
 from gpuops.monitor.service import ServerResult
+from gpuops.ssh import SSHResult
 from gpuops.transport import JobDetail, RemoteWorkerError, SshWorkerTransport
 from gpuops.web import DemoProvider, LiveProvider, create_app, validate_loopback_host
 from gpuops.web.control_provider import ControlDashboardProvider
+from gpuops.web.log_eta import LogEtaCollector
 
 
 def test_homepage_loads_console_assets() -> None:
@@ -1166,6 +1169,91 @@ def test_process_estimates_have_a_separate_web_endpoint():
         response = client.get("/api/v1/process-etas")
     assert response.status_code == 200
     assert response.json()["servers"] == []
+
+
+def test_unvisited_queue_jobs_share_only_their_own_overview_samples(monkeypatch):
+    now = CONTROL_NOW.timestamp()
+    elapsed = 0
+    clock = SimpleNamespace(time=lambda: now + elapsed, monotonic=lambda: elapsed)
+    monkeypatch.setattr("gpuops.web.log_eta.time", clock)
+    transport = FakeQueueTransport()
+    first = managed_running_job()
+    second = first.model_copy(update={"run_id": "second"})
+    transport.jobs = {"gpu01": [first, second], "gpu02": [first]}
+    processes = [
+        {"pid": 11, "start_time_ticks": 1, "run_id": first.run_id, "paths": ["train"]},
+        {"pid": 22, "start_time_ticks": 2, "run_id": second.run_id, "paths": ["eval"]},
+    ]
+    gpu = {"index": 0, "processes": processes}
+    host = ServerResult(ServerTarget("gpu01", "GPU 01", "lab-gpu01"), True, data={"gpus": [gpu]})
+
+    def line(phase, step, elapsed):
+        return "GPUOPS_PROGRESS " + json.dumps(
+            {
+                "phase": phase,
+                "current": step,
+                "total": 100,
+                "elapsed_seconds": elapsed,
+                "timestamp": now - 20 + elapsed,
+            }
+        )
+
+    sample = {
+        "sampled_at": now,
+        "utc_offset_seconds": 0,
+        "processes": [dict(p, started_at=now - 600, argv=[]) for p in processes],
+        "logs": {
+            "train": {"content": line("train", 0, 0) + "\n" + line("train", 10, 20)},
+            "eval": {"content": line("eval", 0, 0)},
+        },
+    }
+    calls = []
+
+    async def sample_logs(host, script, *, timeout_seconds):
+        calls.append(host)
+        sample["sampled_at"] = clock.time()
+        return SSHResult(host, 0, json.dumps(sample), "", 0.1)
+
+    async def collect_all():
+        return [host]
+
+    collector = LogEtaCollector(ssh=SimpleNamespace(run_python=sample_logs))
+    provider = ControlDashboardProvider(
+        LiveProvider(SimpleNamespace(collect_all=collect_all), log_eta=collector, cache_seconds=0),
+        transport,
+        [CONTROL_TARGET_01, CONTROL_TARGET_02],
+        clock=lambda: CONTROL_NOW + timedelta(seconds=elapsed),
+        overview_logs=collector,
+    )
+    with TestClient(create_app(provider)) as client:
+
+        def queue():
+            items = client.get("/api/v1/queue").json()["items"]
+            return {(row["server"], row["id"]): row["eta"] for row in items}
+
+        assert queue()["gpu01", first.run_id]["source_kind"] == "submitted"
+        overview = client.get("/api/v1/process-etas").json()["servers"][0]["processes"]
+        rows = queue()
+        assert rows["gpu01", first.run_id] == overview[0]["eta"]
+        assert rows["gpu01", first.run_id]["source_kind"] == "logs"
+        assert rows["gpu01", second.run_id]["source_kind"] == "submitted"
+        assert rows["gpu01", second.run_id]["progress"]["phase"] == "eval"
+        assert rows["gpu02", first.run_id]["source_kind"] == "submitted"
+        # The queue can return before the overview's next SSH sample.
+        elapsed = 31
+        assert queue()["gpu01", first.run_id] == rows["gpu01", first.run_id]
+        assert queue()["gpu01", second.run_id]["progress"]["phase"] == "eval"
+        assert calls == ["lab-gpu01"]
+
+        sample["logs"]["train"]["content"] += "\n" + line("train", 20, 51)
+        client.get("/api/v1/process-etas")
+        assert calls == ["lab-gpu01", "lab-gpu01"]
+        assert queue()["gpu01", first.run_id]["progress"]["current"] == 20
+
+        elapsed += 61
+        assert queue()["gpu01", first.run_id]["source_kind"] == "submitted"
+        assert len(calls) == 2
+        assert not transport.log_calls and not transport.detail_calls
 
 
 def test_detail_log_eta_is_reused_by_queue_without_reading_more_logs():

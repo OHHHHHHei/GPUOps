@@ -152,13 +152,12 @@ def run_web(
         from gpuops.web.control_provider import ControlDashboardProvider
         from gpuops.web.log_eta import LogEtaCollector
 
-        live = LiveProvider(
-            MonitorService(timeout_seconds=timeout_seconds),
-            log_eta=LogEtaCollector(timeout_seconds=min(timeout_seconds, 5.0)),
-        )
+        log_eta = LogEtaCollector(timeout_seconds=min(timeout_seconds, 5.0))
+        live = LiveProvider(MonitorService(timeout_seconds=timeout_seconds), log_eta=log_eta)
         provider = ControlDashboardProvider(
             live,
             SshWorkerTransport(timeout_seconds=timeout_seconds),
+            overview_logs=log_eta,
         )
     # Browser polling would otherwise add an access-log line every few seconds.
     uvicorn.run(create_app(provider), host=host, port=port, access_log=False)

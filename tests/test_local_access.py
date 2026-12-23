@@ -424,6 +424,7 @@ def test_submit_without_a_server_registry_is_not_accepted(tmp_path, monkeypatch,
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["submission_state"] == "not_accepted"
+    assert payload["error_code"] == "no_servers_registered"
     assert "recovery_command" not in payload
 
 

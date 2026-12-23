@@ -51,6 +51,13 @@ machine-readable category. Known codes include `invalid_argument`,
 Other codes remain possible; automatic retry is not implied by an unfamiliar
 code.
 
+When no target is configured, `status`, `doctor`, `queue`, `history`, `fleet`,
+`job`, `logs`, `cancel`, `notify`, `deploy`, and new automatic submissions exit 1
+with `no_servers_registered`. A server-local installation still supplies its
+own default target for client commands. Deployment accepts a direct
+`--ssh-alias`. An empty `server list` succeeds, and submission recovery can
+use the destination saved in the journal.
+
 For `worker run` and `worker start`, a zero or negative `--interval` is rejected
 before starting a Worker. With `--json`, stdout contains
 `{"ok": false, "error_code": "invalid_argument", "error": "--interval must be positive"}`,
@@ -234,6 +241,10 @@ Full records returned by `job` include nullable `exit_code` and `launch_error`:
   queued jobs cancelled before launch, and a supervisor
   that disappeared without recording its result. Do not reconstruct an exit
   code by parsing `failure_reason`.
+
+A finished supervisor receipt can precede the final result. The Worker waits
+for both process groups to exit. If the result is still missing, the running
+job becomes `failed` with a null exit code and releases its allocation.
 
 `failure_reason` remains a human-readable explanation. Summary/history records
 need not carry execution-result fields; query `job RUN_ID` for details.

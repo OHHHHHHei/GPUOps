@@ -13,7 +13,9 @@ from gpuops.ssh import SSHClient
 from gpuops.web.progress import estimate, unknown
 
 SAMPLE_SCRIPT = Path(__file__).with_name("_log_sample.py").read_text()
-SAMPLE_TTL_SECONDS = 30
+OVERVIEW_REFRESH_SECONDS = 30
+# A queue poll can finish while the overview is still sampling over SSH.
+JOB_LOG_MAX_AGE_SECONDS = 60
 
 
 class LogEtaCollector:
@@ -33,7 +35,7 @@ class LogEtaCollector:
     ) -> dict | None:
         """Only use rows attributed to a launch receipt by the overview sampler."""
         cached = self._cache.get(target)
-        if cached is None or time.monotonic() - cached[0] >= SAMPLE_TTL_SECONDS:
+        if cached is None or time.monotonic() - cached[0] > JOB_LOG_MAX_AGE_SECONDS:
             return None
         sample = cached[2]
         if sample.get("sampled_at", 0) <= newer_than:
@@ -64,7 +66,7 @@ class LogEtaCollector:
         if (
             cached is None
             or cached[1] != requests
-            or time.monotonic() - cached[0] >= SAMPLE_TTL_SECONDS
+            or time.monotonic() - cached[0] >= OVERVIEW_REFRESH_SECONDS
         ):
             try:
                 script = "import json\nREQUESTS = json.loads(" + repr(json.dumps(requests)) + ")\n"

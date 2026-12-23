@@ -22,7 +22,7 @@ from gpuops.models import (
 from gpuops.queries import collect_history
 from gpuops.transport import JobDetail, JobHistory, RemoteWorkerError, unknown_job_explanation
 from gpuops.web.job_eta import job_estimate, managed_log_estimate
-from gpuops.web.log_eta import LogEtaCollector
+from gpuops.web.log_eta import JOB_LOG_MAX_AGE_SECONDS, LogEtaCollector
 from gpuops.web.provider import (
     DashboardProvider,
     JsonObject,
@@ -263,7 +263,7 @@ class ControlDashboardProvider:
             cached
             and cached[0].launch
             and cached[0].launch.started_at == record.started_at
-            and now.timestamp() - cached[1]["sampled_at"] <= 60
+            and now.timestamp() - cached[1]["sampled_at"] <= JOB_LOG_MAX_AGE_SECONDS
         ):
             detail_time = cached[1]["sampled_at"]
         else:

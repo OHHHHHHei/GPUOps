@@ -1173,7 +1173,8 @@ def test_process_estimates_have_a_separate_web_endpoint():
 
 def test_unvisited_queue_jobs_share_only_their_own_overview_samples(monkeypatch):
     now = CONTROL_NOW.timestamp()
-    clock = SimpleNamespace(time=lambda: now, monotonic=lambda: 0)
+    elapsed = 0
+    clock = SimpleNamespace(time=lambda: now + elapsed, monotonic=lambda: elapsed)
     monkeypatch.setattr("gpuops.web.log_eta.time", clock)
     transport = FakeQueueTransport()
     first = managed_running_job()
@@ -1210,6 +1211,7 @@ def test_unvisited_queue_jobs_share_only_their_own_overview_samples(monkeypatch)
 
     async def sample_logs(host, script, *, timeout_seconds):
         calls.append(host)
+        sample["sampled_at"] = clock.time()
         return SSHResult(host, 0, json.dumps(sample), "", 0.1)
 
     async def collect_all():
@@ -1220,7 +1222,7 @@ def test_unvisited_queue_jobs_share_only_their_own_overview_samples(monkeypatch)
         LiveProvider(SimpleNamespace(collect_all=collect_all), log_eta=collector, cache_seconds=0),
         transport,
         [CONTROL_TARGET_01, CONTROL_TARGET_02],
-        clock=lambda: CONTROL_NOW,
+        clock=lambda: CONTROL_NOW + timedelta(seconds=elapsed),
         overview_logs=collector,
     )
     with TestClient(create_app(provider)) as client:
@@ -1237,9 +1239,20 @@ def test_unvisited_queue_jobs_share_only_their_own_overview_samples(monkeypatch)
         assert rows["gpu01", second.run_id]["source_kind"] == "submitted"
         assert rows["gpu01", second.run_id]["progress"]["phase"] == "eval"
         assert rows["gpu02", first.run_id]["source_kind"] == "submitted"
-        clock.monotonic = lambda: 31
-        assert queue()["gpu01", first.run_id]["source_kind"] == "submitted"
+        # The queue can return before the overview's next SSH sample.
+        elapsed = 31
+        assert queue()["gpu01", first.run_id] == rows["gpu01", first.run_id]
+        assert queue()["gpu01", second.run_id]["progress"]["phase"] == "eval"
         assert calls == ["lab-gpu01"]
+
+        sample["logs"]["train"]["content"] += "\n" + line("train", 20, 51)
+        client.get("/api/v1/process-etas")
+        assert calls == ["lab-gpu01", "lab-gpu01"]
+        assert queue()["gpu01", first.run_id]["progress"]["current"] == 20
+
+        elapsed += 61
+        assert queue()["gpu01", first.run_id]["source_kind"] == "submitted"
+        assert len(calls) == 2
         assert not transport.log_calls and not transport.detail_calls
 
 

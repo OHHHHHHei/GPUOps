@@ -8,6 +8,7 @@ from datetime import datetime
 import pytest
 
 from gpuops.config import ServerTarget
+from gpuops.control import RemoteTarget
 from gpuops.monitor.service import ServerResult
 from gpuops.ssh import SSHResult
 from gpuops.web import _log_sample
@@ -330,7 +331,12 @@ def test_web_uses_cached_log_samples_and_a_new_process_invalidates_them(monkeypa
 
         async def run_python(self, host, script, *, timeout_seconds):
             self.calls += 1
-            return SSHResult(host, 0, json.dumps(sample()), "", 0.1)
+            data = sample()
+            process = data["processes"][0]
+            process["run_id"] = "managed"
+            if self.calls == 2:
+                process["error"] = "ProcessChanged"
+            return SSHResult(host, 0, json.dumps(data), "", 0.1)
 
     ssh = Ssh()
     collector = LogEtaCollector(ssh=ssh)
@@ -348,9 +354,22 @@ def test_web_uses_cached_log_samples_and_a_new_process_invalidates_them(monkeypa
         assert ssh.calls == 1
         eta = first["servers"][0]["processes"][0]["eta"]
         assert eta["end_at"] == "2026-09-20T15:52:00+00:00"
+
+        def managed(newer_than=NOW - 10):
+            return collector.cached_job_estimate(
+                RemoteTarget("test", "test"), "managed", now=NOW, newer_than=newer_than
+            )
+
+        assert managed() == eta
+        assert managed(newer_than=NOW + 1) is None
         raw["processes"][0]["start_time_ticks"] = 789
         await provider.get_process_etas()
         assert ssh.calls == 2
+        assert managed() is None
+        raw["error_code"] = "telemetry_stale"
+        await provider.get_process_etas()
+        assert ssh.calls == 2
+        assert managed() is None
 
     asyncio.run(check())
 

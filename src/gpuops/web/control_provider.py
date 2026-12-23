@@ -22,6 +22,7 @@ from gpuops.models import (
 from gpuops.queries import collect_history
 from gpuops.transport import JobDetail, JobHistory, RemoteWorkerError, unknown_job_explanation
 from gpuops.web.job_eta import job_estimate, managed_log_estimate
+from gpuops.web.log_eta import LogEtaCollector
 from gpuops.web.provider import (
     DashboardProvider,
     JsonObject,
@@ -77,6 +78,7 @@ class ControlDashboardProvider:
         clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
         queue_cache_seconds: float = 15.0,
+        overview_logs: LogEtaCollector | None = None,
         log_tail_bytes: int = 64 * 1024,
         max_log_tail_bytes: int = 1024 * 1024,
     ) -> None:
@@ -92,6 +94,7 @@ class ControlDashboardProvider:
         self.clock = clock
         self.monotonic = monotonic
         self.queue_cache_seconds = queue_cache_seconds
+        self.overview_logs = overview_logs
         self.log_tail_bytes = log_tail_bytes
         self._log_samples: dict[tuple[str, str], tuple[JobRecord, dict]] = {}
         # Browser polls every 5 s; GPU samples are cached for 15 s, and so is the queue.
@@ -252,14 +255,25 @@ class ControlDashboardProvider:
         )
 
     def _estimate(self, record: JobSummary, target: RemoteTarget, now: datetime) -> JsonObject:
+        if record.status != JobStatus.RUNNING or not record.started_at:
+            return job_estimate(record, now)
         cached = self._log_samples.get((target.server_id, record.run_id))
-        log_eta = None
+        detail_time = record.started_at.timestamp()
         if (
             cached
             and cached[0].launch
             and cached[0].launch.started_at == record.started_at
             and now.timestamp() - cached[1]["sampled_at"] <= 60
         ):
+            detail_time = cached[1]["sampled_at"]
+        else:
+            cached = None
+        log_eta = None
+        if self.overview_logs:
+            log_eta = self.overview_logs.cached_job_estimate(
+                target, record.run_id, now=now.timestamp(), newer_than=detail_time
+            )
+        if log_eta is None and cached:
             log_eta = managed_log_estimate(*cached, now)
         return job_estimate(record, now, log_eta)
 

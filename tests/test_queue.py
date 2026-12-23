@@ -138,19 +138,6 @@ def test_queue_rejects_an_unrelated_storage_budget(tmp_path) -> None:
         QueueStore(tmp_path / "queue", storage=StorageBudget(tmp_path / "other"))
 
 
-def test_leftover_event_log_files_are_removed(tmp_path) -> None:
-    (tmp_path / "events.jsonl").write_text("{}\n")
-    (tmp_path / "event-sequence").write_text("3\n")
-    (tmp_path / "event-archive").mkdir()
-    (tmp_path / "event-archive" / "events-1.jsonl.gz").write_bytes(b"old")
-
-    QueueStore(tmp_path)
-
-    assert not (tmp_path / "events.jsonl").exists()
-    assert not (tmp_path / "event-sequence").exists()
-    assert not (tmp_path / "event-archive").exists()
-
-
 def test_queue_orders_priority_then_fifo(tmp_path) -> None:
     store = QueueStore(tmp_path)
     low = store.enqueue(spec("low", "low"), now=NOW)

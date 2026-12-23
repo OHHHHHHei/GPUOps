@@ -3,7 +3,6 @@ from __future__ import annotations
 import builtins
 import fcntl
 import os
-import shutil
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,10 +79,6 @@ class QueueStore:
         self.lock_path.touch(mode=0o600, exist_ok=True)
         os.chmod(self.lock_path, 0o600)
         self.index = QueueIndex(self.root, self.jobs_directory, self.storage)
-        # Earlier releases kept an event log that nothing read; reclaim its space.
-        (self.root / "events.jsonl").unlink(missing_ok=True)
-        (self.root / "event-sequence").unlink(missing_ok=True)
-        shutil.rmtree(self.storage.root / "event-archive", ignore_errors=True)
 
     @contextmanager
     def _lock(self) -> Iterator[None]:

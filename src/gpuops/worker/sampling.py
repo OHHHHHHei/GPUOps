@@ -21,7 +21,7 @@ from gpuops.config import DEFAULT_MAX_JOBS_PER_GPU
 from gpuops.core.capacity import gpu_capacity
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, utc_now
-from gpuops.worker.devices import GpuDevice, discover_devices
+from gpuops.worker.devices import GpuDevice, discover_devices, normalize_pci
 from gpuops.worker.runtime import atomic_write_json
 
 CACHE_NAME = "gpu-sample.json"
@@ -526,12 +526,7 @@ class AsyncGpuSampler:
 
     @staticmethod
     def _device_key(device: GpuDevice) -> str:
-        value = device.pci_bus.strip().lower()
-        parts = value.split(":")
-        if len(parts) == 3:
-            domain, bus, slot = parts
-            return f"{domain.zfill(8)}:{bus.zfill(2)}:{slot}"
-        return value
+        return normalize_pci(device.pci_bus)
 
     def _path_token(self, device: GpuDevice) -> str:
         return hashlib.sha256(self._device_key(device).encode()).hexdigest()[:20]

@@ -191,11 +191,3 @@ def load_scheduler_settings() -> SchedulerSettings:
         return SchedulerSettings()
     except ValueError as error:
         raise ValueError(f"invalid scheduler configuration {path}: {error}") from error
-
-
-class WorkerSettings(StrictModel):
-    server_id: str
-    worker_id: str
-    state_directory: Path = Path("~/.local/state/gpuops").expanduser()
-    poll_interval_seconds: float = Field(default=5.0, gt=0)
-    scheduler: SchedulerSettings = Field(default_factory=SchedulerSettings)

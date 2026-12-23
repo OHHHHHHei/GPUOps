@@ -28,7 +28,7 @@ from gpuops.gpu_policy import (
     GPU_QUERY_TIMEOUT_SECONDS,
     validate_idle_limits,
 )
-from gpuops.worker.devices import GpuDevice
+from gpuops.worker.devices import GpuDevice, normalize_pci
 from gpuops.worker.process_identity import read_process_identity
 
 if TYPE_CHECKING:
@@ -218,7 +218,7 @@ class LocalGpuProbe:
         if (
             parsed_index != device.index
             or parsed_uuid != device.uuid
-            or self._normalize_pci(parsed_pci) != self._normalize_pci(device.pci_bus)
+            or normalize_pci(parsed_pci) != normalize_pci(device.pci_bus)
         ):
             raise ProbeCommandError("scoped GPU identity did not match discovery")
         memory_total_mib = self._integer(total, "memory.total")
@@ -443,14 +443,6 @@ class LocalGpuProbe:
         except (TypeError, ValueError):
             return None
         return number if isfinite(number) and number >= 0 else None
-
-    @staticmethod
-    def _normalize_pci(value: str) -> str:
-        parts = value.strip().lower().split(":")
-        if len(parts) == 3:
-            domain, bus, slot = parts
-            return f"{domain.zfill(8)}:{bus.zfill(2)}:{slot}"
-        return value.strip().lower()
 
     @staticmethod
     def _error_text(error: Exception) -> str:

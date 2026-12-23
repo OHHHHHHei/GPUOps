@@ -61,7 +61,7 @@ def _read_candidate(path: Path) -> tuple[int, str, str] | None:
     return minor, uuid, pci_bus
 
 
-def _normalize_pci(value: str) -> str:
+def normalize_pci(value: str) -> str:
     parts = value.strip().lower().split(":")
     if len(parts) == 3:
         domain, bus, slot = parts
@@ -72,7 +72,7 @@ def _normalize_pci(value: str) -> str:
 def _reject_duplicates(devices: list[GpuDevice]) -> None:
     for field in ("index", "uuid", "pci_bus"):
         values = [
-            _normalize_pci(device.pci_bus) if field == "pci_bus" else getattr(device, field)
+            normalize_pci(device.pci_bus) if field == "pci_bus" else getattr(device, field)
             for device in devices
         ]
         if len(values) != len(set(values)):

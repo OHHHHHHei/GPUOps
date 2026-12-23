@@ -3,7 +3,6 @@ from __future__ import annotations
 import builtins
 import fcntl
 import os
-import shutil
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,10 +79,6 @@ class QueueStore:
         self.lock_path.touch(mode=0o600, exist_ok=True)
         os.chmod(self.lock_path, 0o600)
         self.index = QueueIndex(self.root, self.jobs_directory, self.storage)
-        # Earlier releases kept an event log that nothing read; reclaim its space.
-        (self.root / "events.jsonl").unlink(missing_ok=True)
-        (self.root / "event-sequence").unlink(missing_ok=True)
-        shutil.rmtree(self.storage.root / "event-archive", ignore_errors=True)
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
@@ -118,14 +113,15 @@ class QueueStore:
     def _write_unlocked(self, record: JobRecord) -> None:
         target = self._path(record.run_id)
         payload = (record.model_dump_json(indent=2) + "\n").encode("utf-8")
-        self.storage.ensure_capacity(additional_bytes=len(payload))
-        previous_signature = self.index.signature()
-        atomic_write_bytes(target, payload, prefix=f".{record.run_id}.")
-        self.index.record_written(
-            record,
-            previous_signature=previous_signature,
-            current_signature=self.index.signature(),
-        )
+        with self.storage.queue_write(len(payload)) as ensure_index_capacity:
+            previous_signature = self.index.signature()
+            atomic_write_bytes(target, payload, prefix=f".{record.run_id}.")
+            self.index.record_written(
+                record,
+                previous_signature=previous_signature,
+                current_signature=self.index.signature(),
+                ensure_capacity=ensure_index_capacity,
+            )
 
     def enqueue(
         self,

@@ -153,6 +153,7 @@ class QueueIndex:
         *,
         previous_signature: DirectorySignature,
         current_signature: DirectorySignature,
+        ensure_capacity: Callable[[int], None],
     ) -> None:
         if not self._is_current(previous_signature):
             self._known_signature = None
@@ -162,7 +163,7 @@ class QueueIndex:
         try:
             growth = self._estimated_incremental_growth(summary)
             if growth:
-                self.storage.ensure_capacity(additional_bytes=growth)
+                ensure_capacity(growth)
             with self._connect() as connection:
                 self._upsert(connection, summary)
                 self._set_metadata(connection, current_signature)

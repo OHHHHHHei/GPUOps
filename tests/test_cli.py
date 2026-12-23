@@ -87,7 +87,7 @@ def test_monitor_server_selection_uses_registry(monkeypatch, command, selection)
 
 @pytest.mark.parametrize("selection", [["--server", "gpu02"], ["--ssh-alias", "lab-gpu02"]])
 def test_deployment_accepts_registered_server_or_direct_ssh_alias(
-    monkeypatch, capsys, selection
+    monkeypatch, capsys, selection, server_registry
 ) -> None:
     from dataclasses import dataclass
 
@@ -102,6 +102,8 @@ def test_deployment_accepts_registered_server_or_direct_ssh_alias(
             calls.append(host)
             return Status()
 
+    if "--ssh-alias" in selection:
+        server_registry.unlink()
     monkeypatch.setattr("gpuops.deploy.RemoteDeploymentManager", Manager)
     assert main(["deploy", "status", *selection, "--json"]) == 0
     assert calls == ["lab-gpu02"]

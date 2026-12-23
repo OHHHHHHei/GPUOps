@@ -18,6 +18,7 @@ from gpuops.config import (
     select_client_targets,
     validate_server_id,
 )
+from gpuops.control import HostSelectionError, require_targets
 from gpuops.execution import HostClient
 from gpuops.notifications import (
     MailDeliveryError,
@@ -124,8 +125,7 @@ async def run_notification_command(args: argparse.Namespace) -> int:
     body = b""
     try:
         targets = select_client_targets(args.server)
-        if not targets:
-            raise CommandError("invalid_argument", "no servers registered; use gpuops server add")
+        require_targets(targets)
         client = HostClient()
         if action == "configure":
             body = (
@@ -134,7 +134,7 @@ async def run_notification_command(args: argparse.Namespace) -> int:
                 else Path(args.config_file).expanduser().read_bytes()
             )
             settings = _read_settings(body)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, HostSelectionError) as error:
         print_error(error_payload(error), as_json=args.as_json)
         return 1
 

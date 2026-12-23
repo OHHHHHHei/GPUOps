@@ -260,11 +260,32 @@ def test_server_cli_reports_failure_and_empty_list(connection, server_registry, 
     assert main(["server", "add", "invalid alias", "--json"]) == 1
 
 
-@pytest.mark.parametrize("command", ["status", "doctor"])
-def test_empty_fleet_has_actionable_guidance(server_registry, capsys, command) -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        "status",
+        "doctor",
+        "queue",
+        "history",
+        "fleet status",
+        "job example",
+        "notify status",
+        "deploy status",
+        "deploy install",
+        "deploy rollback",
+        "deploy uninstall",
+    ],
+)
+def test_empty_fleet_has_actionable_guidance(server_registry, capsys, command, monkeypatch) -> None:
     server_registry.unlink()
-    assert main([command, "--json"]) == 1
-    assert "gpuops server add" in capsys.readouterr().out
+    monkeypatch.setattr("gpuops.config.local_target", lambda: None)
+    assert main([*command.split(), "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.err
+    payload = json.loads(output.out)
+    assert payload["ok"] is False
+    assert payload["error_code"] == "no_servers_registered"
+    assert "gpuops server add" in payload["error"]
 
 
 def test_server_cli_accepts_new_alias(connection, capsys) -> None:

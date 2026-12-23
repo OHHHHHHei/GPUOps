@@ -41,6 +41,14 @@ class HostSelectionError(ControlError):
         self.code = code
 
 
+def require_targets(targets: Sequence[object]) -> None:
+    if not targets:
+        raise HostSelectionError(
+            "No servers configured. Run gpuops server add SSH_ALIAS first.",
+            code="no_servers_registered",
+        )
+
+
 class SubmissionConflict(ControlError):
     """A run id is already associated with different submission data."""
 
@@ -407,8 +415,7 @@ class ControlClient:
     async def _select_target(self, spec: JobSpec) -> RemoteTarget:
         # Reconciliation reuses each journal entry's frozen target; only new
         # submissions need a registered server.
-        if not self.targets:
-            raise HostSelectionError("no registered server can accept this job")
+        require_targets(self.targets)
         requested_host = spec.resources.host
         if requested_host != "auto":
             try:

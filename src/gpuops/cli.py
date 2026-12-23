@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from gpuops.cli_errors import CommandError, error_payload, print_error
 from gpuops.config import MONITOR_TIMEOUT_SECONDS, select_client_targets, select_targets
 from gpuops.contracts import validate_run_id
-from gpuops.control import SubmissionResult
+from gpuops.control import HostSelectionError, SubmissionResult, require_targets
 from gpuops.models import ACTIVE_JOB_STATUSES, JobSpec, validate_new_submission
 from gpuops.monitor import MonitorService, ServerTarget
 from gpuops.monitor.formatting import format_doctor_table, format_status_table
@@ -326,7 +326,8 @@ async def _run_deploy_command(args: argparse.Namespace) -> int:
     try:
         targets = select_targets(args.server) if not args.ssh_alias else ()
         hosts = args.ssh_alias or [target.ssh_host for target in targets]
-    except (OSError, ValueError) as error:
+        require_targets(hosts)
+    except (OSError, ValueError, HostSelectionError) as error:
         print_error(error_payload(error), as_json=args.as_json)
         return 1
     by_host = {target.ssh_host: target.id for target in targets}
@@ -485,6 +486,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 RemoteTarget(target.id, target.ssh_host)
                 for target in select_client_targets(server_ids)
             )
+            require_targets(targets)
         if args.command == "queue":
             rows = await _collect_queues(transport, targets)
             outcome = _aggregate_outcome(
@@ -696,17 +698,7 @@ def _run_worker_command(args: argparse.Namespace) -> int:
 
 
 async def _run_remote_command(args: argparse.Namespace, targets: tuple[ServerTarget, ...]) -> int:
-    if not targets:
-        print_error(
-            error_payload(
-                CommandError(
-                    "no_servers_registered",
-                    "No servers configured; run gpuops server add SSH_ALIAS first.",
-                )
-            ),
-            as_json=args.as_json,
-        )
-        return 1
+    require_targets(targets)
     service = MonitorService(targets, timeout_seconds=args.timeout)
     if args.command == "status":
         from gpuops.status import collect_worker_health, format_worker_health

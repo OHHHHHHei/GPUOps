@@ -130,6 +130,47 @@ def test_worker_persists_observed_results_after_recovery_and_cancellation(
         assert tick.started == [record.run_id]
 
 
+@pytest.mark.parametrize("publish_result", [False, True])
+def test_finished_receipt_waits_for_exit_before_deciding_missing_result(
+    tmp_path, monkeypatch, publish_result
+) -> None:
+    store = QueueStore(tmp_path / "queue")
+    record = starting_record(store)
+    supervisor = finished_supervisor(tmp_path, record, 0)
+    paths = SupervisorPaths.create(tmp_path / "runs", record.run_id)
+    pending = paths.result.with_suffix(".pending")
+    paths.result.rename(pending)
+    supervisor.storage = store.storage
+    reservation = store.storage.reserve_log_capacity(record.run_id, 1024)
+    worker = Worker(store, idle_scheduler(), DurableSupervisorLauncher(supervisor))
+    exited = False
+
+    def groups_gone(receipt):
+        if exited and publish_result:
+            pending.rename(paths.result)
+        return exited
+
+    monkeypatch.setattr(supervisor, "process_groups_gone", groups_gone)
+    first = worker.tick()
+    assert first.errors == {} and first.completed == []
+    assert store.get(record.run_id).status == JobStatus.RUNNING
+    assert reservation.exists()
+
+    exited = True
+    second = worker.tick()
+    assert second.errors == {} and second.completed == [record.run_id]
+    assert not reservation.exists()
+    settled = store.get(record.run_id)
+    if publish_result:
+        assert settled.status == JobStatus.SUCCEEDED
+        assert settled.exit_code == 0
+    else:
+        assert settled.status == JobStatus.FAILED
+        assert settled.exit_code is None
+        assert "without a durable result" in settled.failure_reason
+    assert worker.tick().completed == []
+
+
 def test_completion_race_retries_durable_result_without_relaunch(tmp_path, monkeypatch) -> None:
     store = QueueStore(tmp_path / "queue")
     record = starting_record(store)

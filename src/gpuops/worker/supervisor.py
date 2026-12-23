@@ -550,52 +550,35 @@ class DurableSupervisorLauncher:
         return self._launch_info(receipt)
 
     def poll(self, job: Any) -> int | None:
-        result, receipt = self._result_and_receipt(job)
-        if result is not None:
-            assert receipt is not None
-            if not self.supervisor.process_groups_gone(receipt):
-                return None
-            self.supervisor.release_log_reservation(job.run_id)
-        if result is None:
-            if receipt is None:
-                raise InvalidReceipt("running job has no supervisor receipt")
-            if job.launch is not None and job.launch.external_id != receipt.launch_token:
-                raise InvalidReceipt("job launch token does not match supervisor receipt")
-            if receipt.status == "finished":
-                raise SupervisorError("supervisor finished without a durable result")
-            supervisor_state = process_identity.process_group_state(
-                receipt.supervisor,
-                self.supervisor.proc_root,
-            )
-            child_state = (
-                process_identity.process_group_state(receipt.child, self.supervisor.proc_root)
-                if receipt.child is not None
-                else "gone"
-            )
-            if supervisor_state != "gone" or child_state != "gone":
-                return None
-            self.supervisor.release_log_reservation(job.run_id)
-            return 125
-        return result.exit_code
+        receipt = self.supervisor.reconcile(job.run_id)
+        if receipt is None:
+            raise InvalidReceipt("running job has no supervisor receipt")
+        if job.launch is not None and job.launch.external_id != receipt.launch_token:
+            raise InvalidReceipt("job launch token does not match supervisor receipt")
+        if not self.supervisor.process_groups_gone(receipt):
+            return None
+
+        # The supervisor publishes its finished receipt before the final result.
+        # Read the result after both groups exit so a pending write can finish.
+        result = self._read_result(job.run_id, receipt)
+        self.supervisor.release_log_reservation(job.run_id)
+        return result.exit_code if result is not None else 125
 
     def result(self, job: Any) -> SupervisorResult | None:
         """Return only an observed, identity-matched result, including after cancel."""
-
-        result, _receipt = self._result_and_receipt(job)
+        receipt = self.supervisor.reconcile(job.run_id)
+        result = self._read_result(job.run_id, receipt)
+        if result and job.launch is not None and job.launch.external_id != result.launch_token:
+            raise InvalidReceipt("job launch token does not match supervisor result")
         return result
 
-    def _result_and_receipt(
-        self, job: Any
-    ) -> tuple[SupervisorResult | None, SupervisorReceipt | None]:
-        result = self.supervisor.poll(job.run_id)
-        receipt = self.supervisor.reconcile(job.run_id)
-        if result is None:
-            return None, receipt
-        if receipt is None or receipt.launch_token != result.launch_token:
+    def _read_result(
+        self, run_id: str, receipt: SupervisorReceipt | None
+    ) -> SupervisorResult | None:
+        result = self.supervisor.poll(run_id)
+        if result and (receipt is None or receipt.launch_token != result.launch_token):
             raise InvalidReceipt("supervisor result has no matching receipt")
-        if job.launch is not None and job.launch.external_id != result.launch_token:
-            raise InvalidReceipt("job launch token does not match supervisor result")
-        return result, receipt
+        return result
 
     def cancel(self, job: Any) -> bool:
         expected_token = job.launch.external_id if job.launch is not None else None

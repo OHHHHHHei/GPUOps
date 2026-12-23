@@ -200,16 +200,19 @@ class Worker:
             except Exception as error:
                 result.errors[record.run_id] = f"poll failed: {error}"
                 continue
-            target = JobStatus.SUCCEEDED if exit_code == 0 else JobStatus.FAILED
+            failure_reason = None
+            if observed_exit_code is None:
+                failure_reason = "supervisor exited without a durable result"
+            elif observed_exit_code != 0:
+                failure_reason = f"process exited with code {observed_exit_code}"
+            target = JobStatus.SUCCEEDED if observed_exit_code == 0 else JobStatus.FAILED
             try:
                 self.store.transition(
                     record.run_id,
                     target,
                     expected_status=JobStatus.RUNNING,
                     expected_revision=record.revision,
-                    failure_reason=(
-                        None if exit_code == 0 else f"process exited with code {exit_code}"
-                    ),
+                    failure_reason=failure_reason,
                     exit_code=observed_exit_code,
                     launch_error=launch_error,
                     now=utc_now(),

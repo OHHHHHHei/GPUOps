@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from gpuops.cli_errors import CommandError, error_payload
 from gpuops.config import select_client_targets
@@ -206,12 +206,14 @@ async def wait_for_jobs(
     jobs: list[JobKey],
     *,
     timeout: float | None,
-    fail_fast: bool,
+    until: Literal["complete", "failure", "snapshot", "change"],
 ) -> dict[str, Any]:
-    """Wait in this process, retaining completed observations across temporary outages."""
+    """Use the same batched read for snapshots, transitions and terminal outcomes."""
+    watching = until in ("snapshot", "change")
     latest: dict[JobKey, JobRecord] = {}
     unavailable: dict[JobKey, str] = {}
     observations: dict[JobKey, dict[str, Any]] = {}
+    changed: dict[JobKey, str] = {}
     remaining = dict.fromkeys(jobs)
     deadline = monotonic() + timeout if timeout is not None else None
     earlier: set[JobKey] = set()
@@ -224,6 +226,11 @@ async def wait_for_jobs(
             check = WatchRound()
             try:
                 await check.collect(transport, requests)
+            except asyncio.CancelledError:
+                # Never present a previous sample as fresh when a slower host missed the deadline.
+                for key in remaining.keys() - check.jobs_observed.keys():
+                    unavailable.setdefault(key, "query interrupted before a reply")
+                raise
             finally:
                 # A timeout on one host must keep results already returned by another.
                 for key, observation in check.jobs_observed.items():
@@ -231,6 +238,12 @@ async def wait_for_jobs(
                         unavailable[key] = observation
                         continue
                     unavailable.pop(key, None)
+                    if (
+                        until == "change"
+                        and key in latest
+                        and latest[key].status != observation.status
+                    ):
+                        changed[key] = latest[key].status.value
                     latest[key] = observation
                     observations[key] = check.observations.get(key, {})
                     if observation.status.terminal:
@@ -240,10 +253,17 @@ async def wait_for_jobs(
                 # compatible RPC endpoint, including during Worker upgrades.
                 if error["scope"] == "worker":
                     continue
-                if error["scope"] == "watch" and error["error_code"] == "transport_error":
+                if (
+                    not watching
+                    and error["scope"] == "watch"
+                    and error["error_code"] == "transport_error"
+                ):
                     continue
                 raise CommandError(error["error_code"], error["error"])
-            if fail_fast and any(
+            # An already finished sibling belongs to the baseline on each invocation.
+            if until == "snapshot" or changed:
+                return
+            if until == "failure" and any(
                 job.status in {JobStatus.FAILED, JobStatus.CANCELLED} for job in latest.values()
             ):
                 return
@@ -265,7 +285,7 @@ async def wait_for_jobs(
     else:
         if earlier and not remaining:
             await _recheck_results(transport, earlier, observations, deadline)
-        if any(job.status != JobStatus.SUCCEEDED for job in latest.values()):
+        if not watching and any(job.status != JobStatus.SUCCEEDED for job in latest.values()):
             result = error_payload(
                 CommandError("job_unsuccessful", "a job failed or was cancelled")
             )
@@ -273,7 +293,12 @@ async def wait_for_jobs(
     rows = []
     for key in jobs:
         target, run_id = key
-        row = job_outcome(target.server_id, run_id, latest.get(key))
+        job = latest.get(key)
+        row = job_outcome(target.server_id, run_id, job)
+        if key in changed:
+            row["previous_status"] = changed[key]
+        if watching and job and job.allocation:
+            row["allocated_gpus"] = job.allocation.gpu_indices
         if key in unavailable:
             row["observation_error"] = unavailable[key]
         elif observations.get(key):
@@ -283,6 +308,6 @@ async def wait_for_jobs(
     return {
         **result,
         "all_terminal": not remaining,
-        "pending_run_ids": [run_id for _, run_id in remaining],
+        **({} if watching else {"pending_run_ids": [run_id for _, run_id in remaining]}),
         "jobs": rows,
     }

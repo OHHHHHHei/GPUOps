@@ -279,6 +279,9 @@ def test_invalid_inputs_are_visible_but_have_no_remote_job_to_wait_for(lab):
     remote.invoke("submit", path + ".bad", path, "--batch", "mixed", code=1)
     value = remote.invoke("wait", "--batch", "mixed")
     assert value["skipped_indices"] == [1] and len(value["jobs"]) == 1
+    observed = remote.invoke("watch", "--batch", "mixed")
+    assert observed["batch_id"] == "mixed" and observed["skipped_indices"] == [1]
+    assert observed["jobs"][0]["run_id"] == value["jobs"][0]["run_id"]
     remote.invoke("submit", path + ".bad", "--batch", "empty", code=1)
     assert remote.invoke("wait", "--batch", "empty", code=1)["error_code"] == "batch_empty"
 

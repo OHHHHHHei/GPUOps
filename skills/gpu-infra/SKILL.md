@@ -24,9 +24,10 @@ available. Verify the target before overriding it with `--server ID`.
 
 Start with the small JSON view. On `gpuops.cli/v2`:
 
-- `status --json` shows GPU capacity and `worker.ready`. Use `status --server ID
+- `status --json` returns a server array with GPU capacity and `worker.ready`.
+  Use `status --server ID
   --full --json` for process ownership. Use `doctor` or `fleet status` for diagnostics.
-- `queue --json` shows active jobs. `history --json` returns ten terminal jobs.
+- `queue --json` lists active jobs in `servers[].jobs`. `history --json` returns ten terminal jobs.
   Continue with `--cursor` from `next_cursor`. For `recap`, `batch list` and
   `followup list`, continue with `--offset` from `next_offset`. Keep filters.
   Check partial results and offline hosts before concluding a job is missing.
@@ -35,8 +36,8 @@ Start with the small JSON view. On `gpuops.cli/v2`:
   `queue_wait` for past delays. On failure, check `failure` and `next_action`.
   Per-card `memory_peaks` are observed lower bounds. Check samples and gaps.
   A null peak means missing evidence. Never reduce a request from this alone.
-  Use `--full` for commands
-  or environment. Start with `logs RUN_ID --json`
+  Use `--full` for commands or environment. Queued jobs may have no log.
+  After launch, start with `logs RUN_ID --json`
   (4 KiB). If truncated and the original error is missing, increase
   `--tail-bytes` to 16384, then 65536. Later ranks may only show secondary
   errors. For `console_incomplete`, check artifacts for missing evidence.
@@ -111,7 +112,11 @@ ready Worker can queue jobs while GPU telemetry recovers.
 ## Choose who waits for completion
 
 Choose one owner per comparison. For submission alone, skip both.
-A brief startup check is fine.
+For one snapshot of selected states and GPU indices, use `watch RUN_ID ...
+--json` or `watch --batch ID --json`. Only if a transition matters, add
+`--until-change` to compare against the first read. Check `jobs[].status` and
+`previous_status`. Exit 0 means a successful read. Avoid polling with short
+`wait` deadlines or a loop of per-job log reads.
 
 - **Agent waits.** Use an existing trigger alone, or run one
   `wait --batch ID --json` or `wait RUN_ID ... --json` for the entire group

@@ -381,7 +381,7 @@ def control_view(args: argparse.Namespace, payload: Row) -> Row:
             for row in payload["submissions"]
         ]
         return {**payload, "submissions": rows}
-    if command == "wait" and payload.get("all_terminal") is False:
+    if command == "watch" or (command == "wait" and payload.get("all_terminal") is False):
         return {**payload, "jobs": [interim_job(row) for row in payload["jobs"]]}
     if "jobs" in payload:
         return {**payload, **outcomes_view(payload["jobs"])}

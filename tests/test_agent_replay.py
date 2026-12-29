@@ -1,0 +1,194 @@
+"""Offline policy replay. Use pytest -s for per-strategy CLI, RPC and stdout counts."""
+
+import asyncio
+import json
+import os
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+
+import pytest
+
+from gpuops.cli import main
+from gpuops.control import RemoteTarget, SubmissionJournal, journal_directory
+from gpuops.models import JobRecord, JobSpec
+from gpuops.transport import SshWorkerTransport
+
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class Replay:
+    """Drive the real CLI with synthetic RPC replies and virtual time."""
+
+    def __init__(self):
+        self.ids = [f"sample-{i:02d}-20260101T000000Z-trial-{i:04d}" for i in range(12)]
+        self.records = {}
+        journal = SubmissionJournal(journal_directory())
+        for i, run in enumerate(self.ids):
+            host = f"gpu0{1 + i % 2}"
+            spec = JobSpec(
+                id=f"trial-{i}",
+                project="example",
+                command=["train"],
+                working_directory="/example/experiment",
+                resources={"host": host},
+                metadata={"variant": str(i), "result_path": f"results/{i}/metrics.json"},
+            )
+            record = JobRecord(run_id=run, spec=spec, created_at=START, updated_at=START)
+            journal.create_pending(
+                run_id=run,
+                target=RemoteTarget(host, f"lab-{host}"),
+                request_spec=spec,
+                frozen_spec=spec,
+                now=START,
+            )
+            journal.mark_accepted(run, record, now=START)
+            self.records[run] = record.model_dump(mode="json")
+        self.reset()
+
+    def reset(self, seconds=0):
+        self.seconds = seconds
+        self.rpcs = 0
+        self.output = []
+
+    async def sleep(self, delay):
+        if self.deadline is not None and self.seconds + delay >= self.deadline:
+            self.seconds = self.deadline
+            raise asyncio.TimeoutError
+        self.seconds += delay
+        assert self.seconds <= 2400, "polling did not stop"
+
+    def record(self, target, run):
+        record = self.records[run].copy()
+        assert record["spec"]["resources"]["host"] == target.server_id
+        if self.seconds >= 2070:
+            record.update(
+                status="running",
+                launch={"pid": 1000, "started_at": (START + timedelta(seconds=2070)).isoformat()},
+                allocation={
+                    "server_id": target.server_id,
+                    "gpu_indices": [self.ids.index(run) // 2],
+                    "worker_id": "test",
+                    "lease_token": "private",
+                    "leased_at": START.isoformat(),
+                    "lease_expires_at": (START + timedelta(hours=1)).isoformat(),
+                },
+            )
+        if self.seconds >= 2130 and run == self.ids[0]:
+            record.update(
+                status="failed",
+                exit_code=1,
+                finished_at=(START + timedelta(seconds=2130)).isoformat(),
+            )
+        return record
+
+    async def rpc(self, target, method, params):
+        self.rpcs += 1
+        if method == "show":
+            job = self.record(target, params["run_id"])
+            return {
+                "job": job,
+                "explanation": {
+                    "code": job["status"],
+                    "message": f"Job is {job['status']}",
+                    "observed_at": START.isoformat(),
+                    "waiting": False,
+                    "details": {},
+                },
+            }
+        if method == "logs":
+            return {
+                "content": "failed" if self.seconds >= 2130 else f"step {self.seconds}",
+                "source": "console",
+                "modified_at": self.seconds,
+                "sampled_at": self.seconds,
+                "utc_offset_seconds": 0,
+                "truncated": False,
+            }
+        assert method == "watch"
+        return {"worker": {}, "jobs": {run: self.record(target, run) for run in params["run_ids"]}}
+
+    def cli(self, *args, code=0):
+        self.deadline = (
+            self.seconds + int(args[args.index("--timeout") + 1]) if "--timeout" in args else None
+        )
+        with redirect_stdout(StringIO()) as out:
+            assert main([*args, "--json"]) == code
+        self.output.append(out.getvalue())
+        return json.loads(self.output[-1])
+
+    def measure(self, name):
+        size = sum(len(line.encode()) for line in self.output)
+        counts = dict(commands=len(self.output), rpc=self.rpcs, stdout_bytes=size)
+        if os.getenv("GPUOPS_REPLAY_TOKENS") == "1":
+            import tiktoken
+
+            encoder = tiktoken.get_encoding("o200k_base")
+            counts["tokens"] = sum(len(encoder.encode_ordinary(line)) for line in self.output)
+        print(name, counts)
+        return size
+
+
+@pytest.fixture
+def replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    trial = Replay()
+    monkeypatch.setattr(SshWorkerTransport, "_rpc", trial.rpc)
+    monkeypatch.setattr(asyncio, "sleep", trial.sleep)
+    return trial
+
+
+def test_wait_policy(replay):
+    group = replay.ids[:4]
+    for _ in range(23):
+        pending = replay.cli("wait", *group, "--timeout", "90", "--fail-fast", code=124)
+        assert pending["error_code"] == "wait_timeout"
+        assert pending["pending_run_ids"] == group
+    failed = replay.cli("wait", *group, "--timeout", "90", "--fail-fast", code=1)
+    assert failed["error_code"] == "job_unsuccessful" and not failed["all_terminal"]
+    size = replay.measure("repeated deadlines")
+    assert (len(replay.output), replay.rpcs) == (24, 144)
+
+    replay.reset()
+    assert replay.cli("wait", *group, "--fail-fast", code=1) == failed
+    assert replay.measure("first failure") < size / 10
+    assert (replay.seconds, replay.rpcs) == (2130, 144)
+
+    replay.reset()
+    report = replay.cli("watch", *group, "--until-change")
+    assert not report["all_terminal"] and {j["status"] for j in report["jobs"]} == {"running"}
+    assert all(row["previous_status"] == "queued" for row in report["jobs"])
+    assert (replay.seconds, replay.rpcs) == (2070, 140)
+    assert replay.measure("first status change") < size / 10
+
+
+def test_snapshot_cost(replay):
+    replay.reset(2070)
+    details = [replay.cli("job", run)["job"] for run in replay.ids]
+    size = replay.measure("individual reads")
+    assert (len(details), replay.rpcs) == (12, 12)
+    replay.reset(2070)
+    rows = replay.cli("watch", *replay.ids)["jobs"]
+    assert [(r["run_id"], r["status"], r["allocated_gpus"]) for r in rows] == [
+        (j["run_id"], j["status"], j["allocation"]["gpu_indices"]) for j in details
+    ]
+    assert (len(replay.output), replay.rpcs) == (1, 2)
+    assert replay.measure("grouped read") < size / 3
+
+
+def test_terminal_diagnosis_without_periodic_log_reads(replay):
+    """Equivalent only when the caller needs the terminal evidence, not live progress."""
+    run = replay.ids[0]
+    for i in range(10):
+        replay.seconds = 2070 + 7 * i
+        detail = replay.cli("job", run)
+        log = replay.cli("logs", run)
+        assert detail["job"]["status"] == ("failed" if i == 9 else "running")
+    size = replay.measure("periodic job and logs")
+    replay.reset(2070)
+    result = replay.cli("wait", run, code=1)
+    assert result["error_code"] == "job_unsuccessful"
+    assert replay.cli("job", run) == detail
+    assert replay.cli("logs", run)["content"] == log["content"]
+    assert (len(replay.output), replay.rpcs) == (3, 5)
+    assert replay.measure("terminal diagnosis") < size / 4

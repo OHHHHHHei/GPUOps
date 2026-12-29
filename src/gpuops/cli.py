@@ -143,18 +143,30 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--json", action="store_true", dest="as_json")
 
     wait = subparsers.add_parser("wait", help="wait here for one or more jobs without messaging")
-    wait.add_argument("run_ids", nargs="*", metavar="RUN_ID")
-    wait.add_argument("--batch", help="wait for all accepted members of a complete local batch")
-    wait.add_argument("--server", help="registered destination for jobs without a local journal")
-    wait.add_argument(
-        "--timeout", type=int, metavar="SECONDS", help="optional limit (default: none)"
-    )
+    watch = subparsers.add_parser("watch", help="read selected job states and GPU allocations")
+    for command in (wait, watch):
+        command.add_argument("run_ids", nargs="*", metavar="RUN_ID")
+        command.add_argument("--batch", help="use accepted members of a complete local batch")
+        command.add_argument("--server", help="destination for jobs without a local journal")
+        command.add_argument("--timeout", type=int, metavar="SECONDS", help="optional time limit")
+        command.add_argument("--json", action="store_true", dest="as_json")
+        add_detail(command)
     wait.add_argument(
         "--fail-fast",
-        action="store_true",
+        dest="until",
+        action="store_const",
+        const="failure",
+        default="complete",
         help="return on any failure or cancellation, including earlier ones",
     )
-    wait.add_argument("--json", action="store_true", dest="as_json")
+    watch.add_argument(
+        "--until-change",
+        dest="until",
+        action="store_const",
+        const="change",
+        default="snapshot",
+        help="wait for a status change from the first read, or return if all are terminal",
+    )
 
     batch = subparsers.add_parser(
         "batch", help="inspect, list, resume or annotate experiment batches"
@@ -217,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     fleet.add_argument("--server", action="append")
     fleet.add_argument("--json", action="store_true", dest="as_json")
 
-    for command in (status, submit, wait, queue, history, job, logs, cancel, reconcile, fleet):
+    for command in (status, submit, queue, history, job, logs, cancel, reconcile, fleet):
         add_detail(command)
     add_detail(recap, paged=True)
     add_detail(batch, paged=True)
@@ -302,12 +314,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.project and args.action != "list":
                 raise CommandError("invalid_argument", "--project is only available for batch list")
-        if args.command == "wait" and (
-            bool(args.batch) == bool(args.run_ids) or (args.batch and args.server)
-        ):
-            raise CommandError("invalid_argument", "use RUN_ID... [--server ID] or --batch ID")
-        if args.command == "wait" and args.timeout is not None and args.timeout <= 0:
-            raise CommandError("invalid_argument", "--timeout must be positive")
+        if args.command in {"wait", "watch"}:
+            if bool(args.batch) == bool(args.run_ids) or (args.batch and args.server):
+                raise CommandError("invalid_argument", "use RUN_ID... [--server ID] or --batch ID")
+            if args.timeout is not None and args.timeout <= 0:
+                raise CommandError("invalid_argument", "--timeout must be positive")
         if args.command == "followup" and args.followup_command == "register":
             if args.server is not None and not args.run_ids:
                 raise CommandError("invalid_argument", "use --server only with --run-id")
@@ -375,6 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "batch",
         "recap",
         "wait",
+        "watch",
         "queue",
         "history",
         "job",
@@ -526,7 +538,7 @@ async def _run_wait_command(args: argparse.Namespace) -> int:
             JobReference(run_id=run_id, server_id=args.server)
             for run_id in dict.fromkeys(args.run_ids)
         )
-    active = current_chat_followups(jobs)
+    active = current_chat_followups(jobs) if args.until != "snapshot" else []
     if active:
         print(
             "This chat already has follow-ups for these jobs. "
@@ -556,7 +568,7 @@ async def _run_wait_command(args: argparse.Namespace) -> int:
             SshWorkerTransport(timeout_seconds=WATCH_TIMEOUT_SECONDS),
             jobs,
             timeout=args.timeout,
-            fail_fast=args.fail_fast,
+            until=args.until,
         )
     except asyncio.CancelledError:
         if not interrupted:
@@ -605,7 +617,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
             }
             print_json(payload, pretty=not args.as_json)
             return 0
-        if args.command == "wait":
+        if args.command in {"wait", "watch"}:
             return await _run_wait_command(args)
         transport = SshWorkerTransport()
         if args.command == "submit" and len(args.job_files) == 1 and not args.batch:

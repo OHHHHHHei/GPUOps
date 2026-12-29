@@ -30,6 +30,7 @@ not configure that `PATH` entry.
 | Submit | `gpuops submit job.json --json` | Save `run_id`; confirm `submission_state: accepted`. |
 | Submit a batch | `gpuops submit baseline.json candidate.json --json` | Inspect every entry of `submissions[]`, including on exit 1. |
 | Wait in this process | `gpuops wait RUN_ID ... --json` | Run once per group, without a time limit by default. Read all `jobs[]` even on failure. |
+| Check selected jobs | `gpuops watch RUN_ID ... --json` | Read `jobs[].status` and `allocated_gpus`. Add `--until-change` only when a change calls for action. |
 | Inspect active work | `gpuops queue --json` | Active summaries in `servers[].jobs` and per-server errors. |
 | Inspect completed work | `gpuops history --json` | Recent terminal summaries in `jobs`, plus `next_cursor`. |
 | Understand a job | `gpuops job RUN_ID --json` | `job.status`, `explanation.code`, `next_action` and any blocker message. |
@@ -247,7 +248,7 @@ new one. `reconcile` without a run ID explicitly retries **all** pending entries
 
 | Intent | Effect on experiments |
 | --- | --- |
-| `job`, `batch ID`, `wait`, `recap`, `reconcile --list` | Read-only. Stopping a wait leaves the jobs running. |
+| `job`, `batch ID`, `watch`, `wait`, `recap`, `reconcile --list` | Read-only. Stopping a wait leaves the jobs running. |
 | `reconcile RUN_ID`, `batch resume ID` | May submit the original request if absent, including unattempted valid batch members. |
 | Fresh `submit`, including `submit --batch NAME` | Creates new run identities. |
 | `cancel RUN_ID` | Requests termination. Only the first request time and optional reason are saved. Use a reason safe for follow-up receipts. |

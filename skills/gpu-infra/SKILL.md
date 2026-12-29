@@ -156,8 +156,8 @@ Omit `target` in the original supported chat. See the
 - Prefer `mode: "all_terminal"` for one message covering the whole comparison.
   Use `per_job` only when each result needs independent action or the user
   requests individual messages.
-- Keep `action` short. State the agreed task and limits. Put optional
-  background and file paths in `context`. Avoid repeating CLI instructions.
+- Keep `action` short. Put optional background in `context` as a flat
+  object of string keys and string values.
 - Set `notify` to `none` unless the user requested email. Choose
   `analysis_complete` for one email after recording the analysis.
 
@@ -165,6 +165,10 @@ In an Orca structured chat, check that registration returns `harness: orca-chat`
 GPUOps uses the outer chat ID and the configured `orca-chat` adapter. If
 unbound, check `followup capabilities --json` for `origin_error`. Report the
 failed handoff and keep the original jobs. Never substitute an inner thread ID.
+
+Capture exit status and complete JSON before filtering. A pipe to `head`
+can hide a failure or truncate a receipt. If ACK output was lost, inspect
+`followup show EVENT_ID --receipt-only --json` without claiming the event.
 
 Run the completion message's ACK command first. Continue only when `ok` and
 `first_receipt` are true. Use `details_command` for saved context or whenever
@@ -183,8 +187,8 @@ here. Record findings with `followup complete EVENT_ID --summary TEXT --json`. S
   `reconcile --list --json` to find pending IDs locally. Bare `reconcile`
   retries **all** pending entries. Journals are local to each machine.
 
-Never replace an uncertain submission with a fresh one or automatically
-retry permanent errors.
+If the shell blocked launch, fix access before retrying. Never replace an
+uncertain submission with a fresh one or automatically retry permanent errors.
 
 Use `cancel RUN_ID --reason TEXT --json` for authorized cancellations. Keep
 the reason brief and safe to share in follow-up receipts. The first

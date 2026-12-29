@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from pydantic import ValidationError
+
 from gpuops.cli_errors import error_payload, print_error
 from gpuops.cli_output import (
     PAGE_SIZE,
@@ -79,6 +81,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
             add_detail(view)
             view.add_argument(
                 "--context-only", action="store_true", help="read only the registered context"
+            )
+            view.add_argument(
+                "--receipt-only",
+                action="store_true",
+                help="inspect delivery and receipt state without acknowledging an event",
             )
         elif name in {"stop", "retry", "acknowledge", "complete", "list"}:
             add_detail(command, paged=name == "list")
@@ -155,6 +162,20 @@ def _receipt(row: Row) -> Row:
         "background_error",
         "background_message",
     )
+
+
+def _delivery_status(row: Row) -> Row:
+    """Return evidence of receipt without replaying an action or granting ownership."""
+    if "members" in row:
+        summary = _group_view(row, "list")
+        return {
+            **pick(summary, "id", "status", "job_count", "event_counts", "has_errors"),
+            "needs_user": any(e.get("needs_user") for e in row["events"]),
+        }
+    status = {k: row[k] for k in ("id", "status", "received_at", "needs_user")}
+    if row.get("error") or row.get("email_error"):
+        status["has_errors"] = True
+    return status
 
 
 def _acknowledgement(event: Followup, result: Row) -> Row:
@@ -300,7 +321,9 @@ def _list_page(store: FollowupStore, root: Path, offset: int, limit: int) -> Row
 def _output(args: argparse.Namespace, result: Row) -> None:
     action = args.followup_command
     if not getattr(args, "full", False):
-        if "members" in result:
+        if action == "show" and args.receipt_only:
+            result = _delivery_status(result)
+        elif "members" in result:
             result = _group_view(result, action)
         elif action == "show" and not args.context_only:
             result = {
@@ -425,6 +448,15 @@ def run_command(args: argparse.Namespace) -> int:
                 record = (group_store if is_group else store).get(args.followup_id)
                 _output(args, {"context": record.context})
                 return 0
+            if action == "show" and args.receipt_only and not is_group:
+                record = store.get(args.followup_id)
+                _output(
+                    args,
+                    record.model_dump(
+                        mode="json", exclude={"job", "message", "context", "outcomes"}
+                    ),
+                )
+                return 0
             if is_group:
                 result = (
                     stop_group(group_store, store, args.followup_id)
@@ -465,7 +497,13 @@ def run_command(args: argparse.Namespace) -> int:
                 elif action == "stop":
                     background.sync_locked(store)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print_error(error_payload(error), as_json=args.as_json)
+        payload = error_payload(error)
+        if action == "show" and args.receipt_only:
+            if isinstance(error, FileNotFoundError):
+                payload["error"] = "No local record yet. Check the group ID for pending events."
+            elif isinstance(error, (OSError, ValidationError)):
+                payload["error"] = "Could not read the saved follow-up. Check the local record."
+        print_error(payload, as_json=args.as_json)
         return 1
     _output(args, result)
     return 0

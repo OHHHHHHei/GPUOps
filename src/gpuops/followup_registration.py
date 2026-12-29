@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import (
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from gpuops.antigravity_delivery import AntigravityAgentAPI
 from gpuops.followup_delivery import ORCA_CHAT, adapter_session_id
@@ -38,6 +44,17 @@ class FollowupRequest(StrictModel):
     context: dict[str, str] = Field(default_factory=dict)
     resume: bool = True
     notify: Literal["none", "terminal", "analysis_complete"] = "none"
+
+    @field_validator("context", mode="wrap")
+    @classmethod
+    def validate_context(
+        cls, value: object, handler: ValidatorFunctionWrapHandler
+    ) -> dict[str, str]:
+        try:
+            return handler(value)
+        except ValidationError:
+            # A field error for each nested key would echo user-provided context labels.
+            raise ValueError("use an object with string keys and string values") from None
 
     @model_validator(mode="after")
     def require_followup_action(self) -> FollowupRequest:

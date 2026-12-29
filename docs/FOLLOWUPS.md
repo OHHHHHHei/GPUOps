@@ -63,7 +63,9 @@ A different explicit action is a conflict. Check `existing_followup_ids`
 before relying on overlapping registrations. Only an ACK confirms receipt.
 
 Use a document for a named group, per-job delivery, email, extra context
-or an explicit destination.
+or an explicit destination. Use a flat JSON object of string keys and
+string values for `context`. Put instructions in `action`. For a simple
+request the registration shortcuts accept `--action TEXT` directly.
 
 ```sh
 gpuops followup register examples/followup.example.json --json
@@ -175,6 +177,22 @@ appears once. Use `--offset` with `next_offset` for the next page. Use
 `show ID` for the action and outcomes. Reserve `list --full` for exporting
 history outside the model context. Check `first_receipt` even on a short ACK.
 An earlier summary may be abbreviated with `summary_truncated: true`.
+
+### Check a missing receipt
+
+Run `gpuops followup show GROUP_ID --receipt-only --json` to check event
+counts before delivery. A preallocated ID can still be `pending` with no
+event file. Once the event exists, use
+`gpuops followup show EVENT_ID --receipt-only --json` to see whether the
+original chat acknowledged it. `queued` indicates transport acceptance.
+`received` and `completed` indicate a recorded receipt.
+
+Read the complete JSON and exit code of a registration or ACK before
+filtering it. A pipeline can hide a failure or truncate a successful
+first receipt. After an interrupted ACK, checking receipt state does
+not consume the first receipt or grant permission to repeat analysis.
+If already received, recover the original turn or explicitly resume it
+in the original chat. Use regular `show` to read a saved summary.
 
 ### Check whether jobs already have a follow-up
 

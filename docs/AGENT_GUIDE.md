@@ -345,6 +345,16 @@ finish, compact output skips routine context and healthy result paths. Read
 
 ### Hand off to GPUOps
 
+Capture the exit code and complete JSON of `register`, `acknowledge` and
+`complete` before processing their output. A successful formatter can mask
+a rejected registration. If the host prevents the command from starting,
+resolve that first. When submission may have reached the server, reconcile
+the original ID before considering another submission.
+
+If the ACK output was lost, `gpuops followup show EVENT_ID --receipt-only
+--json` checks delivery without taking ownership. A duplicate ACK cannot
+recover the first receipt. Use the group ID to check pending events.
+
 Register once with `gpuops followup register --batch ID --json` or
 `gpuops followup register --run-id A --run-id B --json`. Use one `--run-id`
 per job. An optional `--action TEXT` can specify the agreed deliverable.

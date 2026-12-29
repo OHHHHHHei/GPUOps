@@ -351,6 +351,15 @@ returns `first_receipt`: true only when this call first marks the event received
 false for an already received/completed event. A delivered duplicate must stop
 when this flag is false. The flag is not persisted in the event schema.
 
+Use `followup show ID --receipt-only --json` for a read-only check. An event
+returns `id`, `status`, `received_at` (nullable) and `needs_user`. A group
+returns `id`, `status`, `job_count`, `event_counts` and `needs_user` across
+its events. Either view can include `has_errors: true`. Inspect the regular
+view for details. The receipt view omits actions, session IDs, context,
+outcomes, summaries, and `first_receipt`. It cannot claim an event or
+authorize analysis. Use only one of `--receipt-only`, `--context-only`
+and `--full`.
+
 `list` pages the newest groups and ungrouped events together. `total` counts
 each group once. `groups[]` summarizes member and event counts. `followups[]`
 covers events without a readable parent. `event_counts` covers all events

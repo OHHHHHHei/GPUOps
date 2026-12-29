@@ -253,8 +253,11 @@ async def wait_for_jobs(
                 # compatible RPC endpoint, including during Worker upgrades.
                 if error["scope"] == "worker":
                     continue
+                # Preserve the baseline across outages. A snapshot or a change
+                # on another host is already due, so report a partial read now.
                 if (
-                    not watching
+                    until != "snapshot"
+                    and not changed
                     and error["scope"] == "watch"
                     and error["error_code"] == "transport_error"
                 ):

@@ -200,27 +200,37 @@ per-host downgrade is performed.
 
 ## Observe selected jobs
 
-Use `gpuops watch RUN_ID ... [--server ID] --json` for a single snapshot.
+Use `gpuops queue --json` for all active jobs. Use
+`gpuops watch RUN_ID ... [--server ID] --json` for a snapshot of selected
+jobs, including finished members.
 `gpuops watch --batch ID --json` selects the accepted members when invoked
 and includes `batch_id` and `skipped_indices`. Both forms use the same saved
 destinations, ordering, deduplication and per-server reads as `wait`.
 
-`--until-change` uses the first read as its baseline. If all members are
-terminal it returns immediately. Otherwise it checks unfinished jobs every
-30 seconds until a status differs, including a transition to a terminal state.
+`--until-change` uses each job's first successful read as its baseline.
+It returns immediately if all members are terminal. Otherwise it checks
+unfinished jobs every 30 seconds until a status changes.
 Only changed rows include `previous_status`. A previously finished sibling
 will not trigger another return. Transitions before the first read or between
-samples can be missed. Progress and log updates alone do not cause a return.
-Use `wait` for final outcomes and `wait --fail-fast` for the first failure.
+samples can be missed. Each invocation starts fresh. Before waiting again,
+compare a snapshot with the previous response to catch changes during
+analysis. There is still a gap before the new baseline. Progress and log
+updates alone do not cause a return. Use `wait` for final outcomes and
+`wait --fail-fast` for the first failure.
 
 Each row includes `server_id`, `run_id`, `status` (null if unknown) and
 `allocated_gpus` when recorded. Terminal rows include `exit_code`, possibly
 null. The compact view keeps failures and observation warnings. Use `--full`
 for the outcome fields available to `wait`, or `job` for detailed diagnostics.
-Exit 0 means the query succeeded, even if a job failed. A query error,
-including a lost connection, returns 1 with the available rows. An optional
-positive `--timeout SECONDS` applies to the whole command. Treat rows with
-`observation_error` as stale or unknown. Neither mode registers a follow-up.
+Exit 0 means the query succeeded, even if a job failed. A snapshot reports
+connection errors immediately. While waiting for a change, transport errors
+are retried every 30 seconds with the existing baseline, indefinitely unless
+bounded by `--timeout SECONDS`. If another host reports a change in the
+same round, return that change and the connection error together. Partial
+reads and permanent errors exit 1. An expired deadline exits 124 and can
+still include rows with `previous_status`. Inspect all returned rows even
+on error. Treat `observation_error` as stale or unknown. Neither mode
+registers a follow-up.
 
 ## Wait for jobs in the current process
 
@@ -269,7 +279,9 @@ uses `health_history_count` for earlier warnings. See `job` for their details.
   batch ends, or after the first round containing such an outcome with
   `--fail-fast`.
 - The time limit expired. Exit 124 with `wait_timeout`. Keep the outcomes
-  already returned. Continue with the original set, or just the remaining
+  already returned. If a host was still being queried, its unanswered rows
+  carry `observation_error` alongside the last status, if any.
+  Continue with the original set, or just the remaining
   `pending_run_ids` if you will refresh the original set before reporting.
 - A permanent lookup error such as `job_not_found`, `remote_command_failed`
   or an RPC `version_mismatch` ends the wait with exit 1. A compatible

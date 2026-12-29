@@ -78,7 +78,17 @@ def test_watch_preserves_warnings_and_marks_unavailable_rows(client):
     assert offline["error_code"] == "transport_error" and remote.await_count == 2
 
 
-def test_watch_timeout_marks_the_stale_host_but_keeps_the_other_change(client, short_timeout):
+@pytest.mark.parametrize(
+    ("command", "code", "error"),
+    [
+        ("watch", 124, "wait_timeout"),
+        ("watch", 1, "transport_error"),
+        ("wait", 124, "wait_timeout"),
+    ],
+)
+def test_partial_round_marks_stale_host_and_keeps_other_result(
+    client, short_timeout, command, code, error
+):
     remote, invoke = client
     keys = [watch.job_key("gpu01", "lab1", "a"), watch.job_key("gpu02", "lab2", "b")]
 
@@ -86,16 +96,24 @@ def test_watch_timeout_marks_the_stale_host_but_keeps_the_other_change(client, s
         if remote.await_count <= 2:
             return response(**{ids[0]: "queued"})
         if ids == ["b"]:
+            if error == "transport_error":
+                raise ConnectionError("offline")
             await asyncio.Event().wait()
         return response(a="succeeded")
 
     remote.side_effect = observe
+    flags = ["--until-change"] if command == "watch" else []
     with patch("gpuops.watch.resolve_jobs", return_value=keys):
-        result, _ = invoke("a", "b", "--until-change", "--timeout", "1", command="watch", code=124)
+        result, _ = invoke("a", "b", *flags, "--timeout", "1", command=command, code=code)
     a, b = result["jobs"]
-    assert result["error_code"] == "wait_timeout"
-    assert a["previous_status"] == "queued" and a["status"] == "succeeded"
-    assert b["status"] == "queued" and b["observation_error"]
+    assert result["error_code"] == error and not result["all_terminal"]
+    assert a["status"] == "succeeded" and b["status"] == "queued"
+    if command == "watch":
+        assert a["previous_status"] == "queued"
+    else:
+        assert result["pending_run_ids"] == ["b"]
+    expected = "offline" if code == 1 else "query interrupted before a reply"
+    assert b["observation_error"] == expected
 
 
 @pytest.fixture

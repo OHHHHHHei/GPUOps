@@ -112,11 +112,13 @@ ready Worker can queue jobs while GPU telemetry recovers.
 ## Choose who waits for completion
 
 Choose one owner per comparison. For submission alone, skip both.
-For one snapshot of selected states and GPU indices, use `watch RUN_ID ...
---json` or `watch --batch ID --json`. Only if a transition matters, add
-`--until-change` to compare against the first read. Check `jobs[].status` and
-`previous_status`. Exit 0 means a successful read. Avoid polling with short
-`wait` deadlines or a loop of per-job log reads.
+Use `queue --json` for all active jobs. For selected states and GPU indices,
+including finished jobs, use `watch RUN_ID ... --json` or `watch --batch ID --json`.
+Add `--until-change` for the next transition. It retries disconnects, but
+each invocation starts fresh. Before repeating it, compare a snapshot with
+the last result. Use `wait --fail-fast` if failures matter. Inspect
+`jobs[].status`, `previous_status` and `observation_error` even on exit 124.
+Exit 0 means a successful read. Avoid loops of short waits or log queries.
 
 - **Agent waits.** Use an existing trigger alone, or run one
   `wait --batch ID --json` or `wait RUN_ID ... --json` for the entire group

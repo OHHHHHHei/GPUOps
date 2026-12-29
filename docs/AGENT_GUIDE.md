@@ -321,6 +321,13 @@ one owner for the jobs that inform the same decision.
 
 ### Wait in the Agent's task
 
+For all active jobs, one `queue` already includes assigned GPUs. For a
+specific group, `watch --until-change` survives transient disconnects.
+Check every row even on exit 124. If you need another change after handling
+the first, compare a plain `watch` snapshot with your last result before
+starting again. A new invocation has no memory of earlier states. Use
+`wait --fail-fast` when you must catch an existing failure as well.
+
 Use one `gpuops wait RUN_ID ... --json` when this turn can wait or command
 exit resumes the chat. Leave out `--timeout` unless the user explicitly
 requests a time limit. A detached shell alone cannot wake a chat. A client

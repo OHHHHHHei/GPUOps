@@ -11,7 +11,7 @@ import pytest
 
 from gpuops.cli import main
 from gpuops.control import RemoteTarget, SubmissionJournal, journal_directory
-from gpuops.models import JobRecord, JobSpec
+from gpuops.models import JobRecord, JobSpec, JobSummary
 from gpuops.transport import SshWorkerTransport
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -84,6 +84,20 @@ class Replay:
 
     async def rpc(self, target, method, params):
         self.rpcs += 1
+        if method == "list":
+            assert params["summary"]
+            records = (
+                JobRecord.model_validate(self.record(target, run))
+                for run in self.ids
+                if self.records[run]["spec"]["resources"]["host"] == target.server_id
+            )
+            return {
+                "jobs": [
+                    JobSummary.from_record(job).model_dump(mode="json")
+                    for job in records
+                    if job.status.value in params["statuses"]
+                ]
+            }
         if method == "show":
             job = self.record(target, params["run_id"])
             return {
@@ -154,12 +168,45 @@ def test_wait_policy(replay):
     assert replay.measure("first failure") < size / 10
     assert (replay.seconds, replay.rpcs) == (2130, 144)
 
+
+def test_first_transition_cost(replay):
+    group = replay.ids[:4]
+    for _ in range(19):
+        current = replay.cli("wait", *group, "--timeout", "110", code=124)
+        if any(job["status"] != "queued" for job in current["jobs"]):
+            break
+    assert (replay.seconds, replay.rpcs, len(replay.output)) == (2090, 152, 19)
+    size = replay.measure("short waits to detect a start")
     replay.reset()
     report = replay.cli("watch", *group, "--until-change")
     assert not report["all_terminal"] and {j["status"] for j in report["jobs"]} == {"running"}
+    assert [(j["run_id"], j["status"]) for j in report["jobs"]] == [
+        (j["run_id"], j["status"]) for j in current["jobs"]
+    ]
     assert all(row["previous_status"] == "queued" for row in report["jobs"])
     assert (replay.seconds, replay.rpcs) == (2070, 140)
     assert replay.measure("first status change") < size / 10
+
+
+def test_change_keeps_baseline_when_a_host_disconnects(replay, monkeypatch):
+    replay.reset(2070)
+
+    async def interrupted(self, target, method, params):
+        if target.server_id == "gpu01" and replay.seconds == 2100:
+            raise ConnectionError("temporarily offline")
+        return await replay.rpc(target, method, params)
+
+    monkeypatch.setattr(SshWorkerTransport, "_rpc", interrupted)
+    result = replay.cli("watch", *replay.ids[:2], "--until-change")
+    failed, active = result["jobs"]
+    assert replay.seconds == 2130 and not result["all_terminal"]
+    assert (failed["previous_status"], failed["status"], failed["exit_code"]) == (
+        "running",
+        "failed",
+        1,
+    )
+    assert "observation_error" not in failed
+    assert active["status"] == "running" and "previous_status" not in active
 
 
 def test_snapshot_cost(replay):
@@ -167,13 +214,21 @@ def test_snapshot_cost(replay):
     details = [replay.cli("job", run)["job"] for run in replay.ids]
     size = replay.measure("individual reads")
     assert (len(details), replay.rpcs) == (12, 12)
+    expected = {j["run_id"]: (j["status"], j["allocation"]["gpu_indices"]) for j in details}
+    replay.reset(2070)
+    servers = replay.cli("queue")["servers"]
+    assert {
+        j["run_id"]: (j["status"], j["allocated_gpus"]) for s in servers for j in s["jobs"]
+    } == expected
+    assert (len(replay.output), replay.rpcs) == (1, 2)
+    queue_size = replay.measure("active queue")
     replay.reset(2070)
     rows = replay.cli("watch", *replay.ids)["jobs"]
     assert [(r["run_id"], r["status"], r["allocated_gpus"]) for r in rows] == [
         (j["run_id"], j["status"], j["allocation"]["gpu_indices"]) for j in details
     ]
     assert (len(replay.output), replay.rpcs) == (1, 2)
-    assert replay.measure("grouped read") < size / 3
+    assert replay.measure("grouped read") < min(size / 3, queue_size)
 
 
 def test_terminal_diagnosis_without_periodic_log_reads(replay):

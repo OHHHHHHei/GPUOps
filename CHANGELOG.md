@@ -3,17 +3,12 @@
 Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
 for tested behavior and limits.
 
-## Under review
+## Job observation (under review in #24)
 
-These client changes are independent of the Worker protocol. Ship the
-`gpu-infra` skill with the matching CLI. Check the installed command's
-`--help` before using either feature on a 0.7.4 installation.
-
-- #24 adds `watch` for selected jobs. Change waits retain the last
-  observation across disconnects. Interrupted queries flag stale rows
-  in both `wait` and `watch`.
-- #25 adds `followup show --receipt-only` to check receipt state without
-  claiming an event, and clarifies how to supply follow-up context.
+Use `watch` for a snapshot of selected jobs or to wait for a change
+across temporary disconnects. Both `wait` and `watch` mark stale rows
+when a deadline interrupts a query. Check `gpuops watch --help` before
+using the matching Skill on an existing 0.7.4 installation.
 
 ## 0.7.4 — Development build
 

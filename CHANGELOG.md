@@ -1,19 +1,12 @@
 # Changelog
 
-Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
-for tested behavior and limits.
+See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
-## Under review
+## Follow-up receipts (under review in #25)
 
-These client changes are independent of the Worker protocol. Ship the
-`gpu-infra` skill with the matching CLI. Check the installed command's
-`--help` before using either feature on a 0.7.4 installation.
-
-- #24 adds `watch` for selected jobs. Change waits retain the last
-  observation across disconnects. Interrupted queries flag stale rows
-  in both `wait` and `watch`.
-- #25 adds `followup show --receipt-only` to check receipt state without
-  claiming an event, and clarifies how to supply follow-up context.
+Use `followup show --receipt-only` to check delivery without claiming
+an event. Damaged records get a short error that omits their contents.
+Install the matching CLI and Skill together. The Worker protocol is unchanged.
 
 ## 0.7.4 — Development build
 

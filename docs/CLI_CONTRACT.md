@@ -359,8 +359,11 @@ view for details. The receipt view omits actions, session IDs, context,
 outcomes, summaries, and `first_receipt`. It cannot claim an event or
 authorize analysis. Use only one of `--receipt-only`, `--context-only`
 and `--full`. For a missing or unreadable record, all four `show` views
-return a short error without paths or nested field names. If the event
-has yet to be created, check its group ID. For an interrupted ACK, follow
+return a short error without paths or nested field names. A readable group
+still reports its other events. A damaged event appears as `invalid` with
+its ID and a short error in ordinary and full views. The receipt view counts
+it as invalid and the context view reads only the group. If the event has
+yet to be created, check its group ID. For an interrupted ACK, follow
 the [receipt recovery steps](FOLLOWUPS.md#check-a-missing-receipt).
 
 `list` pages the newest groups and ungrouped events together. `total` counts

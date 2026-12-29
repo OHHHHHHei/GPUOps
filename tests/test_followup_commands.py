@@ -96,6 +96,43 @@ def test_receipt_lookup_before_delivery_and_on_invalid_data_keeps_private_fields
         assert client("show", event_id, "--receipt-only", flag, code=2)["ok"] is False
 
 
+def test_group_show_marks_unreadable_event_without_leaking_its_contents(client, tmp_path):
+    group = client("register", "--run-id", "a", "--server", "gpu01")
+    event_id = group["events"][0]["id"]
+    record = tmp_path / ".local/state/gpuops/followups/records" / f"{event_id}.json"
+    record.write_text('{"context":{"private-label":["secret-value"]}}')
+    error = client("show", event_id, code=1)["error"]
+    for flags in ([], ["--full"], ["--receipt-only"], ["--context-only"]):
+        result = client("show", group["id"], *flags)
+        text = json.dumps(result)
+        assert "private-label" not in text and "secret-value" not in text
+        if flags == ["--receipt-only"]:
+            assert result["has_errors"] and result["event_counts"] == {"invalid": 1}
+        elif flags != ["--context-only"]:
+            (event,) = result["events"]
+            assert event["id"] == event_id and event["status"] == "invalid"
+            assert event["error"] == error
+    listing = client("list", "--full")
+    assert listing["invalid_records"] == [{"path": str(record), "error": error}]
+    assert listing["groups"][0]["events"][0]["error"] == error
+
+
+def test_message_can_be_acknowledged_before_the_sender_records_delivery(client, tmp_path):
+    event = Followup(
+        run_id="a",
+        server_id="gpu01",
+        ssh_host="host",
+        thread_id="00000000-0000-4000-8000-000000000001",
+        workspace=str(tmp_path),
+        action="Compare.",
+        status="sending",
+    )
+    FollowupStore(tmp_path / ".local/state/gpuops/followups/records").save(event)
+    assert client("show", event.id, "--receipt-only")["status"] == "sending"
+    assert client("acknowledge", event.id)["first_receipt"] is True
+    assert client("acknowledge", event.id)["first_receipt"] is False
+
+
 @pytest.mark.parametrize("mode", ["all_terminal", "per_job"])
 def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
     client, tmp_path, mode

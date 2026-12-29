@@ -30,7 +30,7 @@ from gpuops.cli_output import (
 )
 from gpuops.contracts import validate_run_id
 from gpuops.file_io import atomic_write_bytes
-from gpuops.followups import Followup, FollowupStore, pending_email
+from gpuops.followups import UNREADABLE_FOLLOWUP, Followup, FollowupStore, pending_email
 
 if TYPE_CHECKING:
     from gpuops.background import Background
@@ -502,7 +502,7 @@ def run_command(args: argparse.Namespace) -> int:
             if isinstance(error, FileNotFoundError):
                 payload["error"] = "No local record yet. Check the group ID for pending events."
             elif isinstance(error, (OSError, ValidationError)):
-                payload["error"] = "Could not read the saved follow-up. Check the local record."
+                payload["error"] = UNREADABLE_FOLLOWUP
         print_error(payload, as_json=args.as_json)
         return 1
     _output(args, result)

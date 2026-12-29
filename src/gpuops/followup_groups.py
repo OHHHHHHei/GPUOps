@@ -15,6 +15,7 @@ from gpuops.control import RemoteTarget
 from gpuops.file_io import atomic_write_bytes
 from gpuops.followup_delivery import adapter_session_id
 from gpuops.followups import (
+    UNREADABLE_FOLLOWUP,
     Followup,
     FollowupStore,
     completion_message,
@@ -119,8 +120,8 @@ class GroupStore:
         for path in sorted(self.directory.glob("*.json")):
             try:
                 groups.append(GroupRecord.model_validate_json(path.read_bytes()))
-            except (OSError, ValueError) as error:
-                invalid.append({"path": str(path), "error": str(error)})
+            except (OSError, ValueError):
+                invalid.append({"path": str(path), "error": UNREADABLE_FOLLOWUP})
         return groups, invalid
 
     def list(self) -> list[GroupRecord]:
@@ -390,9 +391,9 @@ def summarize_group(record: GroupRecord, events: FollowupStore) -> dict[str, Any
             continue
         try:
             event = events.get(event_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             event_rows.append(
-                {"id": event_id, "status": "invalid", "exists": True, "error": str(error)}
+                {"id": event_id, "status": "invalid", "exists": True, "error": UNREADABLE_FOLLOWUP}
             )
             event_models.append(None)
             continue

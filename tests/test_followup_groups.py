@@ -311,3 +311,4 @@ def test_bad_group_record_is_isolated(tmp_path):
 
     assert records == [valid]
     assert invalid[0]["path"] == str(bad)
+    assert "unexpected" not in invalid[0]["error"]

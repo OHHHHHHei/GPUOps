@@ -172,7 +172,7 @@ before filtering. A pipe to `head` can hide a failure or truncate a receipt.
 Start work only when `ok` and `first_receipt` are true. If the reply was lost,
 use `followup show EVENT_ID --receipt-only --json`. This grants no ownership.
 
-- `queued` or `delivery_unknown`: retry the message's ACK in the original chat.
+- For `sending`, `queued` or `delivery_unknown`, retry the ACK in the original chat.
 - `received`: resume only if this turn can confirm it claimed that event and
   no one else is handling it. Recover the action with ordinary `show`.
   Otherwise stop.

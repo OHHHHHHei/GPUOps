@@ -194,7 +194,7 @@ lost, use the event state to decide how to recover.
 
 | State | In the original chat |
 |---|---|
-| `queued`, `delivery_unknown` | If the message arrived, retry its ACK. Require `ok` and `first_receipt` before starting work. |
+| `sending`, `queued`, `delivery_unknown` | If the message arrived, retry its ACK. Require `ok` and `first_receipt` before starting work. |
 | `received` | Check the turn's own history against the event ID and receipt time. Only resume an interrupted analysis when you can confirm this turn claimed it and no other handler is active. Otherwise stop. |
 | `completed` | Read the saved summary and reuse it. |
 

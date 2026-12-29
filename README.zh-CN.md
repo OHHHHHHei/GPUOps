@@ -192,6 +192,10 @@ SMTP 配置示例、状态查询和关闭方法见[任务结束邮件文档](doc
 
 ## 回到原聊天继续分析（实验性）
 
+用 `gpuops watch baseline-01 candidate-01 --json` 一次查看多个作业的状态和分卡。
+需要在状态变化时采取行动，可加 [`--until-change`](docs/CLI_CONTRACT.md#observe-selected-jobs)。
+只关心最终结果时用 `wait`。
+
 每组实验只选一种等待方式。如果 Agent 会自行等待，或已有后台任务、Trigger 能让原聊天继续分析，就跳过 Follow-up。否则，在支持的原聊天里登记一次，把等待交给 GPUOps。默认使用 `all_terminal`，整组结束后只发一条消息。单个任务也用同一个登记命令。
 
 如果后台命令退出时能唤回当前聊天，用一条命令等整组作业结束。只有明确需要限时时才加 `--timeout`。客户端仍可能终止后台命令，长任务可选用持久 Trigger 或 Follow-up。

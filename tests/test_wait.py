@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -30,12 +30,90 @@ def client(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("gpuops.transport.SshWorkerTransport", lambda **kwargs: transport)
     monkeypatch.setattr("gpuops.background._launchctl", Mock(side_effect=AssertionError))
 
-    def invoke(*args, code=0):
-        assert main(["wait", *args, "--json"]) == code
+    def invoke(*args, code=0, command="wait"):
+        assert main([command, *args, "--json"]) == code
         captured = capsys.readouterr()
         return json.loads(captured.out), captured.err
 
     return transport.watch, invoke
+
+
+def test_watch_uses_first_read_as_baseline_even_with_a_finished_member(client):
+    remote, invoke = client
+    remote.side_effect = [
+        response(a="failed", b="queued"),
+        response(b="queued"),
+        response(b="succeeded"),
+    ]
+    payload, err = invoke("b", "a", "b", "--server", "gpu01", "--until-change", command="watch")
+    assert payload["ok"] and payload["all_terminal"] and not err
+    assert [call.args[1] for call in remote.await_args_list] == [["a", "b"], ["b"], ["b"]]
+    b, a = payload["jobs"]
+    assert b["previous_status"] == "queued" and b["exit_code"] == 0
+    assert "previous_status" not in a and a["exit_code"] == 7 and a["console_incomplete"]
+    assert "pending_run_ids" not in payload
+
+    remote.side_effect = [response(a="failed", b="succeeded")]
+    current, _ = invoke("a", "b", "--server", "gpu01", "--until-change", command="watch")
+    assert current["all_terminal"] and all("previous_status" not in j for j in current["jobs"])
+
+
+def test_watch_preserves_warnings_and_marks_unavailable_rows(client):
+    remote, invoke = client
+    response_data = response(a="succeeded", b="cancelled", c="queued")
+    response_data["jobs"]["d"] = None
+    response_data["observations"] = {
+        "a": {"result": {"status": "changed_after_finish", "path": "/artifact"}},
+        "c": {"health": {"status": "possibly_stalled"}},
+    }
+    remote.side_effect = [response_data, ConnectionError("offline")]
+    partial, _ = invoke("a", "b", "c", "d", "--server", "gpu01", command="watch", code=1)
+    a, b, c, d = partial["jobs"]
+    assert partial["error_code"] == "job_not_found"
+    assert a["observation"]["result"]["status"] == "changed_after_finish"
+    assert b["status"] == "cancelled" and b["exit_code"] is None
+    assert c["observation"]["health"]["status"] == "possibly_stalled"
+    assert d["status"] is None and d["observation_error"]
+    offline, _ = invoke("a", "--server", "gpu01", command="watch", code=1)
+    assert offline["error_code"] == "transport_error" and remote.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "error"),
+    [
+        ("watch", 124, "wait_timeout"),
+        ("watch", 1, "transport_error"),
+        ("wait", 124, "wait_timeout"),
+    ],
+)
+def test_partial_round_marks_stale_host_and_keeps_other_result(
+    client, short_timeout, command, code, error
+):
+    remote, invoke = client
+    keys = [watch.job_key("gpu01", "lab1", "a"), watch.job_key("gpu02", "lab2", "b")]
+
+    async def observe(target, ids):
+        if remote.await_count <= 2:
+            return response(**{ids[0]: "queued"})
+        if ids == ["b"]:
+            if error == "transport_error":
+                raise ConnectionError("offline")
+            await asyncio.Event().wait()
+        return response(a="succeeded")
+
+    remote.side_effect = observe
+    flags = ["--until-change"] if command == "watch" else []
+    with patch("gpuops.watch.resolve_jobs", return_value=keys):
+        result, _ = invoke("a", "b", *flags, "--timeout", "1", command=command, code=code)
+    a, b = result["jobs"]
+    assert result["error_code"] == error and not result["all_terminal"]
+    assert a["status"] == "succeeded" and b["status"] == "queued"
+    if command == "watch":
+        assert a["previous_status"] == "queued"
+    else:
+        assert result["pending_run_ids"] == ["b"]
+    expected = "offline" if code == 1 else "query interrupted before a reply"
+    assert b["observation_error"] == expected
 
 
 @pytest.fixture

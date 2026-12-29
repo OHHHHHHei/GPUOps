@@ -17,6 +17,27 @@
 
 ## Agent output budget
 
+Run `python -m pytest -q -s tests/test_agent_replay.py` for a deterministic
+offline comparison. If `tiktoken` and its local `o200k_base` data are available,
+set `GPUOPS_REPLAY_TOKENS=1` to include token counts. Tests use synthetic
+RPC replies, a temporary home and a virtual 30-second polling clock.
+
+| Question | CLI invocations | RPC calls | stdout bytes |
+| --- | ---: | ---: | ---: |
+| First failure, repeated 90-second limits → one unbounded wait | 24 → 1 | 144 → 144 | 15,534 → 722 |
+| First start, repeated 110-second limits → watch --until-change | 19 → 1 | 152 → 140 | 12,240 → 594 |
+| States and cards for 12 runs on two hosts, job details → one watch | 12 → 1 | 12 → 2 | 5,994 → 1,374 |
+| Same 12 active jobs, one queue → one watch | 1 → 1 | 2 → 2 | 2,540 → 1,374 |
+| Terminal diagnosis only, periodic job and logs → wait then inspect | 20 → 3 | 20 → 5 | 5,756 → 949 |
+
+Four jobs start together at virtual second 2,070. The 110-second loop
+reports the start at 2,090. The first failure happens at 2,130. Staggered
+starts may yield multiple changes. Use `queue` when the active set is
+sufficient and `watch` to select IDs or include finished jobs. Use `job`
+for blockers and diagnostics. Keep live log reads if intermediate steps matter.
+These counts measure CLI calls and stdout. A client may batch commands in
+one tool call, truncate output or terminate a command before completion.
+
 Measure serialized JSON and completion text separately. Compare the same
 snapshot twice, first with the same number of items, then with default page
 and log limits. Count tokens locally with a named encoding (for example

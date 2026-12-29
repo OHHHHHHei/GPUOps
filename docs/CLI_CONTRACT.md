@@ -79,7 +79,8 @@ external delivery envelope and Worker protocols retain their fields.
   successfully queried job whose status is `failed`; inspect the job itself.
 - Exit **1** means an operation failed, or a fleet query returned partial results.
   Parse the available JSON before deciding what to do next.
-- Exit **124** means `wait` reached its time limit. Read `pending_run_ids`.
+- Exit **124** means `wait` or `watch` reached its time limit. Check the
+  returned rows. `wait` also includes `pending_run_ids`.
 - Exit **2** indicates command-line parsing/selection errors. Some validation
   failures detected during execution use exit 1; `error_code`, not the numeric
   exit status alone, classifies the failure.
@@ -125,6 +126,7 @@ printed as human-readable text on stderr.
 | `wait --batch ID` | `batch_id`, `jobs[]`, `skipped_indices`, `pending_run_ids` | Wait for the accepted members. |
 | `recap [--since 24h] [--project NAME] [--server ID]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions and GPU hours. |
 | `wait RUN_ID ...` | `ok`, `all_terminal`, `pending_run_ids`, `jobs[]` | Wait in this process for the requested jobs. |
+| `watch RUN_ID ...` or `watch --batch ID` | `ok`, `all_terminal`, `jobs[]` | Read selected states and allocations. Add `--until-change` for the next status change. |
 | `queue` | `ok`, `outcome`, `view: "active"`, `servers[]` with `server_id`, `online`, `jobs` | Active summaries only; a failed server carries its error rather than proving an empty queue. |
 | `history` | `ok`, `outcome`, `jobs`, `servers`, `next_cursor` | Recent terminal summaries. Continue using the same filters. |
 | `job RUN_ID` | `ok`, `server_id`, `job`, `explanation` | Current state, observed execution result and next action. |
@@ -196,6 +198,40 @@ mail. `default` removes the override and uses the Worker's configured policy.
 All eligible Workers must run the controller's release; no capability probe or
 per-host downgrade is performed.
 
+## Observe selected jobs
+
+Use `gpuops queue --json` for all active jobs. Use
+`gpuops watch RUN_ID ... [--server ID] --json` for a snapshot of selected
+jobs, including finished members.
+`gpuops watch --batch ID --json` selects the accepted members when invoked
+and includes `batch_id` and `skipped_indices`. Both forms use the same saved
+destinations, ordering, deduplication and per-server reads as `wait`.
+
+`--until-change` uses each job's first successful read as its baseline.
+It returns immediately if all members are terminal. Otherwise it checks
+unfinished jobs every 30 seconds until a status changes.
+Only changed rows include `previous_status`. A previously finished sibling
+will not trigger another return. Transitions before the first read or between
+samples can be missed. Each invocation starts fresh. Before waiting again,
+compare a snapshot with the previous response to catch changes during
+analysis. There is still a gap before the new baseline. Progress and log
+updates alone do not cause a return. Use `wait` for final outcomes and
+`wait --fail-fast` for the first failure.
+
+Each row includes `server_id`, `run_id`, `status` (null if unknown) and
+`allocated_gpus` when recorded. Terminal rows include `exit_code`, possibly
+null. The compact view keeps failures and observation warnings. Use `--full`
+for the outcome fields available to `wait`, or `job` for detailed diagnostics.
+Exit 0 means the query succeeded, even if a job failed. A snapshot reports
+connection errors immediately. While waiting for a change, transport errors
+are retried every 30 seconds with the existing baseline, indefinitely unless
+bounded by `--timeout SECONDS`. If another host reports a change in the
+same round, return that change and the connection error together. Partial
+reads and permanent errors exit 1. An expired deadline exits 124 and can
+still include rows with `previous_status`. Inspect all returned rows even
+on error. Treat `observation_error` as stale or unknown. Neither mode
+registers a follow-up.
+
 ## Wait for jobs in the current process
 
 `gpuops wait RUN_ID ... [--server ID] [--timeout SECONDS] [--fail-fast] --json`
@@ -243,7 +279,9 @@ uses `health_history_count` for earlier warnings. See `job` for their details.
   batch ends, or after the first round containing such an outcome with
   `--fail-fast`.
 - The time limit expired. Exit 124 with `wait_timeout`. Keep the outcomes
-  already returned. Continue with the original set, or just the remaining
+  already returned. If a host was still being queried, its unanswered rows
+  carry `observation_error` alongside the last status, if any.
+  Continue with the original set, or just the remaining
   `pending_run_ids` if you will refresh the original set before reporting.
 - A permanent lookup error such as `job_not_found`, `remote_command_failed`
   or an RPC `version_mismatch` ends the wait with exit 1. A compatible

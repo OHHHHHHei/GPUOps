@@ -3,6 +3,13 @@
 Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
 for tested behavior and limits.
 
+## Job observation (under review in #24)
+
+Use `watch` for a snapshot of selected jobs or to wait for a change
+across temporary disconnects. Both `wait` and `watch` mark stale rows
+when a deadline interrupts a query. Check `gpuops watch --help` before
+using the matching Skill on an existing 0.7.4 installation.
+
 ## 0.7.4 — Development build
 
 - Default Agent examples to a single unlimited wait. Register one durable

@@ -270,6 +270,11 @@ it with `gpuops submit job.json --email off --json`, then select
 
 ## Return to the original chat (experimental)
 
+For a single view of selected jobs and their assigned GPUs, run
+`gpuops watch baseline-01 candidate-01 --json`. Add
+[`--until-change`](docs/CLI_CONTRACT.md#observe-selected-jobs) if the next
+status transition matters. Use `wait` for final results.
+
 If an Agent will wait in the current turn or resume the chat with its own
 background task or trigger, skip registration. Otherwise register one group
 per comparison and leave waiting to GPUOps.

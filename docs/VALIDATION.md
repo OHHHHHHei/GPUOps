@@ -1,5 +1,20 @@
 # Release Validation
 
+## 0.7.4 completion and job diagnostics
+
+- Exercise a grouped wait with no deadline and both registration shortcuts.
+  Verify reuse, opt-in actions, overlap reporting, failed checker loading
+  and retry without sending a real message. During upgrade verify 0.7.3
+  `watch` and reject mismatched submission and cancellation.
+- Test a final traceback and an earlier handled exception. Check for one
+  console read, no log text in failure hints and no inference from exit 137.
+- Use two shared jobs on reordered GPUs. Check separate process groups,
+  verified ancestry, leader identity mismatch, missing
+  process memory, duplicate samples, gaps, restart and failed writes. Compare
+  terminal job details with the live observations and test Web labels.
+- Submit synthetic metadata with a code revision and check job, batch and
+  recap summaries independently of the queue's record revision.
+
 ## Agent output budget
 
 Measure serialized JSON and completion text separately. Compare the same

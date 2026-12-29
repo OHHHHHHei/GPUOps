@@ -45,7 +45,7 @@ def client(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "platform", "darwin")
     # The real launchd label and the real chats belong to the developer.
-    monkeypatch.setattr("gpuops.background._launchctl", Mock(return_value=False))
+    monkeypatch.setattr("gpuops.background._launchctl", Mock(return_value=True))
     send = Mock(return_value=subprocess.CompletedProcess([], 0, "accepted", ""))
     monkeypatch.setattr("gpuops.background.DeliveryRouter", lambda *_: Mock(send=send))
     finished = JobRecord(
@@ -170,6 +170,39 @@ def test_orca_chat_owns_its_followup_from_registration_to_completion(client, ent
     assert client.send.call_count == 1
 
 
+def test_short_registration_preserves_an_existing_action_and_reuses_its_event(client, enter):
+    enter(IN_ORCA)
+    client.configure()
+    one = ("register", "--run-id", "a", "--server", "gpu01")
+    group = client.followup(*one, "--action", "Inspect scores.")
+    assert group["armed"] and group["job_count"] == 1
+    again = client.followup(*one, "--run-id", "a")
+    assert again["id"] == group["id"] and "existing_followup_ids" not in again
+    assert client.followup("show", group["id"])["action"] == "Inspect scores."
+    assert not client.followup(*one, "--action", "Change it", code=1)["ok"]
+    client.followup("check")
+    assert client.send.call_count == 1
+    assert not client.followup(*one)["armed"]
+    assert client.send.call_count == 1
+
+
+def test_short_registration_defaults_to_one_group_and_validates_options(client, enter):
+    enter(IN_ORCA)
+    client.configure()
+    for invalid in (
+        [],
+        ["--run-id", "a", "--batch", "b"],
+        ["--batch", "b", "--server", "s"],
+        ["file.json", "--action", "ignored"],
+    ):
+        assert client.followup("register", *invalid, code=2)["error_code"] == "invalid_argument"
+    args = ("register", "--server", "gpu01", "--run-id", "a", "--run-id", "b")
+    group = client.followup(*args)
+    assert group["armed"] and group["job_count"] == 2 and group["mode"] == "all_terminal"
+    assert client.followup("show", group["id"])["action"]
+    assert client.followup(*args, "--run-id", "c")["existing_followup_ids"] == [group["id"]]
+
+
 @pytest.mark.parametrize("saved_id", [ORCA, f"orca_session_id:{ORCA}"])
 def test_orca_group_saved_by_an_earlier_client_needs_no_new_registration(
     client, enter, monkeypatch, saved_id
@@ -206,3 +239,15 @@ def test_codex_group_registered_earlier_in_the_same_orca_chat_still_works(
     event = client.send.call_args.args[0]
     assert (event.harness, event.thread_id) == ("codex-desktop", INNER)
     assert client.followup("acknowledge", event.id)["first_receipt"] is True
+
+
+def test_short_registration_reports_unloaded_checker_and_allows_retry(client, enter, monkeypatch):
+    enter(IN_ORCA)
+    client.configure()
+    args = ("register", "--run-id", "a", "--server", "gpu01")
+    with monkeypatch.context() as offline:
+        offline.setattr("gpuops.background._launchctl", Mock(return_value=False))
+        saved = client.followup(*args)
+    assert not saved["armed"] and saved["background_error"]
+    active = client.followup(*args)
+    assert active["armed"] and active["id"] == saved["id"]

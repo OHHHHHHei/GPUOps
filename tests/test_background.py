@@ -601,6 +601,7 @@ def test_registration_is_saved_when_checker_fails_to_load(app, monkeypatch, caps
     assert output["id"] == bg.group_store().list()[0].id
     assert output["job_count"] == 1
     assert "Input/output error" in output["background_error"]
+    assert output["armed"] is False
     assert bg.group_store().list()[0].members[0].run_id == "new"
     assert bg.followups_enabled() and not launchd.loaded
 

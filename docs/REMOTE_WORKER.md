@@ -106,14 +106,20 @@ switches `current`, and starts a Worker. Older release IDs
 remain usable as identifiers for rollback and status.
 A failed switch attempts to restore the prior release and worker.
 
-For 0.7.3, update the controller, Web process, Workers and bundled Skill
+For 0.7.4, update the controller, Web process, Workers and bundled Skill
 together. Check active Agent waits before switching. During a rolling
-upgrade an old client can receive `version_mismatch`. Resume the original
-wait once versions match. Avoid deploying from the older client.
+upgrade the 0.7.4 server continues to accept the unchanged read-only
+`watch` request from 0.7.3 clients. Other release mismatches remain errors.
+Avoid deploying from the older client.
 Existing records without cancellation details remain valid. After the
 first cancellation written by 0.7.1, a 0.7.0 reader can reject the job
 or a local journal or Follow-up that contains it. Keep the newer release
 when such records exist.
+
+The existing GPU sampler records attributed process group memory in
+`runs/RUN_ID/memory.json`. This optional file can be read after the job
+exits. A failed write does not change the queue or block a GPU allocation.
+Upgrades cannot reconstruct earlier samples for ongoing runs.
 
 Queue wait summaries in `queue/waits/` are small, optional files written by
 the scheduler. The queue and SQLite index keep their existing formats.

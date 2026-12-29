@@ -8,7 +8,7 @@ and checkpoints remain in the experiment project. The
 
 ## Release Status
 
-The development branch targets 0.7.3. The [installation guide](../README.md#install)
+The development branch targets 0.7.4. The [installation guide](../README.md#install)
 uses the source checkout until a wheel is published. Find released builds on
 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and check the
 [change log](../CHANGELOG.md) for upgrade constraints.
@@ -17,6 +17,10 @@ uses the source checkout until a wheel is published. Find released builds on
 controlled real-server execution. Each new server needs its own acceptance check.
 
 ## Existing Capabilities
+
+- Wait for completion without estimating duration, or hand off once by
+  batch or run ID. Review a submitted code revision, bounded failure clues,
+  and per-card memory samples when available.
 
 - Durable experiment batches with resumable submission and one owner for
   waiting. A project review combines recent history with current jobs, file

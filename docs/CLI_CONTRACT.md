@@ -10,7 +10,9 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. A rejected submission is
+`version_mismatch` without retrying an older interface. The 0.7.4 server also
+accepts 0.7.3 `watch` to preserve in-flight waits. This exception is limited
+to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
 from the updated controller. An older client could reinstall an older server release.
@@ -252,7 +254,7 @@ prior invocation. After an early failure, wait on the original IDs without
 that flag for a complete result. To watch for further failures early, apply
 the flag only to pending IDs. A later successful subset says nothing about
 the earlier failures. Check the original IDs together before reporting.
-Use a long timeout within the client's remaining command budget. A native
+Omit `--timeout` unless an explicit deadline applies. A native
 task may wake its Agent on every command exit, including 124. After a
 version mismatch, resume the original wait once versions match without
 submitting the experiments again.
@@ -271,6 +273,18 @@ Submitting a job does not register a follow-up.
 `followup list --run-id ID --json` reports matching local groups and events.
 Repeat `--run-id` for a batch. See the [lookup fields](FOLLOWUPS.md#check-whether-jobs-already-have-a-follow-up)
 before changing a registration that covers several jobs.
+
+Use `followup register --batch ID [--action TEXT] --json` or
+`followup register --run-id ID [--run-id ID ...] [--server ID] [--action TEXT] --json`
+for one group notification. The command returns after registration. It
+automatically selects the current supported chat and snapshots the accepted
+members. A short retry in the same chat and workspace preserves an existing
+group's custom action when no new action is supplied. A conflicting action
+is rejected. Check `existing_followup_ids` for overlapping groups in the chat.
+For resumable groups, `armed` means a pending event and a loaded macOS
+checker. It does not confirm chat delivery. A saved registration can return
+`armed: false` on a background error or when events have already been sent.
+Inspect the event state before retrying.
 
 `followup register FILE --json` accepts one strict `gpuops.followup/v1` JSON
 document (or `-` for stdin). It contains either `batch_id` or `jobs[]` (`run_id` and optional
@@ -532,6 +546,34 @@ the flag, or use `followup resolve EVENT_ID` after the decision. A recap
 includes unresolved decisions even for older jobs. With an explicit server
 filter it includes only notes linked to the selected job rows. The original
 chat's prompt, command and other metadata are omitted from this view.
+
+## Job diagnostics
+
+`job RUN_ID --json` and the Web detail page expose the following optional
+observations. They do not affect scheduling or the recorded exit status.
+
+- For failed jobs, `explanation.details.failure` contains a fixed `category`
+  and `evidence` code. `explanation.next_action` gives the suggested check.
+  The Worker prefers launch and supervisor errors, then inspects the final
+  64 KiB of the progress log tail for a terminating Python traceback. It can
+  identify CUDA OOM, disk or quota exhaustion, missing files, permissions and
+  missing modules. For a recognized Python exception with no more specific
+  cause, `python_exception` reports only the built-in class as evidence.
+  Inconclusive evidence yields `unknown`. Check `logs` for
+  the actual error. No console text is copied into the hint or notifications.
+- `explanation.details.memory_peaks[]` lists `gpu_index`, `observed_peak_mib`,
+  `samples` and `max_gap_seconds`. The gap includes time from launch to the
+  first sample and from the last sample to the query or finish. A null peak
+  means no valid sample. Without a recorded observation the array is absent.
+  The Worker reuses normal GPU samples (about five seconds apart), matching
+  the assigned device and process group leader identity. For separate
+  groups it follows the leader's parent chain to the verified launch process.
+  Short spikes and groups with no verifiable ancestry may be missed. Treat each peak as a lower
+  bound. No historical data is reconstructed.
+- A manifest's optional `metadata.revision` string appears as `code_revision`
+  on job, batch and recap summaries. Identical batch values may appear once
+  at the top level. The queue's integer `revision` counts record updates.
+  GPUOps does not verify the submitted string against a checkout.
 
 ## Queue wait observations
 

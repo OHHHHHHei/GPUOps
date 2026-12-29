@@ -22,7 +22,7 @@ def fixture_job():
             command=["train", "long-argument" * 1000],
             runtime={"environment": {"API_KEY": "private-env"}},
             working_directory="/work",
-            metadata={"private": "private-metadata", "seed": "10"},
+            metadata={"private": "private-metadata", "seed": "10", "revision": "run-v3"},
         ),
     )
 
@@ -84,6 +84,7 @@ def test_submit_and_job_hide_manifest_but_preserve_disk_warning_and_blocker():
     view = control_view(Namespace(command="job"), detail)
     assert view["explanation"] == detail["explanation"]
     assert view["job"]["spec"]["metadata"] == {"seed": "10"}
+    assert view["job"]["code_revision"] == "run-v3" and "revision" not in view["job"]
     assert "long-argument" not in json.dumps(view) and "private" not in json.dumps(view)
     assert "private-env" in json.dumps(detail)
 

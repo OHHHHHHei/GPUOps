@@ -10,7 +10,7 @@ GPUOps 负责运行已经准备好的实验命令。实验项目负责代码、�
 
 ## 安装
 
-控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.3 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.4 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
@@ -96,11 +96,13 @@ gpuops submit baseline.json candidate.json --json
 gpuops batch list --json
 gpuops batch BATCH_ID --json
 gpuops batch resume BATCH_ID --json  # 仅在中断或接收状态不明时使用
-gpuops wait --batch BATCH_ID --timeout 7000 --json  # 以两小时的后台任务为例
+gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
 ```
 
 分次提交同一组对照实验时，首次就用 `gpuops submit baseline.json --batch comparison-01 --json` 创建新批次。后续在同一控制端沿用这个批次名，可以跨服务器。每次 `submit` 都会增加新作业。提交中断时用 `batch resume`，它沿用原始清单和 ID，已接收的作业即使运行失败也不会重跑。
+
+如果知道代码版本，可填入 `metadata.revision`。作业、批次和回顾的摘要以 `code_revision` 显示它。`gpuops job RUN_ID --json` 在 `explanation.details` 中提供失败线索 `failure` 和逐卡显存观测 `memory_peaks`。峰值是下界，需同时查看样本数和最长间隔。
 
 可以在清单里写 `"metadata": {"purpose":"比较验证集损失","variant":"baseline","seed":"7","result_path":"out/base-7.json"}`。重跑也要同时更换程序的实际输出位置和 `result_path`。不同工作目录仍可能写到同一个绝对路径。GPUOps 只看文件时间与大小，作业成功、文件更新、结果有效需要分开判断。[健康观察](docs/JOB_HEALTH.md) 只记录活动和疑似异常，不会自动取消或重试。
 
@@ -192,10 +194,10 @@ SMTP 配置示例、状态查询和关闭方法见[任务结束邮件文档](doc
 
 每组实验只选一种等待方式。如果 Agent 会自行等待，或已有后台任务、Trigger 能让原聊天继续分析，就跳过 Follow-up。否则，在支持的原聊天里登记一次，把等待交给 GPUOps。默认使用 `all_terminal`，整组结束后只发一条消息。单个任务也用同一个登记命令。
 
-如果 Agent 能在后台命令结束时回到当前聊天，可以一次等一组作业。超时时间按客户端剩余时限设置，并预留返回结果的时间，避免频繁唤醒模型。下面以刚开始的两小时后台任务为例，实际使用时换成自己的 `run_id` 和超时秒数。
+如果后台命令退出时能唤回当前聊天，用一条命令等整组作业结束。只有明确需要限时时才加 `--timeout`。客户端仍可能终止后台命令，长任务可选用持久 Trigger 或 Follow-up。
 
 ```bash
-gpuops wait baseline-01 candidate-01 --timeout 7000 --json
+gpuops wait baseline-01 candidate-01 --json
 ```
 
 默认等到全部结束。超时退出码为 124，可以用原作业编号继续等待。加 `--fail-fast` 会在发现失败或取消时提前返回。处理过这次失败后，去掉该参数再等原组，避免同一个失败再次触发。如果只续等 `pending_run_ids`，最终汇报前用原始编号查齐整组，保留先前失败的记录。中断等待不会取消训练。整组尚未结束时，默认仅保留作业标识、状态、退出码和需要处理的异常。需要中途查看完整记录时加 `--full`。
@@ -204,7 +206,9 @@ gpuops wait baseline-01 candidate-01 --timeout 7000 --json
 
 登记的实验结束后，GPUOps 可以回到原来的 Codex Desktop、Claude Code Desktop、Antigravity 或 [Orca 聊天](docs/FOLLOWUPS.md#orca-chats)。在 Orca 结构化对话里，GPUOps 自动识别外层会话，由 Mac 上已配置的 `orca-chat` 适配器投递消息。原聊天沿用已有上下文，读取保存的结果，完成约定的分析，并在原聊天里汇报。
 
-编辑 [`examples/followup.example.json`](examples/followup.example.json)，在原聊天中登记：
+在 Mac 的原聊天里执行 `gpuops followup register --batch BATCH_ID --json`，也可以用 `gpuops followup register --run-id A --run-id B --json` 逐个指定作业。可加 `--action TEXT` 说明要做的分析。`armed: true` 表示后台已接手等待，可以结束当前轮次。若为 false，先看事件状态和 `background_error`。
+
+如需邮件、额外上下文或逐作业通知，编辑 [JSON 示例](examples/followup.example.json) 后登记。
 
 ```bash
 gpuops followup register examples/followup.example.json --json

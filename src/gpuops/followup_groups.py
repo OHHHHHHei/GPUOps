@@ -25,6 +25,7 @@ from gpuops.watch import JobKey, JobObservations, flag_reused_results, job_key, 
 
 GroupMode = Literal["per_job", "all_terminal"]
 NotifyMode = Literal["none", "terminal", "analysis_complete"]
+DEFAULT_ACTION = "Review results or failures and report here within the agreed scope."
 
 
 class RemoteJob(StrictModel):
@@ -141,11 +142,14 @@ def _member_set(group: GroupRecord) -> frozenset[tuple[str, str, str]]:
 def _same_registration_target(
     existing: GroupRecord,
     candidate: GroupRecord,
+    shortcut: bool,
 ) -> bool:
     if existing.harness != candidate.harness or existing.workspace != candidate.workspace:
         return False
     if adapter_session_id(existing.harness, existing.thread_id) != candidate.thread_id:
         return False
+    if shortcut:
+        return _member_set(existing) == _member_set(candidate)
     if candidate.name is not None:
         return existing.name == candidate.name
     return existing.name is None and _member_set(existing) == _member_set(candidate)
@@ -178,6 +182,7 @@ def create_group(
     resume: bool = True,
     context: dict[str, str] | None = None,
     name: str | None = None,
+    shortcut: bool = False,
     on_registered: Callable[[], None] | None = None,
 ) -> GroupRecord:
     """Register a durable group and preallocate stable event IDs."""
@@ -205,14 +210,24 @@ def create_group(
     )
     # Group and event mutations share one lock, avoiding a second lock order.
     with event_store.lock():
-        for existing in store.list():
-            if not _same_registration_target(existing, candidate):
+        groups = store.list()
+        if shortcut:
+            # A newer named group can supersede a stopped registration.
+            groups.sort(key=lambda group: group.stopped)
+        for existing in groups:
+            if not _same_registration_target(existing, candidate, shortcut):
                 continue
             if existing.stopped:
                 raise ValueError(
                     "this follow-up group is stopped; use a new group name to register another"
                 )
             differences = _registration_differences(existing, candidate)
+            if shortcut:
+                # An abbreviated retry must not overwrite richer registration settings.
+                required = {"resume", "mode"}
+                if action != DEFAULT_ACTION:
+                    required.add("action")
+                differences = [key for key in differences if key in required]
             if differences:
                 raise ValueError(
                     "this follow-up group already exists with different settings: "

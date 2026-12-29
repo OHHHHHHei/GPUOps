@@ -1008,3 +1008,21 @@ def test_two_shared_leases_have_consistent_status_queue_and_job_views(tmp_path, 
         assert shown["explanation"]["details"]["gpus"] == [
             {"allocated_index": 0, "uuid": device.uuid, "jobs": jobs}
         ]
+
+
+def test_sample_publication_preserves_gpu_cache_even_if_memory_observation_fails(
+    tmp_path, monkeypatch
+):
+    sampler = AsyncGpuSampler(tmp_path, "gpu01", clock=lambda: NOW)
+    device = _device(0)
+    sampler._devices[sampler._device_key(device)] = sampling._DeviceState(
+        device=device, latest=_successful_result(device, NOW, "test")
+    )
+
+    def fail(jobs, fresh, raw):
+        assert fresh.gpus[0].uuid == raw[0]["uuid"] == device.uuid
+        raise RuntimeError("sample observation failure")
+
+    monkeypatch.setattr(sampler.memory, "observe", fail)
+    sampler._publish()
+    assert CachedGpuProbe(tmp_path, "gpu01", clock=lambda: NOW).snapshot().gpus[0].idle

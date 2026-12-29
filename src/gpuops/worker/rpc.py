@@ -50,6 +50,8 @@ from gpuops.worker.app import (
     worker_readiness,
 )
 from gpuops.worker.explanations import explain_job
+from gpuops.worker.failure import failure_hint
+from gpuops.worker.memory import memory_peaks
 from gpuops.worker.observation import observe_jobs
 from gpuops.worker.runtime import RuntimePaths, WorkerProcessStatus, inspect_worker
 from gpuops.worker.sampling import CachedGpuProbe
@@ -480,10 +482,17 @@ class WorkerRpc:
             details = result["explanation"]["details"]
             if observation:
                 details["observation"] = observation
-            if progress := self._job_progress(record):
+            tail = self._console_tail(record)
+            if progress := self._job_progress(record, tail):
                 details["progress"] = progress
+            if record.status == JobStatus.FAILED:
+                hint = failure_hint(record, tail)
+                details["failure"] = {"category": hint.category, "evidence": hint.evidence}
+                result["explanation"]["next_action"] = hint.next_action
             if waiting := queue_wait(self.queue.root, record):
                 details["queue_wait"] = waiting
+            if record.launch and (peaks := memory_peaks(self.runs_directory, record, self.clock())):
+                details["memory_peaks"] = peaks
         return result
 
     def cancel(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -588,12 +597,16 @@ class WorkerRpc:
             raise LogNotFound(f"console logs for {run_id!r} changed while being read")
         return content, selected_names, modified_at, total_bytes > len(content)
 
-    def _job_progress(self, record: JobRecord) -> dict[str, Any] | None:
+    def _console_tail(self, record: JobRecord) -> bytes:
         if record.launch is None:
-            return None
+            return b""
         try:
-            content, _, _, _ = self._read_console(record.run_id, PROGRESS_TAIL_BYTES)
+            return self._read_console(record.run_id, PROGRESS_TAIL_BYTES)[0]
         except (WorkerRpcError, OSError):
+            return b""
+
+    def _job_progress(self, record: JobRecord, content: bytes) -> dict[str, Any] | None:
+        if record.launch is None or not content:
             return None
         return job_progress(
             [
@@ -722,9 +735,11 @@ class WorkerRpc:
         release = request.get("release")
         if "release" in request and (not isinstance(release, str) or not release):
             raise InvalidEnvelope("release must be a non-empty string")
-        if release != __version__:
-            raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))
         method = request.get("method")
+        # In-flight 0.7.3 waits keep using the unchanged read-only watch schema.
+        compatible_watch = (method, release, __version__) == ("watch", "0.7.3", "0.7.4")
+        if release != __version__ and not compatible_watch:
+            raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))
         if not isinstance(method, str) or method not in self._METHODS:
             raise UnsupportedMethod(f"unsupported worker RPC method: {method!r}")
         params = request.get("params", {})

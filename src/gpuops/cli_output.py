@@ -111,6 +111,8 @@ def compact_job(record: Row, *, detail: bool) -> Row:
         return job
     job.update(pick(record, "created_at"))
     spec = record["spec"]
+    if revision := spec["metadata"].get("revision"):
+        job["code_revision"] = revision
     job["spec"] = pick(spec, "id", "project", "working_directory")
     job["spec"]["resources"] = pick(
         spec["resources"], "gpu_count", "memory_mib", "exclusive", "gpus"
@@ -193,7 +195,7 @@ def outcomes_view(rows: list[Row], *, key: str = "jobs") -> Row:
     items = [outcome_view(row) for row in rows]
     result: Row = {key: items}
     if len(items) > 1:
-        for field in ("remote_workspace", "purpose", "batch_id"):
+        for field in ("remote_workspace", "purpose", "batch_id", "code_revision"):
             first = items[0].get(field)
             if first and all(item.get(field) == first for item in items):
                 result[field] = first
@@ -207,7 +209,7 @@ def interim_job(row: Row) -> Row:
     result = outcome_view(row)
     if result.get("status") in {"failed", "cancelled", "cancel_requested"}:
         return result
-    for key in ("remote_workspace", "purpose", "variant", "seed", "batch_id"):
+    for key in ("remote_workspace", "purpose", "variant", "seed", "batch_id", "code_revision"):
         result.pop(key, None)
     if not result.get("result_path_reused"):
         result.pop("result_path", None)
@@ -276,6 +278,7 @@ def recap_view(payload: Row, offset: int, limit: int) -> Row:
             "batch_id",
             "name",
             "variant",
+            "code_revision",
             "status",
             "exit_code",
             "cancel_requested_at",

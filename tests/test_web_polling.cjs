@@ -1264,7 +1264,7 @@ test("the project recap is on demand and identifies results that changed later",
     projects: [{ project: "study", count: 4, needs_user: 1, job_gpu_hours: 40,
       card_hours: 10, wait_hours: 1, sharing_allowed_gpu_hours: 40,
       notes: [{ needs_user: true, summary: "Choose baseline", source: "batch", id: "test-batch" }],
-      jobs: [{ run_id: "a", status: "succeeded", name: "Trial", batch_id: "test-batch",
+      jobs: [{ run_id: "a", status: "succeeded", name: "Trial", batch_id: "test-batch", code_revision: "v4-test",
         server_id: "gpu01", issues: ["result_changed_after_finish"], gpu_seconds: 36000,
         observation: {result: { status: "changed_after_finish", path: "metrics.json" }} }]
     }]
@@ -1275,6 +1275,7 @@ test("the project recap is on demand and identifies results that changed later",
   assert.match(texts(app.element("recap-overview")), /gpu02 的数据不完整/);
   const content = texts(app.element("recap-projects"));
   assert.match(content, /待你决定 Choose baseline/);
+  assert.match(content, /版本 v4-test/);
   assert.match(content, /结束后文件有改动/);
   assert.match(content, /40.00 作业卡时/);
   await app.poll();
@@ -1286,12 +1287,22 @@ test("detail distinguishes past queue blockers and the last reported phase from 
   const details = {
     queue_wait: { wait_seconds: 120, blocker_seconds: { "external_process+gpu_occupied": 110 }, unobserved_seconds: 10 },
     progress: { phase: "validation", current: 3, total: null },
+    failure: { category: "disk_full", evidence: "ENOSPC" },
+    memory_peaks: [
+      { gpu_index: 0, observed_peak_mib: 2048, samples: 7, max_gap_seconds: 11 },
+      { gpu_index: 1, observed_peak_mib: null, samples: 0, max_gap_seconds: 80 },
+    ],
   };
   const fields = (finished_at) => Object.fromEntries(
     app.context.jobDetailLines(job("run-a", "", { finished_at, explanation: { details } }))
   );
   const ended = fields("2026-12-20T00:00:00Z");
   assert.equal(ended["最后进度"], "validation · 3/总量未知");
+  assert.equal(ended["失败线索"], "磁盘已满 · ENOSPC");
+  details.failure = { category: "python_exception", evidence: "TypeError" };
+  assert.equal(fields("2026-12-20T00:00:00Z")["失败线索"], "Python 异常 · TypeError");
+  assert.match(ended["逐卡显存峰值（观测下界）"], /2,048 MiB · 7 次采样 · 最长采样间隔 11 秒/);
+  assert.match(ended["逐卡显存峰值（观测下界）"], /GPU 1 · 无有效样本/);
   assert.match(ended["排队记录"], /外部进程占用、GPUOps 作业占用/);
   assert.match(ended["排队记录"], /未观测 · 10 秒/);
   details.progress.stale = true;

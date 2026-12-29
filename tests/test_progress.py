@@ -208,3 +208,94 @@ def test_worker_imports_progress_without_web_dependencies():
         "assert not any(name.startswith('gpuops.web') for name in sys.modules)\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize(
+    ("last", "category", "evidence", "action"),
+    [
+        (
+            "torch.cuda.OutOfMemoryError: secret",
+            "cuda_out_of_memory",
+            "cuda_oom_exception",
+            "review_gpu_memory",
+        ),
+        (
+            "torch.OutOfMemoryError: CUDA out of memory. secret",
+            "cuda_out_of_memory",
+            "cuda_oom_exception",
+            "review_gpu_memory",
+        ),
+        (
+            "RuntimeError: CUDA error: out of memory",
+            "cuda_out_of_memory",
+            "cuda_oom_exception",
+            "review_gpu_memory",
+        ),
+        ("OSError: [Errno 28] secret", "disk_full", "ENOSPC", "check_disk_space"),
+        ("OSError: [Errno 122] secret", "quota_exceeded", "EDQUOT", "check_quota"),
+        ("PermissionError: [Errno 13] secret", "permission_denied", "EACCES", "check_permissions"),
+        ("FileNotFoundError: [Errno 2] secret", "file_not_found", "ENOENT", "check_file_paths"),
+        (
+            "ModuleNotFoundError: secret",
+            "module_not_found",
+            "ModuleNotFoundError",
+            "check_environment",
+        ),
+        (
+            "ValueError: simulated CUDA out of memory",
+            "python_exception",
+            "ValueError",
+            "inspect_logs",
+        ),
+        ("AssertionError", "python_exception", "AssertionError", "inspect_logs"),
+        ("TypeError: secret", "python_exception", "TypeError", "inspect_logs"),
+        ("PrivateProjectError: secret", "unknown", "inconclusive", "inspect_logs"),
+        ("OSError: [Errno 28] secret\nretry succeeded", "unknown", "inconclusive", "inspect_logs"),
+    ],
+)
+def test_failure_hint_shares_progress_read_and_never_quotes_logs(
+    rpc, monkeypatch, last, category, evidence, action
+):
+    start(rpc)
+    rpc.queue.transition("run-001", JobStatus.FAILED, now=NOW, exit_code=1)
+    directory = rpc.logs_directory / "run-001"
+    directory.mkdir(exist_ok=True)
+    (directory / "console.log").write_text(
+        f"{line(7)}\n[rank0]: Traceback (most recent call last):\n"
+        f"[rank0]:   File /secret\n[rank0]: \x1b[31m{last}\x1b[0m\n"
+    )
+    calls = []
+    read = rpc._read_console
+
+    def count(*args):
+        calls.append(args)
+        return read(*args)
+
+    monkeypatch.setattr(rpc, "_read_console", count)
+    response = rpc.show({"run_id": "run-001", "explain": True})
+    assert calls == [("run-001", 1024 * 1024)]
+    assert "secret" not in json.dumps(response)
+    explanation = response["explanation"]
+    assert explanation["details"]["progress"]["current"] == 7
+    assert explanation["details"]["failure"] == {"category": category, "evidence": evidence}
+    assert explanation["next_action"] == action
+
+
+def test_failure_requires_strong_evidence_and_prefers_launch_error(rpc):
+    from gpuops.worker.failure import failure_hint
+
+    start(rpc)
+    record = rpc.queue.transition("run-001", JobStatus.FAILED, now=NOW, exit_code=1)
+    assert (
+        rpc.show({"run_id": "run-001", "explain": True})["explanation"]["details"]["failure"][
+            "category"
+        ]
+        == "unknown"
+    )
+    plain = b"RuntimeError: CUDA out of memory"
+    tail = b"Traceback (most recent call last):\n" + plain
+    assert failure_hint(record, plain).category == "unknown"
+    for fields in ({"exit_code": 137}, {"console_incomplete": True}):
+        assert failure_hint(record.model_copy(update=fields), tail).category == "unknown"
+    launch = record.model_copy(update={"launch_error": "FileNotFoundError: [Errno 2] secret"})
+    assert failure_hint(launch, tail).category == "file_not_found"

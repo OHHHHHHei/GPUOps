@@ -32,7 +32,10 @@ Start with the small JSON view. On `gpuops.cli/v2`:
   Check partial results and offline hosts before concluding a job is missing.
 - `job RUN_ID --json` shows status, blockers and next action. Check
   `explanation.details.progress` for the last step and phase ETA, and
-  `queue_wait` for past delays when available. Use `--full` for commands
+  `queue_wait` for past delays. On failure, check `failure` and `next_action`.
+  Per-card `memory_peaks` are observed lower bounds. Check samples and gaps.
+  A null peak means missing evidence. Never reduce a request from this alone.
+  Use `--full` for commands
   or environment. Start with `logs RUN_ID --json`
   (4 KiB). If truncated and the original error is missing, increase
   `--tail-bytes` to 16384, then 65536. Later ranks may only show secondary
@@ -78,7 +81,8 @@ requested peak. On `inspect_gpu_status` check telemetry. On `adjust_resources`
 review candidate hardware. Never understate memory to get scheduled.
 
 Describe the comparison with string metadata `purpose`, `variant`, `seed`
-and `result_path` when known. Give each run, including reruns, its own
+and `result_path`. When known, put the code version in `metadata.revision`
+(shown as `code_revision`). Give each run, including reruns, its own
 output path in both the actual program and metadata. Changing workspaces
 does not separate writes to the same absolute path.
 
@@ -109,16 +113,14 @@ ready Worker can queue jobs while GPU telemetry recovers.
 Choose one owner per comparison. For submission alone, skip both.
 A brief startup check is fine.
 
-- **Agent waits.** Use an existing trigger alone or one `wait --batch ID
-  --timeout SECONDS --json` or `wait RUN_ID ... --timeout SECONDS --json`
-  when this turn stays active or command exit resumes the chat. Choose a
-  long wait within the remaining client budget (e.g. 7000 seconds for a
-  fresh two-hour task). Short timeouts can repeatedly wake the model.
+- **Agent waits.** Use an existing trigger alone, or run one
+  `wait --batch ID --json` or `wait RUN_ID ... --json` for the entire group
+  when the turn stays active or command exit resumes the chat. Wait until
+  completion. Add `--timeout` only for an explicitly requested time limit.
 - **GPUOps waits.** If no native mechanism will resume the chat, register
-  once from the original supported chat. Save the group ID. Even on success
-  check `background_error`. If set, run `followup enable --json` and verify
-  `background status --json` shows a loaded checker. Report the handoff
-  once working and end the turn without another trigger or polling loop.
+  once from the original supported chat. Save the group ID. End the turn
+  when `armed` is true. If false, check the existing event status. For
+  `background_error`, retry the same registration to load the checker.
 
 For runs likely to outlast the client, prefer a durable native trigger or
 one supported Follow-up.
@@ -140,11 +142,14 @@ groups alone. Queued messages cannot be recalled.
 
 ### When GPUOps waits
 
-Use `followup register FILE --json` (or `-` for stdin) once the intended
-jobs are accepted. A single job uses the same command. From the original
-Orca, Codex Desktop, Claude Code Desktop or Antigravity chat, omit `target`.
-Write a `gpuops.followup/v1` document
-([example](examples/followup.example.json)) with these fields.
+After all intended submissions are accepted, use `followup register --batch ID
+--json` or `followup register --run-id A --run-id B --json`. Use one flag
+for a single run. Add `--action TEXT` for specific instructions. The checker
+on macOS sends one group event. Delivery still needs the original chat.
+
+For custom options use `followup register FILE --json` (or `-` for stdin).
+Omit `target` in the original supported chat. See the
+[`gpuops.followup/v1` example](examples/followup.example.json).
 
 - Use `batch_id` for the currently accepted batch or list each `run_id`
   and its `server_id` in `jobs`. Later additions need separate handling.

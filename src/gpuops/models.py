@@ -240,6 +240,8 @@ def experiment_fields(spec: JobSpec) -> dict[str, str]:
     }
     if batch_id := spec.metadata.get("gpuops.batch_id"):
         fields["batch_id"] = batch_id
+    if revision := spec.metadata.get("revision"):
+        fields["code_revision"] = revision
     return fields
 
 

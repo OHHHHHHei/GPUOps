@@ -40,7 +40,30 @@ when `first_receipt` is false.
 
 ## Register work
 
-Use the same registration document for one or more jobs.
+After the intended submissions are accepted, choose one of the following
+commands from the original supported chat on macOS.
+
+```sh
+gpuops followup register --batch BATCH_ID --json
+gpuops followup register --run-id A --run-id B --action "Compare validation scores" --json
+```
+
+Both commands return immediately after registration. Omit `--action` to
+review the results or failures in the agreed scope. With run IDs, an optional
+`--server ID` applies to every member. Each shortcut requests one event
+when all members finish, including failures and cancellations. Later batch
+submissions are excluded. Check `skipped_indices` for invalid manifests.
+
+When `armed` is true the checker is loaded and has pending work. End the
+turn and leave waiting to GPUOps. A false value can mean the event has
+already progressed. Check status first. If `background_error` is present,
+retry the same command. Repeating a registration with the same members in
+the same chat and workspace preserves the original action by default.
+A different explicit action is a conflict. Check `existing_followup_ids`
+before relying on overlapping registrations. Only an ACK confirms receipt.
+
+Use a document for a named group, per-job delivery, email, extra context
+or an explicit destination.
 
 ```sh
 gpuops followup register examples/followup.example.json --json

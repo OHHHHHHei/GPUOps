@@ -39,8 +39,13 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "followup", help="completion events, groups, and original-session follow-ups"
     )
     commands = parser.add_subparsers(dest="followup_command", required=True)
-    register_command = commands.add_parser("register", help="register a task group from JSON")
-    register_command.add_argument("file", help="gpuops.followup/v1 JSON, or - for stdin")
+    register_command = commands.add_parser("register", help="resume this chat after jobs finish")
+    source = register_command.add_mutually_exclusive_group(required=True)
+    source.add_argument("file", nargs="?", help="gpuops.followup/v1 JSON, or - for stdin")
+    source.add_argument("--batch", metavar="ID", help="snapshot an accepted local batch")
+    source.add_argument("--run-id", action="append", dest="run_ids", help="repeat for each run")
+    register_command.add_argument("--server", help="server for runs with no local journal entry")
+    register_command.add_argument("--action", help="optional instructions for --run-id or --batch")
     register_command.add_argument("--json", action="store_true", dest="as_json")
     add_detail(register_command)
     configure = commands.add_parser(
@@ -206,6 +211,8 @@ def _group_view(group: Row, action: str) -> Row:
         "notify",
         "batch_id",
         "skipped_indices",
+        "armed",
+        "existing_followup_ids",
         "background_error",
         "background_message",
     )
@@ -338,7 +345,7 @@ def run_command(args: argparse.Namespace) -> int:
             if result.get("reason") == "followups_paused":
                 result["message"] = PAUSED_MESSAGE
         elif action == "register":
-            result = register_group(args.file, store, background)
+            result = register_group(args, store, background)
             if background.sync_error:
                 result["background_error"] = (
                     f"registration saved, but the background checker did not load: "
@@ -475,14 +482,25 @@ def _schedule_existing_work(
         result["background_message"] = PAUSED_MESSAGE
 
 
-def register_group(file: str, store: FollowupStore, background: Background) -> dict[str, Any]:
+def register_group(args: argparse.Namespace, store: FollowupStore, background: Background) -> Row:
     from gpuops.followup_delivery import read_email_settings
-    from gpuops.followup_groups import GroupStore, RemoteJob, create_group, summarize_group
+    from gpuops.followup_groups import DEFAULT_ACTION, RemoteJob, create_group, summarize_group
+    from gpuops.followup_lookup import current_chat_followups
     from gpuops.followup_registration import FollowupRequest, resolve_target
-    from gpuops.watch import resolve_jobs
+    from gpuops.watch import JobReference, resolve_jobs
 
-    raw = sys.stdin.read() if file == "-" else Path(file).expanduser().read_text()
-    request = FollowupRequest.model_validate_json(raw)
+    if args.file is not None:
+        raw = sys.stdin.read() if args.file == "-" else Path(args.file).expanduser().read_text()
+        request = FollowupRequest.model_validate_json(raw)
+    else:
+        request = FollowupRequest(
+            batch_id=args.batch,
+            jobs=[
+                JobReference(run_id=run_id, server_id=args.server)
+                for run_id in dict.fromkeys(args.run_ids or [])
+            ],
+            action=DEFAULT_ACTION if args.action is None else args.action,
+        )
     harness, thread_id, workspace = resolve_target(request.target, resume=request.resume)
     if request.batch_id:
         from gpuops.batches import local_batches
@@ -497,8 +515,9 @@ def register_group(file: str, store: FollowupStore, background: Background) -> d
     if request.notify != "none" and read_email_settings() is None:
         raise ValueError("configure follow-up email before registering an email notification")
     prepare_delivery(background.followup_root, harness=harness if request.resume else None)
+    overlaps = current_chat_followups(jobs) if args.file is None else []
     group = create_group(
-        GroupStore(background.followup_root / "groups"),
+        background.group_store(),
         store,
         members,
         thread_id=thread_id,
@@ -510,9 +529,21 @@ def register_group(file: str, store: FollowupStore, background: Background) -> d
         resume=request.resume,
         context=request.context,
         name=request.name,
+        shortcut=args.file is None,
         on_registered=lambda: background.enable_followups_locked(store),
     )
     result = summarize_group(group, store)
+    if request.resume:
+        pending = any(e["status"] in {"pending", "ready"} for e in result["events"])
+        if pending and not background.sync_error:
+            try:
+                if not background.is_loaded():
+                    background.sync_error = "background service is not loaded"
+            except (OSError, subprocess.SubprocessError) as error:
+                background.sync_error = str(error) or error.__class__.__name__
+        result["armed"] = pending and not background.sync_error
+    if other := [group_id for group_id in overlaps if group_id != group.id]:
+        result["existing_followup_ids"] = other
     if request.batch_id:
         result.update(batch_id=request.batch_id, skipped_indices=skipped)
     return result

@@ -146,7 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
     wait.add_argument("run_ids", nargs="*", metavar="RUN_ID")
     wait.add_argument("--batch", help="wait for all accepted members of a complete local batch")
     wait.add_argument("--server", help="registered destination for jobs without a local journal")
-    wait.add_argument("--timeout", type=int, metavar="SECONDS", help="limit total time waiting")
+    wait.add_argument(
+        "--timeout", type=int, metavar="SECONDS", help="optional limit (default: none)"
+    )
     wait.add_argument(
         "--fail-fast",
         action="store_true",
@@ -306,6 +308,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise CommandError("invalid_argument", "use RUN_ID... [--server ID] or --batch ID")
         if args.command == "wait" and args.timeout is not None and args.timeout <= 0:
             raise CommandError("invalid_argument", "--timeout must be positive")
+        if args.command == "followup" and args.followup_command == "register":
+            if args.server is not None and not args.run_ids:
+                raise CommandError("invalid_argument", "use --server only with --run-id")
+            if args.action is not None and args.file is not None:
+                raise CommandError("invalid_argument", "use --action only with --run-id or --batch")
         if args.command == "reconcile" and args.list_pending and args.run_id:
             raise CommandError(
                 "invalid_argument", "reconcile --list cannot be combined with RUN_ID"

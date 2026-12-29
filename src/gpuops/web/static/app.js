@@ -107,7 +107,24 @@ const NEXT_ACTION_LABELS = {
   adjust_resources: "调整资源请求",
   inspect_gpu_status: "检查 GPU 状态",
   inspect_logs: "查看作业日志",
+  review_gpu_memory: "核对显存占用与训练配置",
+  check_disk_space: "检查可用磁盘空间",
+  check_quota: "检查存储配额",
+  check_file_paths: "核对文件和目录路径",
+  check_permissions: "检查访问权限",
+  check_environment: "检查运行环境和依赖",
   retry: "重试",
+};
+const FAILURE_LABELS = {
+  python_exception: "Python 异常",
+  cuda_out_of_memory: "CUDA 显存不足",
+  disk_full: "磁盘已满",
+  quota_exceeded: "存储配额用尽",
+  file_not_found: "找不到文件或路径",
+  permission_denied: "权限不足",
+  module_not_found: "缺少 Python 模块",
+  launch_failed: "启动失败",
+  supervisor_lost: "监督进程退出，未收到执行结果",
 };
 const QUEUE_REASONS = {
   not_before: "未到计划时间",
@@ -936,6 +953,7 @@ function recapJob(job) {
   const identity = element("span", "recap-identity");
   identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
   if (job.purpose) identity.appendChild(element("span", "", job.purpose));
+  if (job.code_revision) identity.appendChild(element("span", "mono wrap-anywhere", "版本 " + job.code_revision));
   if (result?.path || job.result_path) identity.appendChild(element("span", "mono", result?.path || job.result_path));
   row.appendChild(identity);
   const signals = element("span", job.issues.length ? "recap-caution" : "");
@@ -1061,8 +1079,21 @@ function jobDetailLines(job) {
   if (job.batch_id) lines.push(["批次", job.batch_id, "mono wrap-anywhere"]);
   if (job.purpose) lines.push(["实验目的", job.purpose, "wrap-anywhere"]);
   if (job.variant) lines.push(["实验条件", job.variant]);
+  if (job.code_revision) lines.push(["代码版本（提交时填写）", job.code_revision, "mono wrap-anywhere"]);
   if (job.seed) lines.push(["随机种子", job.seed]);
-  const {queue_wait: wait, progress: report} = job.explanation?.details || {};
+  const {queue_wait: wait, progress: report, failure, memory_peaks: peaks} = job.explanation?.details || {};
+  if (failure) {
+    const label = FAILURE_LABELS[failure.category];
+    lines.push(["失败线索", label ? `${label} · ${failure.evidence}` : "证据不足，请查看日志"]);
+  }
+  if (peaks?.length) {
+    const observations = peaks.map(card => {
+      const usage = card.observed_peak_mib == null ? "无有效样本"
+        : `${formatMiB(card.observed_peak_mib)} · ${card.samples} 次采样`;
+      return `GPU ${card.gpu_index} · ${usage} · 最长采样间隔 ${card.max_gap_seconds} 秒`;
+    });
+    lines.push(["逐卡显存峰值（观测下界）", observations.join("\n") + "\n短时峰值可能漏采", "wrap-anywhere"]);
+  }
   if (wait) lines.push(["排队记录", describeQueueWait(wait), "wrap-anywhere"]);
   const { health, result, health_history: history } = job.explanation?.details?.observation || {};
   if (health) {

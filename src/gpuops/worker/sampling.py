@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -23,6 +24,7 @@ from gpuops.core.holds import hold_option
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, utc_now
 from gpuops.worker.devices import GpuDevice, discover_devices, normalize_pci
+from gpuops.worker.memory import MemoryObserver
 from gpuops.worker.runtime import atomic_write_json
 
 CACHE_NAME = "gpu-sample.json"
@@ -119,6 +121,7 @@ class AsyncGpuSampler:
         self.state_directory = state_directory.expanduser()
         self.server_id = server_id
         self.cache_path = self.state_directory / CACHE_NAME
+        self.memory = MemoryObserver(self.state_directory / "runs")
         self.monotonic_clock = monotonic_clock
         self.clock = clock
         self.device_discovery = device_discovery
@@ -516,6 +519,12 @@ class AsyncGpuSampler:
             # Rewritten every tick and stale after 15 seconds; a crash loses nothing.
             durable=False,
         )
+        try:
+            self.memory.observe(active, fresh, raw_gpus)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Could not update per-job GPU memory observations"
+            )
 
     def _read_cache(self) -> dict[str, Any] | None:
         return _read_json_object(self.cache_path)

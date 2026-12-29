@@ -3,7 +3,19 @@
 Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
 for tested behavior and limits.
 
-## 0.7.3 — Development build
+## 0.7.4 — Development build
+
+- Default Agent examples to a single unlimited wait. Register one durable
+  follow-up from accepted batch or run IDs and check `armed` on return.
+  Existing 0.7.3 waits can continue through the read-only `watch` RPC.
+- Show a bounded failure category, evidence code and next action in job
+  details. Reuse the progress log read and keep console text out of alerts.
+- Track per-job observed peak MiB, sample count and longest gap on each
+  allocated GPU using existing process group samples.
+- Surface the submitted `metadata.revision` as `code_revision` in job,
+  batch and recap summaries.
+
+## 0.7.3
 
 - Shorten Follow-up chat delivery to status counts and an ACK command. The
   first receipt returns the action and key outcomes. Saved context and all

@@ -31,6 +31,7 @@ def job(run, project="alpha", *, status="succeeded", start=2, finish=1, shared=F
         resources={"exclusive": not shared, "memory_mib": 3000, "gpu_count": cards},
         metadata={
             "purpose": "select model",
+            "revision": "run-v3",
             "seed": "2",
             "result_path": "metrics.json",
             "other": "secret",
@@ -149,6 +150,7 @@ def test_time_window_shared_accounting_and_cross_host_identity(tmp_path):
     assert beta["project"] == "beta" and alpha["project"] == "alpha"
     assert alpha["jobs"][0]["issues"] == ["result_stale"]
     assert alpha["jobs"][0]["purpose"] == "select model"
+    assert alpha["jobs"][0]["code_revision"] == "run-v3"
     assert "possibly_stalled" in beta["jobs"][0]["issues"] + beta["jobs"][1]["issues"]
     assert not any(token in json.dumps(value) for token in ("private-", "secret", "ssh_host"))
     assert fleet.calls.count(("recap", A)) == fleet.calls.count(("recap", B)) == 1

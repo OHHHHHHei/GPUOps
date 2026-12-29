@@ -24,6 +24,7 @@ def lab(tmp_path, monkeypatch, capsys):
             resources={"host": "gpu01"},
             metadata={
                 "purpose": "Compare losses",
+                "revision": "run-v3",
                 "variant": "A",
                 "seed": "7",
                 "result_path": "scores.json",
@@ -156,6 +157,7 @@ def test_interrupt_after_fourth_remote_acceptance(lab, capsys, tmp_path):
     assert done["batch_id"] == batch_id and done["all_terminal"]
     assert [row["run_id"] for row in done["jobs"]] == ids
     assert done["purpose"] == "Compare losses" and done["remote_workspace"]
+    assert done["code_revision"] == "run-v3"
     assert all("purpose" not in job and "batch_id" not in job for job in done["jobs"])
     assert all(
         row["observation"]["result"]["status"] == "updated" and row["seed"] == "7"
@@ -178,6 +180,7 @@ def test_append_is_an_explicit_new_submission_and_note_is_local(lab, server_regi
     remote.invoke("batch", "note", "compare", "--summary", "Choose a baseline", "--needs-user")
     snapshot = remote.invoke("batch", "compare")
     assert snapshot["needs_user"] and snapshot["note"] == "Choose a baseline"
+    assert snapshot["code_revision"] == "run-v3"
     assert [r["server_id"] for r in snapshot["jobs"]] == ["gpu01", "gpu02"]
     assert [r.spec.metadata["gpuops.batch_index"] for r in remote.records.values()] == ["1", "2"]
     assert sorted(remote.calls) == [("watch", "gpu01"), ("watch", "gpu02")]
@@ -243,6 +246,8 @@ def test_batch_followup_snapshot_and_native_note(lab, tmp_path, monkeypatch):
     config = tmp_path / "registration.json"
     config.write_text(json.dumps({"batch_id": "study", "action": "Compare results."}))
     group = remote.invoke("followup", "register", str(config))
+    shortcut = remote.invoke("followup", "register", "--batch", "study")
+    assert shortcut["id"] == group["id"] and shortcut["batch_id"] == "study"
     assert group["job_count"] == 2 and "members" not in group
     remote.invoke("submit", path, "--batch", "study")
     background = Background()

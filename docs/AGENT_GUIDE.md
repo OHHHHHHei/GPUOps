@@ -29,7 +29,7 @@ not configure that `PATH` entry.
 | Inspect resources | `gpuops status --json` | Each server's GPU data and `worker.ready`. |
 | Submit | `gpuops submit job.json --json` | Save `run_id`; confirm `submission_state: accepted`. |
 | Submit a batch | `gpuops submit baseline.json candidate.json --json` | Inspect every entry of `submissions[]`, including on exit 1. |
-| Wait in this process | `gpuops wait RUN_ID ... --timeout SECONDS --json` | Choose a duration within the client's task limit. Read all `jobs[]` even on failure. |
+| Wait in this process | `gpuops wait RUN_ID ... --json` | Run once per group, without a time limit by default. Read all `jobs[]` even on failure. |
 | Inspect active work | `gpuops queue --json` | Active summaries in `servers[].jobs` and per-server errors. |
 | Inspect completed work | `gpuops history --json` | Recent terminal summaries in `jobs`, plus `next_cursor`. |
 | Understand a job | `gpuops job RUN_ID --json` | `job.status`, `explanation.code`, `next_action` and any blocker message. |
@@ -192,7 +192,9 @@ Check `job.status` and the artifacts before drawing conclusions. See the
 ## Recover the Same Submission
 
 For a comparison, give each manifest a short `metadata.purpose`, its
-`variant`, a string `seed` if known, and its own `result_path`. Only declare
+`variant`, a string `seed` if known, and its own `result_path`. Include a known
+code version in `metadata.revision`. Job, batch and recap summaries expose
+it as `code_revision`. GPUOps does not inspect the checkout. Only declare
 paths the job actually produces. For a rerun, change the output destination
 in the experiment itself and point the new manifest at that destination.
 Reusing an absolute path across worktrees can overwrite an earlier result.
@@ -219,8 +221,8 @@ see the plan and current outcomes. After an interruption use `gpuops batch
 resume ID --json`. This keeps all prior identities. Repeating `submit`
 creates more jobs, including with `--batch ID` which appends new variants.
 
-Use `gpuops wait --batch ID --timeout SECONDS --json` for a native wait or
-`batch_id` in a follow-up document. Both snapshot membership at invocation.
+Use `gpuops wait --batch ID --json` for a native wait or
+`gpuops followup register --batch ID --json` for a handoff. Both snapshot membership at invocation.
 Start the wait after the intended members are accepted. Check skipped input
 indices. Later appends do not extend a running wait. When taking over a project,
 use `gpuops recap --since 7d --project NAME --json` with a window covering
@@ -286,6 +288,13 @@ For installation and repair, see
 [Roadmap](https://github.com/OHHHHHHei/GPUOps/blob/main/docs/ROADMAP.md). Published checks and limits are summarized in
 [Release validation](https://github.com/OHHHHHHei/GPUOps/blob/main/docs/VALIDATION.md).
 
+For a failed job, start with `explanation.details.failure` and
+`explanation.next_action`. Use `logs` to verify the hint. A signal or a
+nonzero exit alone cannot prove an out-of-memory error. For memory sizing,
+check each card's `explanation.details.memory_peaks` samples and gaps.
+A short spike or an untracked process may make the true peak higher.
+Do not automatically lower the next request.
+
 ## Choose one way to wait for results
 
 Submission alone leaves follow-up registration off. If the user asks only
@@ -295,7 +304,9 @@ one owner for the jobs that inform the same decision.
 - If this turn will wait, or a background task or native trigger will bring
   the results back to the same chat, skip GPUOps follow-up registration.
 - Otherwise hand off once to GPUOps from a supported original desktop chat,
-  save the group ID and check for `background_error` even when `ok` is true.
+  save the group ID and check `armed`. True means a pending follow-up and
+  a loaded checker. Delivery is confirmed separately by ACK. If false, check
+  the event state and any `background_error`.
   If loading failed, run `gpuops followup enable --json` and verify
   `gpuops background status --json` shows a loaded checker for pending
   work. End the turn after a successful handoff. A brief startup check is
@@ -309,13 +320,10 @@ one owner for the jobs that inform the same decision.
 
 ### Wait in the Agent's task
 
-Use `gpuops wait RUN_ID ... --timeout SECONDS --json` when this turn can
-wait or the client resumes the chat on command exit. A detached shell alone
-cannot wake a chat. Set a long timeout within the actual remaining command
-budget, allowing time for the result. For example, with a fresh two-hour
-background budget, `--timeout 7000` leaves 200 seconds. Check the actual
-client limit first. Repeated short timeouts can wake the
-model without a decision to make. If the work will likely outlast the client,
+Use one `gpuops wait RUN_ID ... --json` when this turn can wait or command
+exit resumes the chat. Leave out `--timeout` unless the user explicitly
+requests a time limit. A detached shell alone cannot wake a chat. A client
+may still end its background command. When a job could outlast that limit,
 prefer a durable native trigger or a supported Follow-up. The command groups
 queries by server and handles temporary disconnects.
 
@@ -337,8 +345,12 @@ finish, compact output skips routine context and healthy result paths. Read
 
 ### Hand off to GPUOps
 
-Once the intended submissions are accepted, use
-`gpuops followup register FILE --json` from Orca, Codex Desktop, Claude Code
+Register once with `gpuops followup register --batch ID --json` or
+`gpuops followup register --run-id A --run-id B --json`. Use one `--run-id`
+per job. An optional `--action TEXT` can specify the agreed deliverable.
+Keep any existing trigger when it already owns the wait.
+
+For richer requests use `gpuops followup register FILE --json` from Orca, Codex Desktop, Claude Code
 Desktop or Antigravity. Omit `target` for automatic session discovery. One run also
 uses a group. In the `gpuops.followup/v1` document, include the following.
 

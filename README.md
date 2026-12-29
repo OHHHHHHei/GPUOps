@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.3 is in development. Install this checkout with the Web
+machine. Version 0.7.4 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -119,7 +119,7 @@ continue from another chat on the same controller, use the saved ID.
 gpuops batch list --json
 gpuops batch BATCH_ID --json
 gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
-gpuops wait --batch BATCH_ID --timeout 7000 --json  # example for a two-hour task
+gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
 ```
 
@@ -130,10 +130,14 @@ Every new `submit` adds runs. Recover an interruption with `batch resume`.
 Choose one native wait or one registered follow-up for the group.
 
 Use string fields in `metadata` to pass the purpose, variant, seed and an
-independent result path for each run. For example, use
+independent result path for each run. Include `metadata.revision` when you
+know the code version. Summaries call this `code_revision`. For example, use
 `{"purpose":"Compare loss","variant":"baseline","seed":"7","result_path":"out/base-7.json"}`.
 On a rerun, change both the program's output destination and `result_path`.
 Changing the working directory leaves an absolute output path unchanged.
+In `gpuops job RUN_ID --json`, inspect `explanation.details.failure` for
+a failure clue and `memory_peaks` for the observed lower bound on each card.
+Check sample counts and gaps before using those values.
 The [health and result checks](docs/JOB_HEALTH.md) are read-only. Check file
 contents before drawing conclusions. The **项目回顾** Web tab shows jobs,
 issues, notes and GPU hours by project. See the [CLI contract](docs/CLI_CONTRACT.md#experiment-batches-and-project-review)
@@ -271,12 +275,12 @@ background task or trigger, skip registration. Otherwise register one group
 per comparison and leave waiting to GPUOps.
 
 If the client resumes the chat when a background command exits, run one
-command for the whole comparison using the IDs returned by `submit`. Set a
-long timeout within the remaining command budget. This example assumes
-a new background task with a two-hour limit.
+command for the whole comparison using the IDs returned by `submit`.
+Omit `--timeout` to wait until all jobs finish. A client can still stop
+the command. Use a durable trigger or Follow-up if that could interrupt the wait.
 
 ```bash
-gpuops wait baseline-01 candidate-01 --timeout 7000 --json
+gpuops wait baseline-01 candidate-01 --json
 ```
 
 This process waits for all jobs. On timeout (exit 124), continue with the
@@ -294,8 +298,14 @@ Codex Desktop, Claude Code Desktop, Antigravity or [Orca chat](docs/FOLLOWUPS.md
 The original chat reads the saved results and reports the requested analysis.
 Orca uses the outer session ID and a configured `orca-chat` adapter.
 
-Edit [`examples/followup.example.json`](examples/followup.example.json) and
-register it from the original chat:
+From the original chat on macOS, register one batch with
+`gpuops followup register --batch BATCH_ID --json` or give each run ID to
+`gpuops followup register --run-id A --run-id B --json`. Add `--action TEXT`
+for custom instructions. With `armed: true`, leave the checker to wait.
+Check event state and any `background_error` if false.
+
+For email, extra context or separate messages, edit
+[`examples/followup.example.json`](examples/followup.example.json) and run
 
 ```bash
 gpuops followup register examples/followup.example.json --json

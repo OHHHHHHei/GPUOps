@@ -156,7 +156,8 @@ Omit `target` in the original supported chat. See the
 - Prefer `mode: "all_terminal"` for one message covering the whole comparison.
   Use `per_job` only when each result needs independent action or the user
   requests individual messages.
-- Keep `action` short. Put optional background in `context` as a flat
+- State the agreed task and limits briefly in `action`.
+  Put optional background in `context` as a flat
   object of string keys and string values.
 - Set `notify` to `none` unless the user requested email. Choose
   `analysis_complete` for one email after recording the analysis.
@@ -166,16 +167,21 @@ GPUOps uses the outer chat ID and the configured `orca-chat` adapter. If
 unbound, check `followup capabilities --json` for `origin_error`. Report the
 failed handoff and keep the original jobs. Never substitute an inner thread ID.
 
-Capture exit status and complete JSON before filtering. A pipe to `head`
-can hide a failure or truncate a receipt. If ACK output was lost, inspect
-`followup show EVENT_ID --receipt-only --json` without claiming the event.
+Run the completion message's ACK first. Read the exit status and full JSON
+before filtering. A pipe to `head` can hide a failure or truncate a receipt.
+Start work only when `ok` and `first_receipt` are true. If the reply was lost,
+use `followup show EVENT_ID --receipt-only --json`. This grants no ownership.
 
-Run the completion message's ACK command first. Continue only when `ok` and
-`first_receipt` are true. Use `details_command` for saved context or whenever
-`omitted_outcomes` appears. Reuse prior analysis. Otherwise refresh results
-with `batch` or `job`, follow the returned `action` in `workspace`, and report
-here. Record findings with `followup complete EVENT_ID --summary TEXT --json`. See
-[follow-ups](docs/FOLLOWUPS.md) for supported clients and commands.
+- `queued` or `delivery_unknown`: retry the message's ACK in the original chat.
+- `received`: resume only if this turn can confirm it claimed that event and
+  no one else is handling it. Recover the action with ordinary `show`.
+  Otherwise stop.
+- `completed`: read the summary with ordinary `show` and reuse it.
+
+Use `details_command` for saved context or `omitted_outcomes`. Refresh results
+with `batch` or `job`, follow the agreed `action` in `workspace` and report here.
+Record findings with `followup complete EVENT_ID --summary TEXT --json`.
+See [follow-ups](docs/FOLLOWUPS.md) for recovery and delivery details.
 
 ## Recover and Cancel
 

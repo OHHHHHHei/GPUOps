@@ -189,10 +189,18 @@ original chat acknowledged it. `queued` indicates transport acceptance.
 
 Read the complete JSON and exit code of a registration or ACK before
 filtering it. A pipeline can hide a failure or truncate a successful
-first receipt. After an interrupted ACK, checking receipt state does
-not consume the first receipt or grant permission to repeat analysis.
-If already received, recover the original turn or explicitly resume it
-in the original chat. Use regular `show` to read a saved summary.
+first receipt. Checking status never claims an event. If the ACK reply was
+lost, use the event state to decide how to recover.
+
+| State | In the original chat |
+|---|---|
+| `queued`, `delivery_unknown` | If the message arrived, retry its ACK. Require `ok` and `first_receipt` before starting work. |
+| `received` | Check the turn's own history against the event ID and receipt time. Only resume an interrupted analysis when you can confirm this turn claimed it and no other handler is active. Otherwise stop. |
+| `completed` | Read the saved summary and reuse it. |
+
+Use `gpuops followup show EVENT_ID --json` to recover the registered task,
+its limits and results or an existing summary. For `per_job`, handle only
+the triggering member. A second ACK cannot recover the first receipt.
 
 ### Check whether jobs already have a follow-up
 

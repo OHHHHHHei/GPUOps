@@ -498,7 +498,7 @@ def run_command(args: argparse.Namespace) -> int:
                     background.sync_locked(store)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         payload = error_payload(error)
-        if action == "show" and args.receipt_only:
+        if action == "show":
             if isinstance(error, FileNotFoundError):
                 payload["error"] = "No local record yet. Check the group ID for pending events."
             elif isinstance(error, (OSError, ValidationError)):

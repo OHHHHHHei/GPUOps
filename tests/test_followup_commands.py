@@ -48,23 +48,29 @@ def job(run_id, status):
     )
 
 
-@pytest.mark.parametrize("context", ["compare", {"private-label": ["secret"]}, {"x": {"y": 1}}])
-def test_invalid_context_reports_the_expected_shape_without_echoing_fields(
-    client, tmp_path, context
-):
+@pytest.mark.parametrize(
+    ("field", "value", "hint"),
+    [
+        ("context", "compare", "string keys and string values"),
+        ("context", {"private-label": ["secret"]}, "string keys and string values"),
+        ("context", {"x": {"y": 1}}, "string keys and string values"),
+        ("target", {"private-label": "secret"}, "harness, session_id and workspace"),
+    ],
+)
+def test_invalid_registration_options_hide_fields(client, tmp_path, field, value, hint):
     request = tmp_path / "request.json"
     request.write_text(
         json.dumps(
             {
                 "jobs": [{"run_id": "a", "server_id": "gpu01"}],
                 "action": "Compare.",
-                "context": context,
+                field: value,
             }
         )
     )
     failure = client("register", str(request), code=1)
     assert not failure["ok"] and failure["error_code"] == "invalid_state"
-    assert "context" in failure["error"] and "string keys and string values" in failure["error"]
+    assert field in failure["error"] and hint in failure["error"]
     assert "private-label" not in failure["error"] and "secret" not in failure["error"]
     assert client("list")["total"] == 0
     fixed = client("register", "--run-id", "a", "--server", "gpu01", "--action", "Compare.")
@@ -75,14 +81,17 @@ def test_receipt_lookup_before_delivery_and_on_invalid_data_keeps_private_fields
     client, tmp_path
 ):
     event_id = "00000000-0000-4000-8000-000000000002"
-    missing = client("show", event_id, "--receipt-only", code=1)
-    assert missing["error_code"] == "io_error" and "group" in missing["error"]
-    assert str(tmp_path) not in missing["error"]
+    views = [[], ["--receipt-only"], ["--context-only"], ["--full"]]
+    for flags in views:
+        missing = client("show", event_id, *flags, code=1)
+        assert missing["error_code"] == "io_error" and "group" in missing["error"]
+        assert str(tmp_path) not in missing["error"]
     records = tmp_path / ".local/state/gpuops/followups/records"
     records.mkdir(parents=True, exist_ok=True)
     (records / f"{event_id}.json").write_text('{"context":{"private-label":["secret"]}}')
-    invalid = client("show", event_id, "--receipt-only", code=1)
-    assert invalid["error_code"] == "invalid_state" and "private-label" not in invalid["error"]
+    for flags in views:
+        invalid = client("show", event_id, *flags, code=1)
+        assert invalid["error_code"] == "invalid_state" and "private-label" not in invalid["error"]
     for flag in ("--context-only", "--full"):
         assert client("show", event_id, "--receipt-only", flag, code=2)["ok"] is False
 
@@ -143,8 +152,10 @@ def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
         assert first["outcomes"][1:] == rows[-3:-1]
     else:
         assert len(first["outcomes"]) == 1 and "omitted_outcomes" not in first
-    assert client("show", event.id)["outcomes"] == rows
-    assert client("show", event.id)["context"] == event.context
+    recovered = client("show", event.id)
+    assert recovered["status"] == "received" and "first_receipt" not in recovered
+    assert recovered["action"] == event.action and recovered["context"] == event.context
+    assert recovered["outcomes"] == rows
 
 
 def test_cross_server_group_through_external_adapter_and_post_analysis_email(
@@ -257,6 +268,7 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     client("check")
     failed_mail = client("show", event_id)
     assert failed_mail["status"] == "completed" and failed_mail["email_error"] == "SMTP offline"
+    assert failed_mail["summary"] == "A succeeded; B failed; C cancelled."
     brief = client("show", event_id, "--receipt-only")
     assert brief["status"] == "completed" and brief["has_errors"]
     assert not {"summary", "email_error", "first_receipt"} & brief.keys()

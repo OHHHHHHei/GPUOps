@@ -353,7 +353,8 @@ the original ID before considering another submission.
 
 If the ACK output was lost, `gpuops followup show EVENT_ID --receipt-only
 --json` checks delivery without taking ownership. A duplicate ACK cannot
-recover the first receipt. Use the group ID to check pending events.
+recover the first receipt. Follow the [recovery steps](FOLLOWUPS.md#check-a-missing-receipt)
+before resuming interrupted work. Use the group ID to check pending events.
 
 Register once with `gpuops followup register --batch ID --json` or
 `gpuops followup register --run-id A --run-id B --json`. Use one `--run-id`

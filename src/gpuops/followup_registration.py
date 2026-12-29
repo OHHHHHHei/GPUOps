@@ -10,6 +10,7 @@ from uuid import UUID
 from pydantic import (
     Field,
     ValidationError,
+    ValidationInfo,
     ValidatorFunctionWrapHandler,
     field_validator,
     model_validator,
@@ -45,15 +46,19 @@ class FollowupRequest(StrictModel):
     resume: bool = True
     notify: Literal["none", "terminal", "analysis_complete"] = "none"
 
-    @field_validator("context", mode="wrap")
+    @field_validator("context", "target", mode="wrap")
     @classmethod
-    def validate_context(
-        cls, value: object, handler: ValidatorFunctionWrapHandler
-    ) -> dict[str, str]:
+    def validate_options(
+        cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> dict[str, str] | FollowupTarget:
         try:
             return handler(value)
         except ValidationError:
-            # A field error for each nested key would echo user-provided context labels.
+            # Nested validation locations can contain private, user-supplied keys.
+            if info.field_name == "target":
+                raise ValueError(
+                    "use only harness, session_id and workspace with string or null values"
+                ) from None
             raise ValueError("use an object with string keys and string values") from None
 
     @model_validator(mode="after")

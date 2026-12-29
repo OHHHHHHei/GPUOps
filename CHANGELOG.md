@@ -3,6 +3,18 @@
 Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
 for tested behavior and limits.
 
+## Under review
+
+These client changes are independent of the Worker protocol. Ship the
+`gpu-infra` skill with the matching CLI. Check the installed command's
+`--help` before using either feature on a 0.7.4 installation.
+
+- #24 adds `watch` for selected jobs. Change waits retain the last
+  observation across disconnects. Interrupted queries flag stale rows
+  in both `wait` and `watch`.
+- #25 adds `followup show --receipt-only` to check receipt state without
+  claiming an event, and clarifies how to supply follow-up context.
+
 ## 0.7.4 — Development build
 
 - Default Agent examples to a single unlimited wait. Register one durable

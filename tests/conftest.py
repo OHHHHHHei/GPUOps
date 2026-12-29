@@ -16,6 +16,8 @@ TEST_TARGETS = (
 @pytest.fixture(autouse=True)
 def isolated_chat_environment(monkeypatch):
     for variable in (
+        "ORCA_STRUCTURED_SESSION",
+        "ORCA_AGENT_SESSION_ID",
         "CODEX_THREAD_ID",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_ENTRYPOINT",

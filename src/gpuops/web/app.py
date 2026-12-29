@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from gpuops.config import MONITOR_TIMEOUT_SECONDS
+from gpuops.core.holds import HoldRequest, ReleaseRequest
 from gpuops.monitor import MonitorService
 from gpuops.web.provider import (
     DashboardProvider,
@@ -73,6 +74,13 @@ def create_app(provider: DashboardProvider | None = None) -> FastAPI:
     async def queue(fresh: bool = False):  # type: ignore[no-untyped-def]
         return await dashboard.get_queue(fresh=fresh)
 
+    @app.get("/api/v1/recap")
+    async def recap(since: str = "24h", project: str | None = Query(None, min_length=1)):  # type: ignore[no-untyped-def]
+        try:
+            return await dashboard.get_recap(since=since, project=project)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     @app.get("/api/v1/history")
     async def history(
         limit: int = Query(50, ge=1, le=100),
@@ -97,6 +105,22 @@ def create_app(provider: DashboardProvider | None = None) -> FastAPI:
         if result is None:
             raise HTTPException(status_code=404, detail="Job not found")
         return result
+
+    async def change_hold(request: HoldRequest | ReleaseRequest) -> dict[str, object]:
+        try:
+            return await dashboard.gpu_hold(request)
+        except ProviderConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ProviderUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+    @app.post("/api/v1/gpu-holds")
+    async def create_hold(request: HoldRequest) -> dict[str, object]:
+        return await change_hold(request)
+
+    @app.post("/api/v1/gpu-holds/release")
+    async def release_hold(request: ReleaseRequest) -> dict[str, object]:
+        return await change_hold(request)
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
     async def cancel_job(  # type: ignore[no-untyped-def]

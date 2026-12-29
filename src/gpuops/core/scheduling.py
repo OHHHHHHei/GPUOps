@@ -38,6 +38,8 @@ class GpuWaitBlocker(str, Enum):
 class GpuWaitAssessment:
     blocker: GpuWaitBlocker | None
     details: dict[str, object]
+    exceeds_total_memory: bool = False
+    may_clear: bool = False
 
 
 def assess_schedule_window(
@@ -81,11 +83,16 @@ def assess_gpu_wait(
     missing: list[int] = []
     blocked: dict[GpuWaitBlocker, list[int]] = {}
     cards: list[dict[str, object]] = []
+    too_small: list[int] = []
+    releasable = 0
     for index in requested:
         gpu = by_index.get(index)
         if gpu is None:
             missing.append(index)
             continue
+        total = gpu.memory_total_mib
+        if total is not None and total < request.memory_mib:
+            too_small.append(index)
         capacity = gpu_capacity(
             gpu,
             active,
@@ -97,7 +104,13 @@ def assess_gpu_wait(
         if reason is None:
             available.append(index)
             continue
-        blocked.setdefault(GpuWaitBlocker(reason), []).append(index)
+        code = GpuWaitBlocker(reason)
+        blocked.setdefault(code, []).append(index)
+        held = code in {GpuWaitBlocker.OCCUPIED, GpuWaitBlocker.JOB_LIMIT} or (
+            code == GpuWaitBlocker.INSUFFICIENT_MEMORY and (capacity.jobs or gpu.process_count)
+        )
+        if held and total is not None and total >= request.memory_mib:
+            releasable += 1
         cards.append({"gpu_index": index, "reason": reason, **capacity.model_dump(mode="json")})
 
     blocker: GpuWaitBlocker | None = GpuWaitBlocker.UNKNOWN
@@ -117,6 +130,8 @@ def assess_gpu_wait(
         details["requested_gpu_indices"] = requested
     if missing:
         details["missing_gpu_indices"] = missing
+    if too_small:
+        details["insufficient_total_memory_gpu_indices"] = too_small
     keys = {
         GpuWaitBlocker.OCCUPIED: "occupied_gpu_indices",
         GpuWaitBlocker.INSUFFICIENT_MEMORY: "insufficient_memory_gpu_indices",
@@ -131,4 +146,13 @@ def assess_gpu_wait(
         details["observed_blockers"] = observed
     if cards:
         details["blocked_gpus"] = cards
-    return GpuWaitAssessment(blocker, details)
+    return GpuWaitAssessment(
+        blocker,
+        details,
+        # Cards with an unknown total may still fit, so they never prove the request impossible.
+        exceeds_total_memory=(
+            len(requested) >= request.gpu_count > len(requested) - len(too_small)
+        ),
+        # Enough suitable cards are free or held by work that can finish.
+        may_clear=len(available) + releasable >= request.gpu_count,
+    )

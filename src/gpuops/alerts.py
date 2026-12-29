@@ -1,4 +1,4 @@
-"""Mac-side desktop and email notifications for stopped Workers."""
+"""Mac-side desktop and email notifications for Worker health and disk pressure."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from gpuops.cli_errors import CommandError
+from gpuops.cli_output import print_json
 from gpuops.config import select_targets
-from gpuops.file_io import atomic_write_bytes
-from gpuops.models import utc_now
+from gpuops.core.output_disk import MIB, output_warning
+from gpuops.file_io import LOW_DISK_BYTES, atomic_write_bytes
+from gpuops.models import OutputDiskStatus, utc_now
 from gpuops.notifications.config import SMTPSettings
 from gpuops.notifications.mail import (
     MailDeliveryError,
@@ -22,6 +24,9 @@ from gpuops.notifications.mail import (
     worker_alert_message,
     worker_alert_test_message,
 )
+
+DISK_RECOVERED_BYTES = 1024 * 1024 * 1024
+OUTPUT_LOW_SAMPLES = 5
 
 
 def _email_path() -> Path:
@@ -100,6 +105,8 @@ def observe(
         "reason": error or worker.get("reason"),
         "last_heartbeat": worker.get("heartbeat_at"),
         "last_worker_error": worker.get("last_tick_error"),
+        "disk_free_bytes": worker.get("disk_free_bytes") if error is None else None,
+        "output_disks": worker.get("output_disks") if error is None else None,
     }
 
 
@@ -120,6 +127,47 @@ def _channel_due(row: dict[str, Any], field: str) -> bool:
     )
 
 
+def _track_output_pressure(row: dict[str, Any], old: dict[str, Any]) -> None:
+    # While a checkpoint is being written, some of the requested room is
+    # temporarily in use. Count observations, not time the Mac spent asleep.
+    samples = old.get("output_low_samples", {})
+    outputs = row["output_disks"]
+    if outputs is not None:
+        samples = {
+            run_id: min(OUTPUT_LOW_SAMPLES, samples.get(run_id, 0) + 1)
+            for run_id, check in outputs.items()
+            if check["status"] == "low"
+        }
+    row["output_low_samples"] = samples
+    for key in ("output_notified", "email_output_notified"):
+        sent = old.get(key, {})
+        # A missing sample is inconclusive. An empty sample ends all alerts.
+        if outputs is not None:
+            sent = {
+                run_id: reason
+                for run_id, reason in sent.items()
+                if run_id in outputs
+                and (
+                    outputs[run_id]["free_bytes"] is None
+                    or outputs[run_id]["free_bytes"]
+                    < outputs[run_id]["required_mib"] * MIB + LOW_DISK_BYTES
+                )
+            }
+        row[key] = sent
+
+
+def _output_warnings(row: dict[str, Any], sent_field: str) -> dict[str, str]:
+    return {
+        run_id: output_warning(OutputDiskStatus.model_validate(check))
+        for run_id, check in (row["output_disks"] or {}).items()
+        if row[sent_field].get(run_id) != check["status"]
+        and (
+            check["status"] == "unavailable"
+            or row["output_low_samples"].get(run_id, 0) >= OUTPUT_LOW_SAMPLES
+        )
+    }
+
+
 def process_observations(
     path: Path,
     lock: Callable[[], AbstractContextManager[None]],
@@ -136,20 +184,40 @@ def process_observations(
             old = previous.get(row["server_id"], {})
             row["stop_notified"] = old.get("stop_notified", False)
             row["email_stop_notified"] = old.get("email_stop_notified", False)
+            free = row["disk_free_bytes"]
+            # Rearm only after a confirmed recovery, not a brief rise above 512 MiB.
+            for key in ("disk_notified", "email_disk_notified"):
+                row[key] = old.get(key, False) and (free is None or free < DISK_RECOVERED_BYTES)
+            _track_output_pressure(row, old)
         _save_state(path, {"checked_at": checked_at, "email_error": email_error, "servers": rows})
 
     for index, row in enumerate(rows):
         for channel in ("desktop", "email"):
             email = channel == "email"
             field = "email_stop_notified" if email else "stop_notified"
+            disk_field = "email_disk_notified" if email else "disk_notified"
+            output_field = "email_output_notified" if email else "output_notified"
             error_field = "email_error" if email else "notification_error"
             with lock():
                 if not enabled():
                     return
                 observed = _read_state(path)["servers"][index]
                 settings = _email_settings()[0] if email else None
-                if not _channel_due(observed, field) or (email and settings is None):
+                worker_due = _channel_due(observed, field)
+                free = observed["disk_free_bytes"]
+                disk_due = free is not None and free < LOW_DISK_BYTES and not observed[disk_field]
+                outputs_due = _output_warnings(observed, output_field)
+                if not (worker_due or disk_due or outputs_due) or (email and settings is None):
                     continue
+            warning = (
+                f"Low disk space. The GPUOps state volume has {free // (1024 * 1024)} MiB free."
+                if disk_due
+                else ""
+            )
+            if outputs_due:
+                warning = "\n".join(
+                    [warning, *(f"{run_id}: {message}" for run_id, message in outputs_due.items())]
+                ).strip()
             error_message = None
             try:
                 if settings is not None:
@@ -159,14 +227,17 @@ def process_observations(
                             settings,
                             server_id=row["server_id"],
                             label=row["label"],
-                            recovered=row["status"] == "ready",
+                            worker_status=row["status"] if worker_due else None,
+                            disk_warning=warning,
+                            output_warning=bool(outputs_due),
                             detected_at=checked_at,
                             last_heartbeat=row["last_heartbeat"],
                             last_worker_error=row["last_worker_error"],
                         ),
                     )
                 else:
-                    _notify(f"GPUOps: {row['label']}", _desktop_message(row))
+                    message = _desktop_message(row) if worker_due else ""
+                    _notify(f"GPUOps: {row['label']}", f"{warning} {message}".strip())
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 error_message = str(error)
 
@@ -177,7 +248,12 @@ def process_observations(
                 latest = _read_state(path)
                 current = latest["servers"][index]
                 if error_message is None:
-                    current[field] = row["status"] == "stopped"
+                    if worker_due:
+                        current[field] = row["status"] == "stopped"
+                    if disk_due:
+                        current[disk_field] = True
+                    for run_id in outputs_due:
+                        current[output_field][run_id] = observed["output_disks"][run_id]["status"]
                 else:
                     current[error_field] = error_message
                 _save_state(path, latest)
@@ -214,6 +290,8 @@ def run_alerts(
                 state = _read_state(path)
                 for row in state["servers"]:
                     row["email_stop_notified"] = False
+                    row["email_disk_notified"] = False
+                    row["email_output_notified"] = {}
                     row.pop("email_error", None)
                 _save_state(path, state)
             background.set_switch_locked("alerts", True)
@@ -270,5 +348,8 @@ def run_alerts(
             message += f"\nEmail accepted: {payload['email_accepted']}"
         if payload.get("notification_error"):
             message += f"\nNotification error: {payload['notification_error']}"
-    print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else message)
+    if as_json:
+        print_json(payload)
+    else:
+        print(message)
     return 0 if payload["ok"] else 1

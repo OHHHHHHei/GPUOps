@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from gpuops.cli_errors import CommandError, error_payload, print_error
+from gpuops.cli_output import print_json
 from gpuops.config import (
     MONITOR_TIMEOUT_SECONDS,
     ServerTarget,
@@ -158,7 +159,7 @@ async def run_notification_command(args: argparse.Namespace) -> int:
     outcome = "success" if success_count == len(rows) else "partial" if success_count else "failed"
     payload = {"ok": outcome == "success", "outcome": outcome, "servers": rows}
     if args.as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print_json(payload)
     else:
         for row in rows:
             server_id = row["server_id"]

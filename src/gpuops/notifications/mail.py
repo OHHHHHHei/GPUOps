@@ -68,6 +68,13 @@ def job_message(settings: SMTPSettings, server_id: str, record: JobRecord) -> Em
         details.append(f"Exit code: {record.exit_code}")
     if reason and reason.strip():
         details.append(f"Reason: {reason.strip().splitlines()[0][:180]}")
+    if record.cancel_requested_at is not None:
+        requested = record.cancel_requested_at.astimezone(timezone.utc).isoformat()
+        details.append(f"Cancellation requested: {requested}")
+    if record.cancel_reason:
+        details.append(f"Cancellation reason: {record.cancel_reason.strip().splitlines()[0][:180]}")
+    if record.console_incomplete:
+        details.append("Console output may be incomplete due to insufficient disk space or quota.")
     logs_command = shlex.join(["gpuops", "logs", "--server", server_id, "--", record.run_id])
     return _message(
         settings,
@@ -104,31 +111,38 @@ def worker_alert_message(
     *,
     server_id: str,
     label: str,
-    recovered: bool,
+    worker_status: str | None,
+    disk_warning: str,
+    output_warning: bool = False,
     detected_at: str,
     last_heartbeat: str | None,
     last_worker_error: str | None,
 ) -> EmailMessage:
     server = " ".join(server_id.split())
     title = " ".join(label.split())[:120]
-    status = "recovered" if recovered else "stopped"
+    subject = "Job output disk warning" if output_warning else "Low disk space"
     details = [
         f"Server: {title} ({server})",
         f"Detected at: {detected_at}",
-        "Worker recovered and is ready to schedule." if recovered else "Worker has stopped.",
     ]
+    if disk_warning:
+        details.append(disk_warning)
+    if worker_status == "ready":
+        subject = "Worker recovered"
+        details.append("Worker recovered and is ready to schedule.")
+    elif worker_status == "stopped":
+        subject = "Worker stopped"
+        details.append("Worker has stopped.")
     if last_heartbeat:
         details.append(f"Last heartbeat: {last_heartbeat}")
     if last_worker_error:
         details.append(f"Last Worker error: {last_worker_error.splitlines()[0][:320]}")
-    details.extend(
-        [
-            "",
-            "A stopped Worker does not imply that already-started experiments have stopped.",
-            "Reported by the GPUOps alert poller on your Mac.",
-        ]
-    )
-    return _message(settings, f"[GPUOps] Worker {status}: {title} ({server})", "\n".join(details))
+    if worker_status == "stopped":
+        details.append(
+            "A stopped Worker does not imply that already-started experiments have stopped."
+        )
+    details.extend(["", "Reported by the GPUOps alert poller on your Mac."])
+    return _message(settings, f"[GPUOps] {subject}: {title} ({server})", "\n".join(details))
 
 
 def worker_alert_test_message(settings: SMTPSettings) -> EmailMessage:

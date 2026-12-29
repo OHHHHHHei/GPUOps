@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import os
+import re
+import shutil
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -15,16 +18,30 @@ from pydantic import ValidationError
 from gpuops import __version__
 from gpuops.config import SchedulerSettings
 from gpuops.contracts import is_valid_run_id
+from gpuops.core.capacity import ALLOCATED_STATUSES
+from gpuops.core.holds import HoldConflict, HoldRequest, HoldStore, ReleaseRequest
+from gpuops.core.output_disk import OutputDisks
 from gpuops.core.queue import (
     InvalidRunId,
     JobNotFound,
     QueueStore,
     SubmissionConflict,
 )
+from gpuops.core.queue_wait import queue_wait
 from gpuops.core.resources import ResourceProbe
 from gpuops.core.storage import StorageBudget, StorageQuotaExceeded
-from gpuops.history import decode_cursor
-from gpuops.models import JobRecord, JobSpec, JobStatus, utc_now, validate_new_submission
+from gpuops.history import HistoryKey, RecapItem, RecapPage, decode_cursor, encode_cursor
+from gpuops.models import (
+    ACTIVE_JOB_STATUSES,
+    JobRecord,
+    JobSpec,
+    JobStatus,
+    JobSummary,
+    experiment_fields,
+    utc_now,
+    validate_new_submission,
+)
+from gpuops.progress import PREFIX, job_progress
 from gpuops.version import release_mismatch_message
 from gpuops.worker.app import (
     LOG_BUDGET_BYTES,
@@ -33,6 +50,7 @@ from gpuops.worker.app import (
     worker_readiness,
 )
 from gpuops.worker.explanations import explain_job
+from gpuops.worker.observation import observe_jobs
 from gpuops.worker.runtime import RuntimePaths, WorkerProcessStatus, inspect_worker
 from gpuops.worker.sampling import CachedGpuProbe
 
@@ -42,6 +60,9 @@ DEFAULT_TOTAL_BUDGET_BYTES = STATE_BUDGET_BYTES
 DEFAULT_LOG_BUDGET_BYTES = LOG_BUDGET_BYTES
 DEFAULT_LOG_TAIL_BYTES = 64 * 1024
 DEFAULT_MAX_LOG_TAIL_BYTES = 1024 * 1024
+# Leaves room for tracebacks after the last report. The open Web detail polls this.
+PROGRESS_TAIL_BYTES = 1024 * 1024
+PROGRESS_MARKER = PREFIX.encode()
 
 
 class WorkerRpcError(RuntimeError):
@@ -76,6 +97,10 @@ class RunIdConflict(WorkerRpcError):
     code = "run_id_conflict"
 
 
+class GpuHoldConflict(WorkerRpcError):
+    code = "hold_conflict"
+
+
 class RpcJobNotFound(WorkerRpcError):
     code = "job_not_found"
 
@@ -92,10 +117,43 @@ class WorkerUnavailable(WorkerRpcError):
     code = "worker_unavailable"
 
 
+def _heartbeat_health(
+    status: WorkerProcessStatus, readiness: WorkerReadiness
+) -> dict[str, Any] | None:
+    if not readiness.fresh_heartbeat or status.heartbeat is None:
+        return None
+    return status.heartbeat.get("job_health")
+
+
+def _history_filters(params: Mapping[str, Any]) -> tuple[str | None, HistoryKey | None]:
+    project = params.get("project")
+    if project is not None and (not isinstance(project, str) or not project):
+        raise InvalidParams("project must be a non-empty string")
+    try:
+        before = decode_cursor(params.get("cursor"))
+    except ValueError as error:
+        raise InvalidParams(str(error)) from error
+    return project, before
+
+
 class WorkerRpc:
     """Parse and dispatch a deliberately small, versioned JSON request surface."""
 
-    _METHODS = frozenset({"submit", "list", "show", "logs", "health", "cancel", "history", "watch"})
+    _METHODS = frozenset(
+        {
+            "submit",
+            "list",
+            "show",
+            "logs",
+            "health",
+            "cancel",
+            "history",
+            "watch",
+            "recap",
+            "gpu_hold",
+            "release_gpu_hold",
+        }
+    )
 
     def __init__(
         self,
@@ -180,6 +238,8 @@ class WorkerRpc:
             return self._success_response(result, request_id)
         except WorkerRpcError as error:
             return self._error_response(error, request_id)
+        except HoldConflict as error:
+            return self._error_response(GpuHoldConflict(str(error)), request_id)
         except ValidationError as error:
             details = {
                 "errors": [
@@ -207,6 +267,40 @@ class WorkerRpc:
                 request_id,
             )
 
+    def gpu_hold(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            request = HoldRequest.model_validate(params)
+        except ValidationError as error:
+            raise InvalidParams("占卡请求无效，显存应为正整数 MiB，时长为 1 到 30 分钟") from error
+        if request.server_id != self.server_id:
+            raise HostMismatch("占卡请求的服务器不匹配")
+        readiness = self._inspect_readiness()
+        if not readiness.ready:
+            raise WorkerUnavailable(readiness.reason)
+        sample = self.resource_probe.snapshot()
+        now = self.clock()
+        gpu = sample.by_index().get(request.gpu_index)
+        if not sample.is_usable(self.server_id, self.max_snapshot_age_seconds, now) or gpu is None:
+            raise HoldConflict("无法获取最新 GPU 状态，请稍后重试")
+        if (
+            gpu.sampled_at
+            and not 0 <= (now - gpu.sampled_at).total_seconds() <= self.max_snapshot_age_seconds
+        ):
+            raise HoldConflict("GPU 采样已过期，请刷新后重试")
+        jobs = self.queue.list(set(ALLOCATED_STATUSES))
+        hold = HoldStore(self.state_root).create(request, gpu, jobs, now)
+        return {"hold": hold.model_dump(mode="json", exclude_none=True)}
+
+    def release_gpu_hold(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            request = ReleaseRequest.model_validate(params)
+        except ValidationError as error:
+            raise InvalidParams("释放请求无效") from error
+        if request.server_id != self.server_id:
+            raise HostMismatch("释放请求的服务器不匹配")
+        hold = HoldStore(self.state_root).release(request)
+        return {"hold": hold.model_dump(mode="json", exclude_none=True) if hold else None}
+
     def submit(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._validate_param_keys(params, required={"run_id", "job_spec"})
         run_id = self._require_run_id(params["run_id"])
@@ -232,8 +326,13 @@ class WorkerRpc:
             raise VersionMismatch(readiness.reason)
         if not readiness.ready:
             raise WorkerUnavailable(f"background worker is unavailable: {readiness.reason}")
+        # Keep a durable receipt even when the job must wait for output space.
+        disk = job_spec.resources.output_disk
+        check = None
+        if disk is not None:
+            check = OutputDisks(self.queue.list(set(ALLOCATED_STATUSES))).check(disk)
         try:
-            record = self.queue.enqueue(job_spec, run_id=run_id)
+            record = self.queue.enqueue(job_spec, run_id=run_id, output_disk_at_submission=check)
         except SubmissionConflict as error:
             raise RunIdConflict(str(error)) from error
         return {"durable": True, "job": record.model_dump(mode="json")}
@@ -266,13 +365,7 @@ class WorkerRpc:
         limit = params.get("limit", 50)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 101:
             raise InvalidParams("limit must be an integer between 1 and 101")
-        project = params.get("project")
-        if project is not None and (not isinstance(project, str) or not project):
-            raise InvalidParams("project must be a non-empty string")
-        try:
-            before = decode_cursor(params.get("cursor"))
-        except ValueError as error:
-            raise InvalidParams(str(error)) from error
+        project, before = _history_filters(params)
         jobs = self.queue.history(
             server_id=self.server_id, limit=limit, project=project, before=before
         )
@@ -280,6 +373,89 @@ class WorkerRpc:
             "jobs": [job.model_dump(mode="json") for job in jobs],
             "projects": self.queue.history_projects(),
         }
+
+    def recap(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Fetch active jobs once and a page of recent outcomes in one read-only RPC."""
+        self._validate_param_keys(params, required={"since"}, optional={"project", "cursor"})
+        project, before = _history_filters(params)
+        try:
+            since = datetime.fromisoformat(params["since"])
+            if since.tzinfo is None:
+                raise ValueError
+        except (TypeError, ValueError) as error:
+            raise InvalidParams("since must be a timestamp with a time zone") from error
+
+        errors = []
+        summaries = {}
+        if before is None:
+            try:
+                for job in self.queue.summaries(ACTIVE_JOB_STATUSES):
+                    if not project or job.project == project:
+                        summaries[job.run_id] = job
+            except (OSError, ValueError, RuntimeError) as error:
+                errors.append({"scope": "queue", "error": str(error)})
+        cursor = None
+        try:
+            limit = 100
+            history = self.queue.history(
+                server_id=self.server_id, project=project, before=before, limit=limit + 1
+            )
+            recent = [job for job in history if job.finished_at and job.finished_at >= since]
+            for job in recent[:limit]:
+                summaries[job.run_id] = job
+            if len(recent) > limit:
+                last = recent[limit - 1]
+                assert last.finished_at
+                cursor = encode_cursor((last.finished_at, last.run_id, self.server_id))
+        except (OSError, ValueError, RuntimeError) as error:
+            errors.append({"scope": "history", "error": str(error)})
+
+        items = self._recap_items(summaries, errors)
+        return RecapPage(jobs=items, errors=errors, next_cursor=cursor).model_dump(mode="json")
+
+    def _recap_items(
+        self, summaries: dict[str, JobSummary], errors: builtins.list[dict[str, str]]
+    ) -> builtins.list[RecapItem]:
+        items = []
+        records = []
+        for run_id, summary in summaries.items():
+            try:
+                record = self._get_job(run_id)
+            except (RpcJobNotFound, OSError, ValueError) as error:
+                items.append(RecapItem(summary=summary, observation_error=str(error)))
+                errors.append({"scope": "job", "run_id": run_id, "error": str(error)})
+                continue
+            records.append(record)
+            items.append(
+                RecapItem(
+                    summary=JobSummary.from_record(record),
+                    details={**experiment_fields(record.spec), **record.cancellation_fields()},
+                    queue_wait=queue_wait(self.queue.root, record),
+                    exit_code=record.exit_code,
+                    console_incomplete=record.console_incomplete,
+                )
+            )
+        if records:
+            try:
+                status = self.worker_inspector(RuntimePaths.from_state_directory(self.state_root))
+                readiness = worker_readiness(status, server_id=self.server_id, now=self.clock())
+                if readiness.error_code == "version_mismatch":
+                    errors.append(
+                        {
+                            "scope": "worker",
+                            "error": readiness.reason,
+                            "error_code": readiness.error_code,
+                        }
+                    )
+                health = _heartbeat_health(status, readiness)
+                observations = observe_jobs(records, health, self.runs_directory)
+                for item in items:
+                    item.observation = observations.get(item.summary.run_id)
+            except (OSError, ValueError, RuntimeError) as error:
+                errors.append({"scope": "watch", "error": str(error)})
+                for item in items:
+                    item.observation_error = item.observation_error or str(error)
+        return items
 
     def show(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._validate_param_keys(params, required={"run_id"}, optional={"explain"})
@@ -297,7 +473,17 @@ class WorkerRpc:
                 readiness_probe=self._worker_readiness,
                 clock=self.clock,
                 max_snapshot_age_seconds=self.max_snapshot_age_seconds,
+                disk_free_bytes=self._disk_free_bytes(),
             )
+            health = self._job_health() if record.status == JobStatus.RUNNING else None
+            observation = observe_jobs([record], health, self.runs_directory).get(record.run_id)
+            details = result["explanation"]["details"]
+            if observation:
+                details["observation"] = observation
+            if progress := self._job_progress(record):
+                details["progress"] = progress
+            if waiting := queue_wait(self.queue.root, record):
+                details["queue_wait"] = waiting
         return result
 
     def cancel(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -317,7 +503,7 @@ class WorkerRpc:
     def logs(self, params: Mapping[str, Any]) -> dict[str, Any]:
         self._validate_param_keys(params, required={"run_id"}, optional={"tail_bytes"})
         run_id = self._require_run_id(params["run_id"])
-        self._get_job(run_id)
+        record = self._get_job(run_id)
         tail_bytes = params.get(
             "tail_bytes",
             min(DEFAULT_LOG_TAIL_BYTES, self.max_log_tail_bytes),
@@ -327,6 +513,28 @@ class WorkerRpc:
         if not 1 <= tail_bytes <= self.max_log_tail_bytes:
             raise InvalidParams(f"tail_bytes must be between 1 and {self.max_log_tail_bytes}")
 
+        content, names, modified_at, truncated = self._read_console(run_id, tail_bytes)
+        sampled_at = time.time()
+        utc_offset = datetime.now().astimezone().utcoffset()
+        assert utc_offset is not None
+        return {
+            "run_id": run_id,
+            "content": content.decode("utf-8", errors="replace"),
+            "returned_bytes": len(content),
+            "truncated": truncated,
+            "console_incomplete": record.console_incomplete,
+            "files": list(reversed(names)),
+            "source": str(self.logs_directory / run_id / names[0]) if names else None,
+            "modified_at": modified_at,
+            "sampled_at": sampled_at,
+            "utc_offset_seconds": utc_offset.total_seconds(),
+        }
+
+    def _read_console(
+        self, run_id: str, tail_bytes: int
+    ) -> tuple[bytes, builtins.list[str], float | None, bool]:
+        """Read the end of the rotated console files, naming the newest file first."""
+
         run_directory = self.logs_directory / run_id
         expected_directory = run_directory.resolve(strict=False)
         if self.logs_directory.resolve() not in expected_directory.parents:
@@ -335,8 +543,11 @@ class WorkerRpc:
             raise LogNotFound(f"no console log exists for {run_id!r}")
 
         candidates = []
+        # Rotation numbers define the stream order even when several files
+        # were written within the same filesystem clock tick.
         for path in run_directory.glob("console.log*"):
-            if path.is_symlink() or not path.is_file():
+            match = re.fullmatch(r"console\.log(?:\.([1-9][0-9]*))?", path.name)
+            if not match or path.is_symlink() or not path.is_file():
                 continue
             try:
                 if path.resolve().parent != expected_directory:
@@ -344,7 +555,7 @@ class WorkerRpc:
                 metadata = path.stat()
             except FileNotFoundError:
                 continue
-            candidates.append((metadata.st_mtime_ns, path.name, path, metadata.st_size))
+            candidates.append((int(match[1] or 0), path.name, path, metadata.st_size))
         candidates.sort()
         if not candidates:
             raise LogNotFound(f"no console log exists for {run_id!r}")
@@ -354,7 +565,7 @@ class WorkerRpc:
         selected_names: list[str] = []
         modified_at: float | None = None
         total_bytes = sum(item[3] for item in candidates)
-        for _, name, path, size in reversed(candidates):
+        for _, name, path, size in candidates:
             if remaining == 0:
                 break
             try:
@@ -375,20 +586,36 @@ class WorkerRpc:
         content = b"".join(reversed(chunks))
         if not content and total_bytes:
             raise LogNotFound(f"console logs for {run_id!r} changed while being read")
-        sampled_at = time.time()
-        utc_offset = datetime.now().astimezone().utcoffset()
-        assert utc_offset is not None
-        return {
-            "run_id": run_id,
-            "content": content.decode("utf-8", errors="replace"),
-            "returned_bytes": len(content),
-            "truncated": total_bytes > len(content),
-            "files": list(reversed(selected_names)),
-            "source": str(run_directory / selected_names[0]) if selected_names else None,
-            "modified_at": modified_at,
-            "sampled_at": sampled_at,
-            "utc_offset_seconds": utc_offset.total_seconds(),
-        }
+        return content, selected_names, modified_at, total_bytes > len(content)
+
+    def _job_progress(self, record: JobRecord) -> dict[str, Any] | None:
+        if record.launch is None:
+            return None
+        try:
+            content, _, _, _ = self._read_console(record.run_id, PROGRESS_TAIL_BYTES)
+        except (WorkerRpcError, OSError):
+            return None
+        return job_progress(
+            [
+                line.decode("utf-8", errors="replace")
+                for line in content.splitlines()
+                if PROGRESS_MARKER in line
+            ],
+            started_at=record.launch.started_at.timestamp(),
+            now=(record.finished_at or self.clock()).timestamp(),
+            running=record.status == JobStatus.RUNNING,
+        )
+
+    def _disk_free_bytes(self) -> int | None:
+        try:
+            return shutil.disk_usage(self.state_root).free
+        except OSError:
+            return None
+
+    def _job_health(self) -> dict[str, Any] | None:
+        status = self.worker_inspector(RuntimePaths.from_state_directory(self.state_root))
+        readiness = worker_readiness(status, server_id=self.server_id, now=self.clock())
+        return _heartbeat_health(status, readiness)
 
     def watch(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Read process health and selected records without sampling or storage scans."""
@@ -402,9 +629,12 @@ class WorkerRpc:
         readiness = worker_readiness(status, server_id=self.server_id, now=self.clock())
         heartbeat = status.heartbeat or {}
         jobs: dict[str, Any] = {}
+        records: list[JobRecord] = []
         for run_id in run_ids:
             try:
-                jobs[run_id] = self._get_job(run_id).model_dump(mode="json")
+                record = self._get_job(run_id)
+                records.append(record)
+                jobs[run_id] = record.model_dump(mode="json")
             except RpcJobNotFound:
                 jobs[run_id] = None
             except (OSError, ValueError) as error:
@@ -419,8 +649,16 @@ class WorkerRpc:
                 "error_code": readiness.error_code,
                 "heartbeat_at": heartbeat.get("heartbeat_at"),
                 "last_tick_error": heartbeat.get("last_tick_error"),
+                "disk_free_bytes": self._disk_free_bytes(),
+                # A degraded tick can still carry a current output disk sample.
+                "output_disks": heartbeat.get("output_disks")
+                if readiness.fresh_heartbeat
+                else None,
             },
             "jobs": jobs,
+            "observations": observe_jobs(
+                records, _heartbeat_health(status, readiness), self.runs_directory
+            ),
         }
 
     def health(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -441,6 +679,7 @@ class WorkerRpc:
             },
             "queue": {"jobs": job_count},
             "storage": {
+                "disk_free_bytes": self._disk_free_bytes(),
                 "total_bytes": usage.total_bytes,
                 "log_bytes": usage.log_bytes,
                 "total_budget_bytes": self.storage.total_budget_bytes,

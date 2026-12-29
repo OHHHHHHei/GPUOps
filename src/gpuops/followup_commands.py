@@ -9,13 +9,24 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from gpuops.cli_errors import error_payload, print_error
-from gpuops.config import select_client_targets
-from gpuops.control import SubmissionJournal
+from gpuops.cli_output import (
+    PAGE_SIZE,
+    Row,
+    add_detail,
+    interim_job,
+    outcomes_view,
+    page_info,
+    pick,
+    preview,
+    print_json,
+)
+from gpuops.contracts import validate_run_id
 from gpuops.file_io import atomic_write_bytes
 from gpuops.followups import Followup, FollowupStore, pending_email
 
@@ -28,18 +39,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "followup", help="completion events, groups, and original-session follow-ups"
     )
     commands = parser.add_subparsers(dest="followup_command", required=True)
-    add = commands.add_parser("add", help="follow one submitted job in the current Codex chat")
-    add.add_argument("run_id")
-    add.add_argument(
-        "--action", required=True, help="what the original Agent should do after completion"
-    )
-    add.add_argument("--server", help="needed only if this client has no submission journal entry")
-    add.add_argument("--thread", default=None, help="defaults to CODEX_THREAD_ID")
-    add.add_argument("--workspace", type=Path, default=None)
-    add.add_argument("--json", action="store_true", dest="as_json")
     register_command = commands.add_parser("register", help="register a task group from JSON")
     register_command.add_argument("file", help="gpuops.followup/v1 JSON, or - for stdin")
     register_command.add_argument("--json", action="store_true", dest="as_json")
+    add_detail(register_command)
     configure = commands.add_parser(
         "configure", help="configure follow-up email once on this client"
     )
@@ -55,6 +58,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "retry",
         "acknowledge",
         "complete",
+        "resolve",
         "list",
         "enable",
         "disable",
@@ -63,12 +67,33 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "schema",
     ):
         command = commands.add_parser(name)
-        if name in {"show", "stop", "retry", "acknowledge", "complete"}:
+        if name in {"show", "stop", "retry", "acknowledge", "complete", "resolve"}:
             command.add_argument("followup_id")
+        if name == "show":
+            view = command.add_mutually_exclusive_group()
+            add_detail(view)
+            view.add_argument(
+                "--context-only", action="store_true", help="read only the registered context"
+            )
+        elif name in {"stop", "retry", "acknowledge", "complete", "list"}:
+            add_detail(command, paged=name == "list")
         if name == "complete":
             command.add_argument("--summary", required=True)
+            command.add_argument(
+                "--needs-user",
+                action="store_true",
+                help="flag a user decision in the project recap",
+            )
         if name in {"acknowledge", "complete", "retry"}:
             command.add_argument("--session", help="original session ID for an external Harness")
+        if name == "list":
+            command.add_argument(
+                "--run-id",
+                action="append",
+                dest="run_ids",
+                metavar="RUN_ID",
+                help="show a compact summary for this job only; repeat for a batch",
+            )
         command.add_argument("--json", action="store_true", dest="as_json")
 
 
@@ -100,42 +125,203 @@ def prepare_delivery(root: Path, *, harness: str | None = "codex-desktop") -> No
         from gpuops.followup_delivery import load_adapters
 
         if harness not in load_adapters():
-            raise ValueError(f"configure the {harness!r} Harness adapter before registering")
+            raise ValueError(_missing_adapter(harness))
+
+
+def _missing_adapter(harness: str) -> str:
+    return f"follow-up is unbound: configure the {harness!r} Harness adapter before registering"
 
 
 def _supports_queue(help_text: str) -> bool:
     return "Usage: codex queue" in help_text and "--thread" in help_text
 
 
-def register(args: argparse.Namespace, store: FollowupStore, background: Background) -> Followup:
-    thread_id = args.thread or os.environ.get("CODEX_THREAD_ID")
-    if not thread_id:
-        raise ValueError("run from the original Codex chat, or provide its --thread ID")
-    thread_id = str(UUID(thread_id))
-    workspace = (args.workspace or Path.cwd()).expanduser().resolve(strict=True)
-    if not workspace.is_dir() or not args.action.strip():
-        raise ValueError("a project directory and nonempty --action are required")
-    journal = SubmissionJournal(Path.home() / ".local/state/gpuops/control-journal")
-    entry = journal.get(args.run_id)
-    if entry is not None:
-        if args.server and args.server != entry.server_id:
-            raise ValueError("--server conflicts with the saved submission destination")
-        server_id, ssh_host = entry.server_id, entry.ssh_host
-    elif args.server:
-        target = select_client_targets([args.server])[0]
-        server_id, ssh_host = target.id, target.ssh_host
-    else:
-        raise ValueError("job is absent from the local submission journal; provide --server")
-    followup = Followup(
-        run_id=args.run_id,
-        server_id=server_id,
-        ssh_host=ssh_host,
-        thread_id=thread_id,
-        workspace=str(workspace),
-        action=args.action,
+def _receipt(row: Row) -> Row:
+    return pick(
+        row,
+        "id",
+        "status",
+        "first_receipt",
+        "needs_user",
+        "error",
+        "email_error",
+        "email_sent_at",
+        "email_next_attempt_at",
+        "background_error",
+        "background_message",
     )
-    prepare_delivery(background.followup_root)
-    return store.add(followup, on_registered=lambda: background.enable_followups_locked(store))
+
+
+def _acknowledgement(event: Followup, result: Row) -> Row:
+    receipt = _receipt(result)
+    if not result["first_receipt"]:
+        return {**receipt, **preview(pick(result, "summary"), "summary")}
+
+    rows = event.trigger_outcomes()
+    receipt.update(pick(result, "mode", "workspace", "action"))
+    batch = rows[0].get("batch_id")
+    if batch and event.mode == "all_terminal" and all(r.get("batch_id") == batch for r in rows):
+        receipt["batch_id"] = batch
+    jobs = [interim_job(row) for row in rows]
+    if len(jobs) > PAGE_SIZE:
+        # Large groups need the exceptions first. Use the event, not the
+        # current batch membership, to recover the complete original group.
+        receipt["counts"] = dict(Counter(j.get("status") or "unknown" for j in jobs))
+        warnings = ("observation", "observation_error", "console_incomplete", "result_path_reused")
+        jobs = [
+            j for j in jobs if j.get("status") != "succeeded" or any(j.get(k) for k in warnings)
+        ]
+        jobs.sort(key=lambda j: j.get("status") == "succeeded")
+        jobs = jobs[:PAGE_SIZE]
+        receipt["omitted_outcomes"] = len(rows) - len(jobs)
+    receipt["outcomes"] = jobs
+    if len(rows) > PAGE_SIZE:
+        receipt["details_command"] = f"gpuops followup show {event.id} --json"
+    elif event.context:
+        receipt["details_command"] = f"gpuops followup show {event.id} --context-only --json"
+    guidance = (
+        "Reuse prior analysis. Verify current results within scope, report here, then complete."
+    )
+    if len(rows) > PAGE_SIZE:
+        guidance = "Read details for the original group. " + guidance
+    if any(row.get("result_path_reused") for row in rows):
+        guidance += " Shared result path. Check which run wrote it."
+    receipt["guidance"] = guidance
+    receipt["complete_command"] = (
+        f"gpuops followup complete {event.receipt_target()} --summary '<findings>' --json"
+    )
+    return receipt
+
+
+def _group_view(group: Row, action: str) -> Row:
+    events = group["events"]
+    result = pick(
+        group,
+        "id",
+        "name",
+        "status",
+        "mode",
+        "harness",
+        "resume",
+        "notify",
+        "batch_id",
+        "skipped_indices",
+        "background_error",
+        "background_message",
+    )
+    result["job_count"] = len(group["members"])
+    if action == "list":
+        result.update(
+            created_at=group["created_at"],
+            event_counts=dict(Counter(event["status"] for event in events)),
+        )
+        if any(e.get("error") or e.get("email_error") for e in events) or any(
+            m.get("error") for m in group["members"]
+        ):
+            result["has_errors"] = True
+    elif action == "show":
+        result.update(
+            pick(
+                group,
+                "action",
+                "thread_id",
+                "workspace",
+                "context",
+                "created_at",
+                "completed",
+                "all_terminal",
+                "stopped",
+            )
+        )
+        result.update(
+            outcomes_view(
+                [
+                    {k: v for k, v in member.items() if k != "ssh_host"}
+                    for member in group["members"]
+                ],
+                key="members",
+            )
+        )
+        result["events"] = [
+            {**_receipt(e), **pick(e, "summary", "queued_at", "received_at", "completed_at")}
+            for e in events
+        ]
+    elif len(events) == 1:
+        result["events"] = [_receipt(events[0])]
+    else:
+        result["event_counts"] = dict(Counter(event["status"] for event in events))
+    return result
+
+
+def _list_page(store: FollowupStore, root: Path, offset: int, limit: int) -> Row:
+    from gpuops.followup_groups import GroupStore, summarize_group
+
+    events, invalid = store.scan()
+    groups, bad_groups = GroupStore(root / "groups").scan()
+    # Page before expanding groups. A group and its events occupy one place.
+    group_ids = {g.id for g in groups}
+    entries = [(g.created_at, g.id, g, None) for g in groups] + [
+        (e.created_at, e.id, None, e) for e in events if e.group_id not in group_ids
+    ]
+    entries.sort(key=lambda item: item[:2], reverse=True)
+    page = entries[offset : offset + limit]
+    return {
+        **page_info(len(entries), offset, limit),
+        "event_counts": dict(Counter(event.status for event in events)),
+        "groups": [_group_view(summarize_group(g, store), "list") for _, _, g, _ in page if g],
+        "followups": [
+            e.model_dump(
+                mode="json",
+                exclude_none=True,
+                include={
+                    "id",
+                    "run_id",
+                    "server_id",
+                    "status",
+                    "created_at",
+                    "harness",
+                    "group_id",
+                },
+            )
+            for _, _, _, e in page
+            if e
+        ],
+        "invalid_records": [Path(r["path"]).name for r in (*invalid, *bad_groups)],
+    }
+
+
+def _output(args: argparse.Namespace, result: Row) -> None:
+    action = args.followup_command
+    if not getattr(args, "full", False):
+        if "members" in result:
+            result = _group_view(result, action)
+        elif action == "show" and not args.context_only:
+            result = {
+                **_receipt(result),
+                **pick(
+                    result,
+                    "group_id",
+                    "run_id",
+                    "server_id",
+                    "mode",
+                    "harness",
+                    "thread_id",
+                    "workspace",
+                    "action",
+                    "context",
+                    "notify",
+                    "resume",
+                    "summary",
+                    "created_at",
+                    "queued_at",
+                    "completed_at",
+                ),
+                "received_at": result["received_at"],
+                **outcomes_view(result["outcomes"], key="outcomes"),
+            }
+        elif action in {"complete", "stop", "retry"}:
+            result = _receipt(result)
+    print_json({"ok": True, **result}, pretty=not args.as_json)
 
 
 def run_command(args: argparse.Namespace) -> int:
@@ -151,12 +337,8 @@ def run_command(args: argparse.Namespace) -> int:
             result = asyncio.run(background.run_round(followup_only=True))
             if result.get("reason") == "followups_paused":
                 result["message"] = PAUSED_MESSAGE
-        elif action in {"add", "register"}:
-            result = (
-                register(args, store, background).model_dump(mode="json")
-                if action == "add"
-                else register_group(args.file, store, background)
-            )
+        elif action == "register":
+            result = register_group(args.file, store, background)
             if background.sync_error:
                 result["background_error"] = (
                     f"registration saved, but the background checker did not load: "
@@ -169,6 +351,14 @@ def run_command(args: argparse.Namespace) -> int:
                     background.sync_locked(store)
         elif action in {"configure", "capabilities", "schema"}:
             result = configure_or_describe(args)
+        elif action == "list" and args.run_ids:
+            from gpuops.followup_groups import GroupStore
+            from gpuops.followup_lookup import lookup_by_run
+
+            run_ids = {validate_run_id(run_id) for run_id in args.run_ids}
+            result = lookup_by_run(store, GroupStore(root / "groups"), run_ids)
+        elif action == "list" and not args.full:
+            result = _list_page(store, root, args.offset or 0, args.limit or PAGE_SIZE)
         elif action == "list":
             from gpuops.followup_groups import GroupStore, summarize_group
 
@@ -189,13 +379,26 @@ def run_command(args: argparse.Namespace) -> int:
                 background.set_switch_locked("followups", enabled)
                 background.sync_locked(store)
             result = {"enabled": enabled}
+        elif action == "resolve":
+            with store.lock():
+                event = store.get(args.followup_id)
+                if event.status != "completed":
+                    raise ValueError("only completed follow-ups can have a decision resolved")
+                event.needs_user = False
+                store.save(event)
+                result = {"id": event.id, "needs_user": False}
         elif action in {"acknowledge", "complete"}:
             followup, first_receipt = store.acknowledge(
-                args.followup_id, summary=getattr(args, "summary", None), session_id=args.session
+                args.followup_id,
+                summary=getattr(args, "summary", None),
+                session_id=args.session,
+                needs_user=getattr(args, "needs_user", False),
             )
             result = followup.model_dump(mode="json")
             if action == "acknowledge":
                 result["first_receipt"] = first_receipt
+                if not args.full:
+                    result = _acknowledgement(followup, result)
             if (
                 action == "complete"
                 and followup.notify == "analysis_complete"
@@ -207,10 +410,15 @@ def run_command(args: argparse.Namespace) -> int:
             from gpuops.followup_groups import GroupStore, stop_group, summarize_group
 
             group_store = GroupStore(root / "groups")
-            if (
+            is_group = (
                 action != "retry"
                 and (group_store.directory / f"{UUID(args.followup_id)}.json").exists()
-            ):
+            )
+            if action == "show" and args.context_only:
+                record = (group_store if is_group else store).get(args.followup_id)
+                _output(args, {"context": record.context})
+                return 0
+            if is_group:
                 result = (
                     stop_group(group_store, store, args.followup_id)
                     if action == "stop"
@@ -219,7 +427,7 @@ def run_command(args: argparse.Namespace) -> int:
                 if action == "stop":
                     with store.lock():
                         background.sync_locked(store)
-                print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+                _output(args, result)
                 return 0
             with store.lock():
                 followup = store.get(args.followup_id)
@@ -238,10 +446,7 @@ def run_command(args: argparse.Namespace) -> int:
                     pending_email_only = (
                         followup.status == "observed" and followup.email_sent_at is None
                     )
-                    if (
-                        followup.status not in {"waiting", "ready", "stopped"}
-                        and not pending_email_only
-                    ):
+                    if followup.status not in {"ready", "stopped"} and not pending_email_only:
                         raise ValueError(
                             "delivery has already started; stop cannot recall a queued chat message"
                         )
@@ -255,7 +460,7 @@ def run_command(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print_error(error_payload(error), as_json=args.as_json)
         return 1
-    print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+    _output(args, result)
     return 0
 
 
@@ -273,15 +478,22 @@ def _schedule_existing_work(
 def register_group(file: str, store: FollowupStore, background: Background) -> dict[str, Any]:
     from gpuops.followup_delivery import read_email_settings
     from gpuops.followup_groups import GroupStore, RemoteJob, create_group, summarize_group
-    from gpuops.followup_registration import FollowupRequest, resolve_job, resolve_target
+    from gpuops.followup_registration import FollowupRequest, resolve_target
+    from gpuops.watch import resolve_jobs
 
     raw = sys.stdin.read() if file == "-" else Path(file).expanduser().read_text()
     request = FollowupRequest.model_validate_json(raw)
     harness, thread_id, workspace = resolve_target(request.target, resume=request.resume)
-    members = []
-    for reference in request.jobs:
-        server_id, ssh_host = resolve_job(reference)
-        members.append(RemoteJob(run_id=reference.run_id, server_id=server_id, ssh_host=ssh_host))
+    if request.batch_id:
+        from gpuops.batches import local_batches
+
+        jobs, skipped = local_batches().accepted_jobs(request.batch_id)
+    else:
+        jobs = resolve_jobs(request.jobs)
+    members = [
+        RemoteJob(run_id=run_id, server_id=target.server_id, ssh_host=target.ssh_host)
+        for target, run_id in jobs
+    ]
     if request.notify != "none" and read_email_settings() is None:
         raise ValueError("configure follow-up email before registering an email notification")
     prepare_delivery(background.followup_root, harness=harness if request.resume else None)
@@ -300,7 +512,10 @@ def register_group(file: str, store: FollowupStore, background: Background) -> d
         name=request.name,
         on_registered=lambda: background.enable_followups_locked(store),
     )
-    return summarize_group(group, store)
+    result = summarize_group(group, store)
+    if request.batch_id:
+        result.update(batch_id=request.batch_id, skipped_indices=skipped)
+    return result
 
 
 def configure_or_describe(args: argparse.Namespace) -> dict[str, Any]:
@@ -310,7 +525,7 @@ def configure_or_describe(args: argparse.Namespace) -> dict[str, Any]:
         configure_email,
         read_email_settings,
     )
-    from gpuops.followup_registration import FollowupRequest
+    from gpuops.followup_registration import FollowupRequest, detect_origin
 
     if args.followup_command == "schema":
         return {"schema": FollowupRequest.model_json_schema()}
@@ -321,13 +536,25 @@ def configure_or_describe(args: argparse.Namespace) -> dict[str, Any]:
         adapter = configure_adapter(args.name, args.file)
         return {"adapter": args.name, "idempotent": adapter.idempotent}
     settings = read_email_settings()
-    return {
+    adapters = adapter_capabilities()
+    result: Row = {
         "api_version": "gpuops.followup/v1",
         "event_api_version": "gpuops.completion/v1",
         "modes": ["per_job", "all_terminal"],
         "notification_phases": ["none", "terminal", "analysis_complete"],
-        "adapters": adapter_capabilities(),
+        "adapters": adapters,
         "email_configured": settings is not None,
         "background_platform": "macos",
         "codex_unloaded_session_wakeup": False,
     }
+    try:
+        origin = detect_origin()
+    except ValueError as error:
+        result["origin_error"] = str(error)
+    else:
+        if origin:
+            harness, _ = origin
+            result["detected_harness"] = harness
+            if not any(item["name"] == harness for item in adapters):
+                result["origin_error"] = _missing_adapter(harness)
+    return result

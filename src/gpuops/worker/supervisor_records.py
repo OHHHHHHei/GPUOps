@@ -110,6 +110,7 @@ class SupervisorResult:
     started_at: str | None
     finished_at: str
     launch_error: str | None = None
+    console_incomplete: bool = False
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> SupervisorResult:
@@ -122,6 +123,7 @@ class SupervisorResult:
             started_at=str(value["started_at"]) if value.get("started_at") else None,
             finished_at=str(value["finished_at"]),
             launch_error=str(value["launch_error"]) if value.get("launch_error") else None,
+            console_incomplete=value.get("console_incomplete", False),
         )
 
     def as_json_dict(self) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 
 import pytest
@@ -23,6 +24,30 @@ def submission_context(tmp_path, monkeypatch):
     manifest = tmp_path / "job.json"
     manifest.write_text(spec.model_dump_json())
     return journal, spec, manifest
+
+
+def test_submit_exposes_output_disk_warning_per_manifest(submission_context, monkeypatch, capsys):
+    _, spec, manifest = submission_context
+    disk = {"directory": "/data/out", "min_free_mib": 5120}
+    check = {**disk, "required_mib": 10240, "free_bytes": 0, "status": "low", "error": None}
+    payload = spec.model_dump(mode="json")
+    payload["resources"]["output_disk"] = disk
+    manifest.write_text(json.dumps(payload))
+
+    class Transport:
+        async def submit(self, target, run_id, spec):
+            assert spec.resources.output_disk.directory == "/data/out"
+            return JobRecord(run_id=run_id, spec=spec, output_disk_at_submission=check)
+
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    assert main(["submit", str(manifest), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["job"]["output_disk_at_submission"] == check
+    assert main(["submit", str(manifest), str(manifest), "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["submissions"]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["output_disk_at_submission"] == check
+        assert row["submission_state"] == "accepted" and "job" not in row
 
 
 def test_lost_ack_is_accepted_and_targeted_retry_does_not_resubmit(
@@ -174,6 +199,38 @@ def test_definitive_rejection_retains_structured_reason(submission_context, monk
     assert payload["server_id"] == "gpu01"
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_local_journal_failure_before_send_returns_identity_and_not_accepted(
+    submission_context, monkeypatch, capsys, count
+):
+    journal, _spec, manifest = submission_context
+
+    class Transport:
+        async def submit(self, target, run_id, spec):
+            pytest.fail("cannot submit before the journal is saved")
+
+    def disk_full(**kwargs):
+        raise OSError(errno.ENOSPC, "local disk full")
+
+    monkeypatch.setattr(journal, "create_pending", disk_full)
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    assert main(["submit", *([str(manifest)] * count), "--json"]) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    rows = payload["submissions"] if count > 1 else [payload]
+    assert len({row["run_id"] for row in rows}) == count
+    assert not journal.list_pending()
+    for row in rows:
+        assert row["run_id"] and row["server_id"] == "gpu01"
+        assert row["submission_state"] == "not_accepted"
+        assert row["error_code"] == "io_error"
+        assert "recovery_command" not in row
+        if count > 1:
+            assert row["run_id"] in captured.err
+        else:
+            assert not captured.err
+
+
 def test_local_journal_failure_does_not_hide_remote_acceptance(
     submission_context, monkeypatch, capsys
 ):
@@ -204,7 +261,7 @@ def test_repeated_new_submits_remain_distinct_experiments(submission_context, mo
 
     class Transport:
         async def get_job(self, target, run_id):
-            return None
+            pytest.fail("a fresh submission needs no separate lookup")
 
         async def submit(self, target, run_id, spec):
             calls.append(run_id)
@@ -215,6 +272,85 @@ def test_repeated_new_submits_remain_distinct_experiments(submission_context, mo
         assert main(["submit", str(manifest), "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["submission_state"] == "accepted"
     assert len(set(calls)) == 2
+
+
+def test_batch_preserves_order_and_recovers_only_the_unconfirmed_run(
+    submission_context, monkeypatch, capsys
+):
+    journal, spec, first = submission_context
+    second = first.with_name("second.json")
+    spec.resources.host = "gpu02"
+    second.write_text(spec.model_dump_json())
+    calls = []
+    saved = {}
+
+    class Transport:
+        async def submit(self, target, run_id, spec):
+            if calls:
+                assert f"[{len(saved)}/3]" in capsys.readouterr().err
+            calls.append(("submit", target.server_id, run_id))
+            saved[run_id] = JobRecord(run_id=run_id, spec=spec)
+            if target.server_id == "gpu02":
+                raise ConnectionError("ack lost")
+            return saved[run_id]
+
+        async def get_job(self, target, run_id):
+            calls.append(("get", target.server_id, run_id))
+            if len(calls) == 3:
+                raise ConnectionError("offline")
+            return saved[run_id]
+
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    files = [str(first), str(second), str(first)]
+    assert main(["submit", *files, "--email", "off", "--json"]) == 1
+    captured = capsys.readouterr()
+    response = json.loads(captured.out)
+    assert response["outcome"] == "partial" and not response["ok"]
+    rows = response["submissions"]
+    assert captured.err.strip() == "[3/3] accepted"
+    assert [r["file"] for r in rows] == files
+    assert [r["submission_state"] for r in rows] == ["accepted", "unknown", "accepted"]
+    assert all("job" not in r for r in rows)
+    assert len(saved) == 3
+    assert all(record.spec.metadata["gpuops.email"] == "off" for record in saved.values())
+    pending = rows[1]["run_id"]
+    assert [entry.run_id for entry in journal.list_pending()] == [pending]
+    assert main(rows[1]["recovery_command"][1:]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == pending
+    assert [(op, host) for op, host, _ in calls] == [
+        ("submit", "gpu01"),
+        ("submit", "gpu02"),
+        ("get", "gpu02"),
+        ("submit", "gpu01"),
+        ("get", "gpu02"),
+    ]
+
+
+def test_batch_validation_and_shared_options(submission_context, monkeypatch, capsys):
+    journal, spec, manifest = submission_context
+    received = []
+
+    class Transport:
+        async def submit(self, target, run_id, spec):
+            received.append(target.server_id)
+            return JobRecord(run_id=run_id, spec=spec)
+
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    for argv in [["-", "-"], [str(manifest), str(manifest), "--run-id", "shared"]]:
+        assert main(["submit", *argv, "--json"]) == 2
+        assert json.loads(capsys.readouterr().out)["error_code"] == "invalid_argument"
+    assert not received and not journal.list_pending()
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(spec.model_dump_json()))
+    assert main(["submit", "-", str(manifest), "--server", "gpu02", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "success"
+    assert received == ["gpu02", "gpu02"]
+    manifest.write_text("{}")
+    assert main(["submit", str(manifest), str(manifest) + ".missing", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] == "failed"
+    assert [row["error_code"] for row in result["submissions"]] == ["invalid_manifest", "io_error"]
 
 
 def test_email_override_is_saved_with_existing_metadata(submission_context, monkeypatch, capsys):

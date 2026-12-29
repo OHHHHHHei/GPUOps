@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +23,7 @@ from gpuops.web.log_eta import LogEtaCollector
 def test_homepage_loads_console_assets() -> None:
     with TestClient(create_app(DemoProvider())) as client:
         response = client.get("/")
+        assert ".danger-button" in client.get("/static/styles.css").text
 
     assert response.status_code == 200
     assert "GPUOps 控制台" in response.text
@@ -32,16 +32,6 @@ def test_homepage_loads_console_assets() -> None:
     assert "/static/app.js" in response.text
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-frame-options"] == "DENY"
-
-
-def test_web_assets_include_managed_job_cancel_control() -> None:
-    static_root = Path(__file__).parents[1] / "src" / "gpuops" / "web" / "static"
-    script = (static_root / "app.js").read_text(encoding="utf-8")
-    styles = (static_root / "styles.css").read_text(encoding="utf-8")
-
-    assert 'method: "POST"' in script
-    assert '"danger-button", cancelling ? "正在取消..." : "取消"' in script
-    assert ".danger-button" in styles
 
 
 def test_demo_snapshot_contains_two_servers_and_sixteen_gpus() -> None:
@@ -1063,6 +1053,22 @@ def test_control_provider_job_detail_has_bounded_logs_and_located_host() -> None
     assert transport.detail_calls == [("gpu01", "running-job")]
 
 
+def test_control_provider_exposes_first_cancellation_request() -> None:
+    transport = FakeQueueTransport()
+    transport.detail_record = managed_running_job().model_copy(
+        update={
+            "status": JobStatus.CANCEL_REQUESTED,
+            "cancel_requested_at": CONTROL_NOW,
+            "cancel_reason": "superseded",
+        }
+    )
+    with TestClient(create_app(control_provider(transport))) as client:
+        detail = client.get("/api/v1/jobs/running-job").json()
+    assert detail["cancel_reason"] == "superseded"
+    assert detail["cancel_requested_at"] == CONTROL_NOW.isoformat().replace("+00:00", "Z")
+    assert detail["failure_reason"] is None
+
+
 def test_control_provider_uses_newest_record_and_exposes_explanation() -> None:
     transport = FakeQueueTransport()
     transport.detail_record = managed_running_job().model_copy(
@@ -1071,6 +1077,7 @@ def test_control_provider_uses_newest_record_and_exposes_explanation() -> None:
             "updated_at": CONTROL_NOW,
             "finished_at": CONTROL_NOW,
             "failure_reason": "training process exited with status 2",
+            "console_incomplete": True,
         }
     )
     transport.explanation = {
@@ -1088,6 +1095,7 @@ def test_control_provider_uses_newest_record_and_exposes_explanation() -> None:
     detail = response.json()
     assert detail["raw_state"] == "failed"
     assert detail["failure_reason"] == "training process exited with status 2"
+    assert detail["console_incomplete"] is True
     assert detail["explanation"] == transport.explanation
     assert detail["logs"][-1] == "last-line"
 

@@ -142,6 +142,10 @@ class StorageBudget:
                 os.fchmod(descriptor, 0o600)
                 os.ftruncate(descriptor, size_bytes)
                 os.fsync(descriptor)
+            except OSError:
+                # A partial reservation would prevent the next launch retry.
+                path.unlink(missing_ok=True)
+                raise
             finally:
                 os.close(descriptor)
             return path
@@ -247,10 +251,11 @@ class StorageBudget:
     ) -> None:
         log_bytes = 0
         ordered = []
-        for path in self._regular_files(self.logs_directory):
+        for entry in self._regular_files(self.logs_directory):
             with suppress(FileNotFoundError):
-                info = path.stat()
+                info = entry.stat(follow_symlinks=False)
                 log_bytes += info.st_size
+                path = Path(entry.path)
                 if self._resolved(path) not in protected:
                     ordered.append((info.st_mtime_ns, path, info.st_size))
         # The log-only target applies to files on disk, excluding reservations.
@@ -266,16 +271,21 @@ class StorageBudget:
             removed.append(str(path.relative_to(self.root)))
 
     def _usage_unlocked(self) -> StorageUsage:
+        # Every queue write runs this scan while holding the queue lock.
         total = logs = 0
-        for path in self._regular_files(self.root):
-            # Atomic state updates can remove a temporary file after enumeration.
-            with suppress(FileNotFoundError):
-                size = path.stat().st_size
-                total += size
-                if path.is_relative_to(self.logs_directory) or path.is_relative_to(
-                    self.reservation_directory
-                ):
-                    logs += size
+        log_prefixes = (
+            os.path.join(self.logs_directory, ""),
+            os.path.join(self.reservation_directory, ""),
+        )
+        for entry in self._regular_files(self.root):
+            try:
+                size = entry.stat(follow_symlinks=False).st_size
+            except FileNotFoundError:
+                # Atomic state updates can remove a temporary file after enumeration.
+                continue
+            total += size
+            if entry.path.startswith(log_prefixes):
+                logs += size
         return StorageUsage(total_bytes=total, log_bytes=logs)
 
     def _active_log_paths_unlocked(self) -> set[Path]:
@@ -283,27 +293,25 @@ class StorageBudget:
         for reservation in self.reservation_directory.glob("*.reserve"):
             run_id = reservation.name.removesuffix(".reserve")
             run_logs = self.logs_directory / run_id
-            protected.update(self._resolved(path) for path in self._regular_files(run_logs))
+            protected.update(self._resolved(entry.path) for entry in self._regular_files(run_logs))
         return protected
 
     @staticmethod
-    def _regular_files(directory: Path) -> list[Path]:
-        if not directory.exists():
-            return []
-        files: list[Path] = []
-        for root, directories, names in os.walk(directory, followlinks=False):
-            root_path = Path(root)
-            directories[:] = [name for name in directories if not (root_path / name).is_symlink()]
-            for name in names:
-                path = root_path / name
-                if path.is_symlink():
-                    continue
-                try:
-                    if path.is_file():
-                        files.append(path)
-                except FileNotFoundError:
-                    continue
-        return files
+    def _regular_files(directory: Path) -> Iterator[os.DirEntry[str]]:
+        """Walk regular files below a directory without following links inside it."""
+
+        pending = [os.fspath(directory)]
+        while pending:
+            try:
+                with os.scandir(pending.pop()) as entries:
+                    children = list(entries)
+            except OSError:
+                continue
+            for entry in children:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield entry
 
     @staticmethod
     def _remove_empty_directories(root: Path) -> None:

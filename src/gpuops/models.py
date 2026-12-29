@@ -13,7 +13,9 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -94,12 +96,32 @@ class JobStatus(str, Enum):
 ACTIVE_JOB_STATUSES = {status for status in JobStatus if not status.terminal}
 
 
+class OutputDiskRequest(StrictModel):
+    directory: str
+    min_free_mib: int = Field(gt=0, strict=True)
+
+    @field_validator("directory")
+    @classmethod
+    def absolute_directory(cls, value: str) -> str:
+        if "\x00" in value or not PurePosixPath(value).is_absolute():
+            raise ValueError("output_disk.directory must be an absolute POSIX path")
+        return value
+
+
+class OutputDiskStatus(OutputDiskRequest):
+    status: Literal["ready", "low", "unavailable"]
+    required_mib: int
+    free_bytes: int | None
+    error: str | None = None
+
+
 class ResourceRequest(StrictModel):
     host: str = "auto"
     gpu_count: int = Field(default=1, ge=1)
     gpus: list[int] | None = None
     memory_mib: int = Field(default=DEFAULT_GPU_MEMORY_HEADROOM_MIB, ge=0)
     exclusive: bool = True
+    output_disk: OutputDiskRequest | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -210,6 +232,17 @@ class JobSpec(StrictModel):
         return value
 
 
+def experiment_fields(spec: JobSpec) -> dict[str, str]:
+    fields: dict[str, str] = {
+        key: spec.metadata[key]
+        for key in ("purpose", "variant", "seed", "result_path")
+        if key in spec.metadata
+    }
+    if batch_id := spec.metadata.get("gpuops.batch_id"):
+        fields["batch_id"] = batch_id
+    return fields
+
+
 class UnsupportedSubmissionOptions(ValueError):
     code = "unsupported_option"
 
@@ -265,6 +298,7 @@ class LaunchInfo(StrictModel):
 class JobRecord(StrictModel):
     run_id: RunId
     spec: JobSpec
+    output_disk_at_submission: OutputDiskStatus | None = None
     status: JobStatus = JobStatus.QUEUED
     revision: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=utc_now)
@@ -273,9 +307,29 @@ class JobRecord(StrictModel):
     launch: LaunchInfo | None = None
     finished_at: datetime | None = None
     failure_reason: str | None = None
+    cancel_requested_at: datetime | None = None
+    cancel_reason: str | None = None
     # Only observed terminal outcomes; historical records retain unknown values.
     exit_code: int | None = Field(default=None, strict=True)
     launch_error: str | None = None
+    console_incomplete: bool = False
+
+    @model_serializer(mode="wrap", when_used="json")
+    def serialize_record(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Also covers records nested in journals and follow-ups. Older strict
+        # readers reject unknown keys even when their values are null.
+        data: dict[str, Any] = handler(self)
+        if self.cancel_requested_at is None:
+            data.pop("cancel_requested_at", None)
+        if self.cancel_reason is None:
+            data.pop("cancel_reason", None)
+        return data
+
+    def cancellation_fields(self) -> dict[str, str]:
+        """Keep cancellation evidence out of unrelated job and event summaries."""
+        if self.cancel_requested_at is None:
+            return {}
+        return self.model_dump(mode="json", include={"cancel_requested_at", "cancel_reason"})
 
     @model_validator(mode="after")
     def state_invariants(self) -> JobRecord:
@@ -292,7 +346,7 @@ class JobRecord(StrictModel):
         if self.status.terminal and self.finished_at is None:
             raise ValueError("terminal jobs require finished_at")
         if not self.status.terminal and (
-            self.exit_code is not None or self.launch_error is not None
+            self.exit_code is not None or self.launch_error is not None or self.console_incomplete
         ):
             raise ValueError("execution results require a terminal job")
         return self

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+
+SPACE_ERRORS = (errno.ENOSPC, errno.EDQUOT)
+LOW_DISK_BYTES = 512 * 1024 * 1024
 
 
 def atomic_write_bytes(
@@ -42,3 +48,27 @@ def fsync_directory(directory: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class DirectorySignature:
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+
+    @classmethod
+    def read(cls, directory: Path) -> DirectorySignature:
+        metadata = directory.stat()
+        return cls(
+            device=metadata.st_dev,
+            inode=metadata.st_ino,
+            size=metadata.st_size,
+            modified_ns=metadata.st_mtime_ns,
+        )
+
+    def encode(self) -> str:
+        return json.dumps(
+            [self.device, self.inode, self.size, self.modified_ns],
+            separators=(",", ":"),
+        )

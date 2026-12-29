@@ -196,6 +196,39 @@ def test_single_target_auto_still_requires_a_ready_worker(tmp_path: Path) -> Non
     assert transport.inspect_calls == []
 
 
+def test_pending_index_tracks_acknowledgements_and_recovers_from_cache_loss(tmp_path, monkeypatch):
+    spec = manifest(host="gpu01")
+    journal = SubmissionJournal(tmp_path / "journal")
+    assert journal.list_pending() == []
+    for run_id in ("a", "b"):
+        journal.create_pending(
+            run_id=run_id, target=TARGET_01, request_spec=spec, frozen_spec=spec, now=NOW
+        )
+    journal.mark_accepted("a", JobRecord(run_id="a", spec=spec), now=NOW)
+    with monkeypatch.context() as m:
+
+        def no_scan(*args):
+            pytest.fail("a warm pending lookup scanned history")
+
+        m.setattr(Path, "glob", no_scan)
+        assert [row.run_id for row in SubmissionJournal(journal.directory).list_pending()] == ["b"]
+    journal.index_path.write_text("bad index")
+    assert [row.run_id for row in journal.list_pending()] == ["b"]
+    (journal.directory / "b.json").unlink()
+    assert journal.list_pending() == []
+
+    def disk_full(*args, **kwargs):
+        raise OSError("no space for cache")
+
+    monkeypatch.setattr("gpuops.file_io.DirectorySignature.encode", lambda _: "same-tick")
+    assert journal.list_pending() == []
+    monkeypatch.setattr("gpuops.local_index.atomic_write_bytes", disk_full)
+    journal.create_pending(
+        run_id="c", target=TARGET_01, request_spec=spec, frozen_spec=spec, now=NOW
+    )
+    assert [row.run_id for row in journal.list_pending()] == ["c"]
+
+
 def test_accepted_submission_can_be_retried(tmp_path: Path) -> None:
     spec = manifest(host="gpu01")
     transport = FakeTransport({})

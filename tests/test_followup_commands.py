@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from gpuops.cli import main
-from gpuops.followups import FollowupStore
+from gpuops.followups import Followup, FollowupStore, completion_message
 from gpuops.models import JobRecord, JobSpec, JobStatus, utc_now
 
 
@@ -46,6 +46,51 @@ def job(run_id, status):
         status=status,
         finished_at=utc_now() if status.terminal else None,
     )
+
+
+@pytest.mark.parametrize("mode", ["all_terminal", "per_job"])
+def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
+    client, tmp_path, mode
+):
+    rows = [
+        dict(server_id="gpu01", run_id=f"run-{i}", status="succeeded", exit_code=0)
+        for i in range(100)
+    ]
+    rows[-3]["console_incomplete"] = True
+    rows[-2]["observation"] = {"result": {"status": "missing", "path": "/scores"}}
+    rows[-1].update(
+        status="cancelled",
+        exit_code=None,
+        cancel_reason="new baseline",
+        cancel_requested_at="2026-12-01T14:00:00Z",
+    )
+    event = Followup(
+        run_id="run-99",
+        server_id="gpu01",
+        ssh_host="host",
+        thread_id="00000000-0000-4000-8000-000000000001",
+        workspace=str(tmp_path),
+        mode=mode,
+        status="queued",
+        action="Report only. " * 50,
+        context={"notes": "long context " * 1000},
+        outcomes=rows,
+    )
+    event.message = completion_message(event)
+    FollowupStore(tmp_path / ".local/state/gpuops/followups/records").save(event)
+    first = client("acknowledge", event.id)
+    assert first["action"] == event.action
+    assert "long context" not in json.dumps(first) and "long context" not in event.message
+    assert first["outcomes"][0] == rows[-1]
+    if mode == "all_terminal":
+        assert first["counts"] == {"succeeded": 99, "cancelled": 1}
+        assert first["omitted_outcomes"] == 97
+        assert first["details_command"] == f"gpuops followup show {event.id} --json"
+        assert first["outcomes"][1:] == rows[-3:-1]
+    else:
+        assert len(first["outcomes"]) == 1 and "omitted_outcomes" not in first
+    assert client("show", event.id)["outcomes"] == rows
+    assert client("show", event.id)["context"] == event.context
 
 
 def test_cross_server_group_through_external_adapter_and_post_analysis_email(
@@ -122,9 +167,23 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     assert envelope["target"]["session_id"] == "original-session"
     assert [row["status"] for row in envelope["jobs"]] == ["succeeded", "failed", "cancelled"]
     assert envelope["context"] == {"question": "Compare variants"}
+    assert f"acknowledge {event_id} --session original-session --json" in envelope["message"]
+    assert envelope["action"] not in envelope["message"]
+    assert "Compare variants" not in envelope["message"]
     assert client("acknowledge", event_id, "--session", "wrong", code=1)["ok"] is False
     received = client("acknowledge", event_id, "--session", "original-session")
     assert received["status"] == "received" and received["first_receipt"] is True
+    assert received["action"] == queued["action"] == envelope["action"]
+    assert received["workspace"] == str(tmp_path)
+    assert received["details_command"] == f"gpuops followup show {event_id} --context-only --json"
+    for identifier in (event_id, registered["id"]):
+        assert client("show", identifier, "--context-only") == {
+            "ok": True,
+            "context": envelope["context"],
+        }
+    assert "context" not in received and queued["context"] == envelope["context"]
+    assert f"complete {event_id} --session original-session" in received["complete_command"]
+    assert [row["status"] for row in received["outcomes"]] == ["succeeded", "failed", "cancelled"]
     assert (
         client("acknowledge", event_id, "--session", "original-session")["first_receipt"] is False
     )
@@ -147,6 +206,14 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     client("check")
     assert client("show", event_id)["email_sent_at"] is not None
     assert client("show", registered["id"])["status"] == "analysis_complete"
+    again = client("acknowledge", event_id, "--session", "original-session")
+    assert not again["first_receipt"] and again["status"] == "completed"
+    assert again["summary"] == "A succeeded; B failed; C cancelled."
+    assert not {"job", "message", "context", "outcomes", "action"} & again.keys()
+    assert len(json.dumps(again)) < 500
+    full = client("acknowledge", event_id, "--session", "original-session", "--full")
+    assert full["first_receipt"] is False and full["context"] == envelope["context"]
+    assert full["outcomes"] == envelope["jobs"]
     assert watch.await_count == 3 and email.call_count == 2
     assert "A succeeded; B failed; C cancelled." in email.call_args.args[1].get_content()
 
@@ -253,6 +320,8 @@ def test_builtin_desktop_uses_shared_checker_and_original_session_receipts(
     client("check")
     queued = client("show", event_id)
     assert queued["status"] == "queued" and queued["harness"] == harness
+    assert "job" not in queued and "message" not in queued
+    queued = client("show", event_id, "--full")
     assert "--session" not in queued["message"] and "first_receipt" in queued["message"]
     assert client("acknowledge", event_id)["first_receipt"] is True
     assert client("acknowledge", event_id)["first_receipt"] is False

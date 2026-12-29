@@ -1,45 +1,42 @@
 ---
 name: gpu-infra
-description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, progress estimates, recovery, cancellation, or returning to the original chat when experiments finish.
+description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, checkpoint disk protection, progress estimates, recovery, cancellation, or returning to the original chat when experiments finish.
 ---
 
 # GPU Infra
 
-Use the installed `gpuops` CLI and `--json` for automation. It works from any
-experiment directory. On an installed compute server as the Worker Unix account,
-use `~/.local/bin/gpuops` if it is not on `PATH`; current-server operations run
-locally without SSH. A source-checkout workflow can use `uv run gpuops`.
+Use `gpuops` with `--json` from any experiment directory. On a compute server
+use the Worker's Unix account and `~/.local/bin/gpuops` if needed. From
+source use `uv run gpuops`. Consult the [Agent guide](docs/AGENT_GUIDE.md)
+or [CLI contract](docs/CLI_CONTRACT.md) as needed.
 
-Read [Agent guide](docs/AGENT_GUIDE.md) for workflows and
-[CLI contract](docs/CLI_CONTRACT.md) for result/error semantics. On the current
-control client, use `gpuops version --json` for version discovery. The control
-client and every server must run the same release; on `version_mismatch`, run the
-returned `gpuops deploy install` command from the control client. These references
-ship with this skill. No MCP server or Agent-specific runtime is needed.
+Check `gpuops version --json`. On `version_mismatch` update the older end.
+Only deploy from an updated controller within an authorized upgrade.
+Resume interrupted waits with the same IDs once versions match.
 
 ## Discover and Inspect
 
-Use `server list --json` for registered hosts. A fresh registry is empty;
-`server add SSH_ALIAS --json` connects an existing OpenSSH alias, installing or
-starting a Worker if needed, and upgrades an installation that runs a different
-release.
+`server list --json` reads the registry. `server add SSH_ALIAS --json`
+can install, upgrade or start a Worker. Queries and automatic placement
+default to the registered fleet on a controller and the local server on
+a compute host. `job`, `logs` and `cancel` use the saved destination when
+available. Verify the target before overriding it with `--server ID`.
 
-Unqualified queries cover registered servers on a control machine and only the
-current server on an installed server. `--server ID` selects a host explicitly;
-a peer needs configured SSH access. Submission follows `resources.host` in the
-manifest. Automatic host selection considers the registered fleet on the control
-machine and the current server by default on an installed server.
+Start with the small JSON view. On `gpuops.cli/v2`:
 
-- `status --json`: GPU/process observations. Check each server's `worker.ready`
-  for scheduling readiness.
-- `doctor --json` and `fleet status --json`: connectivity and Worker diagnostics.
-- `queue --json`: active summaries. `history --json`: recent terminal jobs,
-  paginated with `next_cursor`; keep the same filters when continuing. A partial
-  result lists failed hosts in its errors; query them again before concluding
-  they have no jobs.
-- `job RUN_ID --json` and `logs RUN_ID --tail-bytes 65536 --json`: one job's
-  state, explanation, next action, and bounded output. A queued job may have no
-  log yet. Unknown or stale evidence stays unknown.
+- `status --json` shows GPU capacity and `worker.ready`. Use `status --server ID
+  --full --json` for process ownership. Use `doctor` or `fleet status` for diagnostics.
+- `queue --json` shows active jobs. `history --json` returns ten terminal jobs.
+  Continue with `--cursor` from `next_cursor`. For `recap`, `batch list` and
+  `followup list`, continue with `--offset` from `next_offset`. Keep filters.
+  Check partial results and offline hosts before concluding a job is missing.
+- `job RUN_ID --json` shows status, blockers and next action. Check
+  `explanation.details.progress` for the last step and phase ETA, and
+  `queue_wait` for past delays when available. Use `--full` for commands
+  or environment. Start with `logs RUN_ID --json`
+  (4 KiB). If truncated and the original error is missing, increase
+  `--tail-bytes` to 16384, then 65536. Later ranks may only show secondary
+  errors. For `console_incomplete`, check artifacts for missing evidence.
 
 ## Submit Within the Authorized Scope
 
@@ -47,88 +44,149 @@ Prepare the experiment's code, environment, data, and checkpoints on the chosen
 server before submitting. Use a `gpuops/v1` manifest with an argv command and an
 absolute remote `working_directory`.
 
-When writing or maintaining a training entry point, make the training process
-emit [`GPUOPS_PROGRESS` records](docs/PROGRESS.md) to stdout from its loop or
-trainer callback. Reuse existing structured output, or copy the standard-library
-[ProgressEmitter](examples/progress.example.py) into the experiment. Emit the
-starting step, then the actual cumulative step about every 10–30 seconds as
-training advances, and once at the end. Count across all epochs, use `None`
-when the total is unknown, and emit only on global rank 0 in distributed runs.
-For third-party trainers, use a public callback if available. If an experiment
-is already running, add progress logging when preparing its next run.
+For checkpoints, use [both disk protections](docs/CHECKPOINTS.md).
+When the directory and size are known, set `resources.output_disk.directory`
+to the remote directory and `min_free_mib` to a full additional save plus
+headroom. A job with low or unavailable `output_disk_at_submission` can
+be accepted. Inspect `job` before acting. Never guess paths or delete
+checkpoints to make room.
 
-Default to automatic GPU allocation: set the prepared, authorized
-`resources.host`, omit `resources.gpus`, and request the needed `gpu_count`
-(default one). Jobs are exclusive by default and need `memory_mib` free on each
-GPU. For jobs intended to share, set `resources.exclusive: false` and request
-the expected per-card peak with a positive `memory_mib`. That memory stays
-reserved from lease until release. Authorization to run an experiment includes selecting eligible physical
-GPUs within that host/count scope; do not ask for GPU-ID confirmation or pin
-currently idle IDs. Insufficient capacity means waiting in the queue.
+For single-file saves, copy [the helper](examples/checkpoint.example.py)
+as `checkpoint_saving.py` and wrap the training code's save call. Coordinate
+distributed retries across ranks. A manifest alone cannot protect the write.
 
-Honor explicit physical GPU choices with `resources.gpus`. Use `host: "auto"`
-only when every candidate is authorized and prepared. Ask only when execution
-would exceed the established host/resource scope or a material requirement is
-missing. Start new experiments only when the user asked for them, not because
-GPUs are idle.
+When preparing training code, emit [`GPUOPS_PROGRESS`](docs/PROGRESS.md)
+on stdout from the loop or a public trainer callback. Reuse structured
+output or [ProgressEmitter](examples/progress.example.py). Report the
+initial step, every 10–30 seconds of progress and the final step. Count
+across epochs, use `None` for unknown totals and emit only on global rank
+0. Add instrumentation to an active experiment on its next run.
 
-Use `submit job.json --json` and retain `run_id` and `submission_state`.
-Validation and Worker-readiness checks are automatic. `validate` is optional.
-A ready Worker can queue an explicit-host job, or a sole-candidate automatic
-job, without GPU telemetry; launch waits for reliable samples.
+Start only requested experiments. Set the prepared, authorized
+`resources.host` and `gpu_count` (default one). Allow automatic allocation
+within this scope without asking for card IDs. Set `resources.gpus` only
+for explicit physical GPU choices. Use `host: "auto"` only when every
+candidate is prepared and authorized. Ask only for missing requirements
+or to exceed authorized resources.
 
-## Return to the Original Chat (default)
+Jobs are exclusive by default. For sharing set `exclusive: false` with a
+positive per-card peak `memory_mib`, reserved from lease until release.
+Insufficient capacity keeps the job queued.
 
-After submitting experiments from a Codex Desktop, Claude Code Desktop, or
-Antigravity chat, register a follow-up for them unless the user says not to.
-GPUOps waits for the jobs and brings their results back to this chat, where you
-analyze them with the existing context.
+For memory blockers follow `job`'s `next_action`. On `wait` keep the
+requested peak. On `inspect_gpu_status` check telemetry. On `adjust_resources`
+review candidate hardware. Never understate memory to get scheduled.
 
-Register once, after every submission in the batch is `accepted`, with
-`followup register FILE --json` (or `-` for stdin) and no `target`; GPUOps
-binds the current chat. Write a `gpuops.followup/v1` document
-([example](examples/followup.example.json)) with:
+Describe the comparison with string metadata `purpose`, `variant`, `seed`
+and `result_path` when known. Give each run, including reruns, its own
+output path in both the actual program and metadata. Changing workspaces
+does not separate writes to the same absolute path.
 
-- `jobs`: the submitted `run_id`s with their `server_id`s.
-- `mode`: `all_terminal` when the results are compared or analyzed together
-  (a sweep, an ablation, baseline versus candidate); `per_job` when each result
-  is handled on its own or the user asks for it.
-- `action`: what to do with the results, taken from the conversation: which
-  saved metrics or artifacts to read, what to compare them against, which
-  research records to update, and what to report here.
-- `context`: the research question and the file locations needed later.
-- `notify`: `none` unless the user asked for email; `analysis_complete` sends
-  one after you record the analysis.
+- Use `submit job.json --json` for one run, or `submit baseline.json
+  candidate.json --json` for an automatic batch.
+- For staged comparisons choose a fresh name at the **first** submission.
+  Run `submit baseline.json --batch NAME --json` then `submit candidate.json
+  --batch NAME --json` on the same controller, even across servers.
+- Keep `batch_id` and all accepted IDs. Check every `submissions[]` entry
+  even on exit 1. After interruption, use `batch list --json`, inspect
+  `batch ID --json` and recover with `batch resume ID --json`.
+  Repeating `submit` adds runs even with the same batch name.
 
-If registration reports that the follow-up is unbound, this chat cannot be
-resumed automatically; tell the user and continue without it. Do not wait in a
-sleep loop or start a separate CLI conversation; the shared checker waits.
+`recap --since 7d --project NAME --json` includes jobs without follow-ups.
+Adjust the window to cover the last activity. Investigate [possible
+stalls](docs/JOB_HEALTH.md). Read actual outputs before drawing conclusions.
+In batch and wait responses, check top-level `purpose`, `batch_id` and
+`remote_workspace` for common values. Prefer `observation.result.path`
+over `result_path`. Optionally use `batch note ID --summary TEXT --json`
+after analysis. Mark open decisions with `--needs-user` on notes or
+`followup complete`.
 
-When a completion message arrives, run `followup acknowledge EVENT_ID --json`
-first and continue only when `first_receipt` is true. Read the saved results,
-perform the action, report the analysis here, then record
-`followup complete EVENT_ID --summary TEXT --json`. See
+Validation and readiness checks are automatic. With one destination, a
+ready Worker can queue jobs while GPU telemetry recovers.
+
+## Choose who waits for completion
+
+Choose one owner per comparison. For submission alone, skip both.
+A brief startup check is fine.
+
+- **Agent waits.** Use an existing trigger alone or one `wait --batch ID
+  --timeout SECONDS --json` or `wait RUN_ID ... --timeout SECONDS --json`
+  when this turn stays active or command exit resumes the chat. Choose a
+  long wait within the remaining client budget (e.g. 7000 seconds for a
+  fresh two-hour task). Short timeouts can repeatedly wake the model.
+- **GPUOps waits.** If no native mechanism will resume the chat, register
+  once from the original supported chat. Save the group ID. Even on success
+  check `background_error`. If set, run `followup enable --json` and verify
+  `background status --json` shows a loaded checker. Report the handoff
+  once working and end the turn without another trigger or polling loop.
+
+For runs likely to outlast the client, prefer a durable native trigger or
+one supported Follow-up.
+
+Read `jobs[]` and `skipped_indices` even on error. Before all jobs finish,
+`wait` omits routine metadata and result paths. Use `job` for one member
+or `--full` for all details. Exit 124 ends only the wait. Continue with
+the original set. Use `--fail-fast` only when
+an early failure changes the next step. After `job_unsuccessful`, inspect it
+and wait for the original set **without** `--fail-fast`. To catch another
+failure early, wait on `pending_run_ids` only, then check the original set
+without the flag. A successful subset never clears an earlier failure.
+If the batch grew, use the original IDs for that final check.
+
+On takeover check native triggers and `followup list --run-id RUN_ID --json`
+(repeat `--run-id`). Verify chat, server and group size. Retire the old
+trigger or `followup stop GROUP_ID --json` before switching. Leave unrelated
+groups alone. Queued messages cannot be recalled.
+
+### When GPUOps waits
+
+Use `followup register FILE --json` (or `-` for stdin) once the intended
+jobs are accepted. A single job uses the same command. From the original
+Orca, Codex Desktop, Claude Code Desktop or Antigravity chat, omit `target`.
+Write a `gpuops.followup/v1` document
+([example](examples/followup.example.json)) with these fields.
+
+- Use `batch_id` for the currently accepted batch or list each `run_id`
+  and its `server_id` in `jobs`. Later additions need separate handling.
+- Prefer `mode: "all_terminal"` for one message covering the whole comparison.
+  Use `per_job` only when each result needs independent action or the user
+  requests individual messages.
+- Keep `action` short. State the agreed task and limits. Put optional
+  background and file paths in `context`. Avoid repeating CLI instructions.
+- Set `notify` to `none` unless the user requested email. Choose
+  `analysis_complete` for one email after recording the analysis.
+
+In an Orca structured chat, check that registration returns `harness: orca-chat`.
+GPUOps uses the outer chat ID and the configured `orca-chat` adapter. If
+unbound, check `followup capabilities --json` for `origin_error`. Report the
+failed handoff and keep the original jobs. Never substitute an inner thread ID.
+
+Run the completion message's ACK command first. Continue only when `ok` and
+`first_receipt` are true. Use `details_command` for saved context or whenever
+`omitted_outcomes` appears. Reuse prior analysis. Otherwise refresh results
+with `batch` or `job`, follow the returned `action` in `workspace`, and report
+here. Record findings with `followup complete EVENT_ID --summary TEXT --json`. See
 [follow-ups](docs/FOLLOWUPS.md) for supported clients and commands.
 
 ## Recover and Cancel
 
-`accepted` means durable acceptance; `not_accepted` means rejection; `unknown`
-means acceptance is unresolved. Recover with `reconcile RUN_ID --json` on the
-submitting machine. If no Run ID was printed, `reconcile --list --json` lists
-pending local requests without contacting servers. Recovery keeps the saved
-manifest and destination. Control and server clients share the remote queue
-but have separate local journals.
+- `accepted` is durable. Retain the Run ID even on `journal_warning`.
+- `not_accepted` means unsent or rejected. For local journal write failure,
+  fix storage and retry `submit FILE --run-id ID --json`.
+- For `unknown` use `reconcile RUN_ID --json` on the submitting machine.
+  It may submit the saved request to its original destination. Use
+  `reconcile --list --json` to find pending IDs locally. Bare `reconcile`
+  retries **all** pending entries. Journals are local to each machine.
 
-Each fresh `submit` without `--run-id` creates a distinct experiment. Do not
-replace an uncertain submission with a new one or automatically retry permanent
-errors. Keep the Run ID when `journal_warning` accompanies accepted work.
-`reconcile` without an ID explicitly retries all pending entries.
+Never replace an uncertain submission with a fresh one or automatically
+retry permanent errors.
 
-Use `cancel RUN_ID --reason TEXT --json` for managed jobs, then query for its
-terminal state. Never edit queue files, adopt unmanaged processes, or kill a
-process merely because it appears in `status`. Inspect Worker, queue, job, and
-logs when scheduling fails; do not bypass the queue with direct execution
-without explicit authorization.
+Use `cancel RUN_ID --reason TEXT --json` for authorized cancellations. Keep
+the reason brief and safe to share in follow-up receipts. The first
+request is retained. Confirm the terminal state. Never edit queue files,
+adopt unmanaged processes, or kill a process merely because it appears
+in `status`. Inspect Worker, queue, job and logs when scheduling fails.
+Bypass the queue only with explicit authorization.
 
 One trusted Unix account shares the Worker queue. External compute processes
 block exclusive jobs. Shared jobs may run alongside them when the remaining
@@ -136,6 +194,10 @@ memory budget permits. Accepted work continues while the control machine is offl
 Workers need an explicit `fleet start` after a server reboot.
 
 ## Web and ETA
+
+A card with `hold.status: holding` is temporarily reserved through the Web
+console. Submit normally. The Worker will release its holder before starting
+the next job assigned to that card. Do not kill the holder manually.
 
 The loopback Web console (`gpuops web`) shows estimates from progress logs or
 an optional `schedule.expected_duration`, labelled with their source. GPU

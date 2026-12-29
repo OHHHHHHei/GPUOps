@@ -19,6 +19,7 @@ from typing import Any
 
 from gpuops.config import DEFAULT_MAX_JOBS_PER_GPU
 from gpuops.core.capacity import gpu_capacity
+from gpuops.core.holds import hold_option
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, utc_now
 from gpuops.worker.devices import GpuDevice, discover_devices, normalize_pci
@@ -459,6 +460,9 @@ class AsyncGpuSampler:
         fresh = snapshot.with_fresh_gpus(now, FRESH_MAX_AGE_SECONDS)
         for raw_gpu, gpu in zip(raw_gpus, fresh.gpus, strict=True):
             raw_gpu["idle"] = gpu.idle
+            raw_gpu.pop("hold_allowed", None)
+            raw_gpu.pop("after_run_id", None)
+            raw_gpu.update(hold_option(gpu, active, self.server_id))
             raw_gpu["group_memory"] = [group.model_dump() for group in gpu.group_memory]
             raw_gpu["capacity"] = gpu_capacity(
                 gpu,

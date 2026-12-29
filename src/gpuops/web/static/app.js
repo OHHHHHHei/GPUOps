@@ -102,10 +102,31 @@ const NEXT_ACTION_LABELS = {
   adjust_schedule: "调整调度设置",
   resubmit: "修正后重新提交",
   start_worker: "启动 Worker",
+  free_disk_space: "先释放磁盘空间",
+  check_output_directory: "检查输出目录、挂载和写入权限",
   adjust_resources: "调整资源请求",
   inspect_gpu_status: "检查 GPU 状态",
   inspect_logs: "查看作业日志",
   retry: "重试",
+};
+const QUEUE_REASONS = {
+  not_before: "未到计划时间",
+  deadline: "超过截止时间限制",
+  host_mismatch: "服务器不匹配",
+  insufficient_output_space: "输出盘空间不足",
+  output_disk_unavailable: "输出目录不可用",
+  awaiting_confirmation: "等待采样确认",
+  gpu_occupied: "GPUOps 作业占用",
+  external_process: "外部进程占用",
+  gpu_not_idle: "GPU 未空闲",
+  insufficient_free_memory: "可用显存不足",
+  insufficient_total_memory: "显存总量不足",
+  insufficient_gpu_count: "GPU 数量不足",
+  gpu_job_limit_reached: "共享作业数达上限",
+  cuda_unavailable: "CUDA 未就绪",
+  lease_conflict: "分配冲突",
+  gpu_status_unavailable: "缺少有效 GPU 采样",
+  gpu_not_found: "未检测到指定 GPU",
 };
 
 const state = {
@@ -128,6 +149,9 @@ const state = {
   historyPreviousCursors: [],
   historyRequestId: 0,
   historyLoading: false,
+  recapRequestId: 0,
+  recap: null,
+  view: "overview",
 };
 
 const byId = (id) => document.getElementById(id);
@@ -313,19 +337,151 @@ function processStack(processes, valueFor, titleFor) {
   return stack;
 }
 
-function renderCapacity({ capacity, status }) {
-  if (!capacity?.jobs?.length) return "-";
+const HOLD_STATES = {
+  armed: ["已设置", "取消设置"],
+  pending: ["申请中", "取消占卡"],
+  holding: ["占卡中", "提前释放"],
+  releasing: ["释放中"],
+  failed: ["占卡失败", "清除"],
+};
+
+function renderHold(server, gpu, stack) {
+  const { hold } = gpu;
+  const [label, release] = HOLD_STATES[hold?.status] || [];
+  const current = server && !server.stale && server.status !== "offline" && !server.error;
+  const line = element("div", "hold-line");
+  if (hold) {
+    const size = hold.memory_mib < 1024
+      ? `${hold.memory_mib}M` : `${Number((hold.memory_mib / 1024).toFixed(2))}G`;
+    const badge = element("span", "hold-state", `${label || "占卡状态未知"} · ${size}`);
+    badge.title = `${formatMiB(hold.memory_mib)} · ${hold.minutes} 分钟`;
+    line.appendChild(badge);
+    stack.appendChild(line);
+    if (hold.expires_at) {
+      stack.appendChild(element("small", "hold-expiry", `${formatDate(hold.expires_at)} 到期`));
+    } else if (hold.status === "armed") {
+      stack.appendChild(element("small", "hold-expiry", `结束后占卡 ${hold.minutes} 分钟`));
+    }
+    if (hold.message) {
+      stack.appendChild(element("small", "hold-message", hold.message));
+    }
+  }
+  if (!current) return;
+  let action = release;
+  if (!hold && gpu.uuid && !gpu.error && !gpu.error_code && gpu.memory_total_mib > 0
+      && !["unknown", "offline"].includes(gpu.status)) {
+    if (gpu.hold_allowed === "now" && gpu.status === "idle") action = "占卡";
+    if (gpu.hold_allowed === "after" && gpu.after_run_id) action = "结束后占卡";
+  }
+  if (!action) return;
+  const button = element("button", "hold-button", action);
+  button.type = "button";
+  button.setAttribute("aria-label", `${server.label} GPU ${gpu.index} ${action}`);
+  button.addEventListener("click", () => openHoldDialog(server, gpu, action));
+  line.appendChild(button);
+  if (!hold) stack.appendChild(line);
+}
+
+function openHoldDialog(server, gpu, action) {
+  const dialog = byId("hold-dialog");
+  const fields = byId("hold-fields");
+  const memory = byId("hold-memory");
+  const minutes = byId("hold-minutes");
+  const error = byId("hold-error");
+  const submit = byId("hold-submit");
+  const back = byId("hold-back");
+  const { hold, after_run_id: after } = gpu;
+  const limit = gpu.memory_total_mib - (after ? 0 : gpu.memory_used_mib);
+  byId("hold-target").textContent = `${server.label} · GPU ${gpu.index}`;
+  byId("hold-title").textContent = hold ? action : "临时占卡";
+  fields.hidden = fields.disabled = Boolean(hold);
+  error.textContent = "";
+  if (hold) {
+    byId("hold-description").textContent = {
+      armed: "撤销作业结束后的占卡设置，当前训练会继续运行。",
+      pending: "取消这次显存申请。",
+      holding: `立即释放该卡的 ${formatMiB(hold.memory_mib)} 临时显存占用。`,
+      failed: "清除本次占卡失败提示。",
+    }[hold.status];
+  } else {
+    byId("hold-description").textContent = after
+      ? `作业 ${after} 结束且此卡空闲后再申请显存，等待期间不计时。`
+      : "立即在这张空闲卡上申请显存。";
+    const previous = after && gpu.capacity?.jobs?.find((job) => job.run_id === after);
+    memory.max = String(limit / 1024);
+    memory.value = previous?.memory_mib ? String(previous.memory_mib / 1024) : "";
+    minutes.value = "30";
+    memory.oninput = () => {
+      const mib = Math.ceil(Number(memory.value) * 1024);
+      const request = mib > 0 ? `申请 ${formatMiB(mib)} · ` : "";
+      byId("hold-size").textContent = request + (after ? "总显存 " : "当前空闲 ") + formatMiB(limit);
+    };
+    memory.oninput();
+  }
+  const confirmText = hold ? `确认${action}` : after ? "确认设置" : "确认占卡";
+  submit.textContent = confirmText;
+  back.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (submit.disabled) event.preventDefault(); };
+  byId("hold-form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const target = { server_id: server.id, gpu_index: gpu.index };
+    const request = hold ? { ...target, hold_id: hold.id } : {
+      ...target, gpu_uuid: gpu.uuid, memory_mib: Math.ceil(Number(memory.value) * 1024),
+      minutes: Number(minutes.value), after_run_id: after || undefined,
+    };
+    error.textContent = "";
+    fields.disabled = submit.disabled = back.disabled = true;
+    submit.textContent = "提交中…";
+    try {
+      await submitHold(request, gpu.uuid);
+      dialog.close();
+    } catch (failure) {
+      error.textContent = `请求未确认，请检查此卡的最新状态。${failure.message}`;
+    } finally {
+      fields.disabled = Boolean(hold);
+      submit.disabled = back.disabled = false;
+      submit.textContent = confirmText;
+    }
+  };
+  dialog.showModal();
+}
+
+async function submitHold(request, uuid) {
+  const response = await fetch(`/api/v1/gpu-holds${request.hold_id ? "/release" : ""}`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(typeof payload.detail === "string" ? payload.detail : `HTTP ${response.status}`);
+  }
+  // A poll may have rebuilt the table or still be carrying a pre-request snapshot.
+  if (state.polls.snapshot?.pending) state.polls.snapshot.superseded = true;
+  const latest = state.snapshot.servers.find((item) => item.id === request.server_id)
+    ?.gpus.find((card) => card.index === request.gpu_index && card.uuid === uuid);
+  if (latest) {
+    latest.hold = payload.hold;
+    delete latest.hold_allowed;
+    renderGpuServers(state.snapshot);
+  }
+}
+
+function renderCapacity(gpu, server) {
+  const { capacity, status } = gpu;
+  const jobs = capacity?.jobs || [];
   const stack = element("div", "process-stack");
   // Compact GiB so the card fits the screen; the tooltip keeps the exact MiB.
   const gb = (mib) => (Number.isFinite(mib) ? `${(mib / 1024).toFixed(1)}G` : "?");
-  capacity.jobs.forEach((job) => {
+  jobs.forEach((job) => {
     const mode = job.exclusive ? "独占" : "共享";
     const label = status === "idle" ? `${mode}预留` : mode;
     const line = element("span", "process-line", `${label} ${gb(job.memory_mib)} · ${job.run_id}`);
     line.title = `${job.run_id}：${mode}，每卡预留 ${formatMiB(job.memory_mib)}`;
     stack.appendChild(line);
   });
-  if (capacity.jobs.every((job) => !job.exclusive)) {
+  if (jobs.length && jobs.every((job) => !job.exclusive)) {
     const known = Number.isFinite(capacity.available_memory_mib);
     const summary = element(
       "span",
@@ -337,10 +493,11 @@ function renderCapacity({ capacity, status }) {
       ? `可再申请 ${formatMiB(capacity.available_memory_mib)}` : "可再申请显存未知";
     stack.appendChild(summary);
   }
-  return stack;
+  renderHold(server, gpu, stack);
+  return stack.children.length ? stack : "-";
 }
 
-function renderGpuRow(gpu) {
+function renderGpuRow(gpu, server) {
   const row = element("tr", `gpu-row gpu-${gpu.status}`);
   const process = renderProcesses(gpu);
   row.appendChild(valueCell("GPU", String(gpu.index), "gpu-index"));
@@ -354,7 +511,7 @@ function renderGpuRow(gpu) {
       ? gpu.memory_used_mib / gpu.memory_total_mib : NaN,
     { warnAt: 0.9 },
   ), "numeric memory-cell"));
-  row.appendChild(valueCell("作业预留", renderCapacity(gpu), "capacity-cell"));
+  row.appendChild(valueCell("作业预留", renderCapacity(gpu, server), "capacity-cell"));
   const hot = Number.isFinite(gpu.temperature_c) && gpu.temperature_c >= 80;
   row.appendChild(valueCell("温度", Number.isFinite(gpu.temperature_c)
     ? `${gpu.temperature_c}°C` : "-", `numeric${hot ? " is-hot" : ""}`));
@@ -418,7 +575,7 @@ function renderServer(server) {
   head.appendChild(headRow);
   table.appendChild(head);
   const body = document.createElement("tbody");
-  server.gpus.forEach((gpu) => body.appendChild(renderGpuRow(gpu)));
+  server.gpus.forEach((gpu) => body.appendChild(renderGpuRow(gpu, server)));
   table.appendChild(body);
   wrap.appendChild(table);
   section.appendChild(wrap);
@@ -745,12 +902,185 @@ function formatJobEta(job) {
   return job.eta ? formatProcessEta(job) : formatDate(job.estimated_end);
 }
 
+const HEALTH_LABELS = {
+  active: "有活动",
+  waiting_for_space: "等待保存空间",
+  possibly_stalled: "可能停滞",
+  possibly_not_exiting: "可能未退出",
+  unknown: "无法判断",
+};
+const RESULT_LABELS = {
+  pending: "等待产出",
+  updated: "结果已更新",
+  missing: "结果缺失",
+  stale: "仅找到旧结果",
+  changed_after_finish: "结束后文件有改动",
+  not_run: "未启动",
+  unavailable: "无法检查结果",
+};
+
+function recapJob(job) {
+  const row = element("button", "recap-job");
+  row.type = "button";
+  const status = { succeeded: "已成功", starting: "启动中", leased: "已分配" }[job.status]
+    || STATUS_LABELS[job.status] || "未知";
+  const health = job.observation?.health;
+  const result = job.observation?.result;
+  const flags = [status];
+  if (health) flags.push(HEALTH_LABELS[health.status] || "无法判断");
+  if (result) flags.push(RESULT_LABELS[result.status] || "结果未知");
+  if (job.observation?.health_history?.length) flags.push("曾疑似异常");
+  if (job.result_path_reused) flags.push("多次使用同一路径");
+  if (job.console_incomplete) flags.push("日志不完整");
+  if (job.observation_error) flags.push("详情不可用");
+  const identity = element("span", "recap-identity");
+  identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
+  if (job.purpose) identity.appendChild(element("span", "", job.purpose));
+  if (result?.path || job.result_path) identity.appendChild(element("span", "mono", result?.path || job.result_path));
+  row.appendChild(identity);
+  const signals = element("span", job.issues.length ? "recap-caution" : "");
+  signals.appendChild(element("span", "", flags.join(" · ")));
+  if (health?.message) signals.appendChild(element("small", "", health.message));
+  if (job.cancel_reason) signals.appendChild(element("small", "", `取消原因 · ${job.cancel_reason}`));
+  row.appendChild(signals);
+  row.appendChild(element("span", "recap-server", `${job.server_id} · ${(job.gpu_seconds / 3600).toFixed(2)} 卡时`));
+  row.title = job.run_id;
+  row.addEventListener("click", () => {
+    setView("queue");
+    selectJob(job.run_id, { autoRefresh: !job.finished_at, server: job.server_id });
+    byId("job-detail").scrollIntoView({ block: "nearest" });
+  });
+  return row;
+}
+
+function renderRecapProjects() {
+  const container = byId("recap-projects");
+  container.replaceChildren();
+  const selected = byId("recap-project").value;
+  for (const project of state.recap?.projects || []) {
+    if (selected && selected !== project.project) continue;
+    const card = element("article", "card recap-card");
+    const head = element("div", "recap-heading");
+    head.appendChild(element("h3", "", project.project));
+    const stats = [`${project.count} 个作业`, `${project.job_gpu_hours.toFixed(2)} 作业卡时`, `去重后 ${project.card_hours.toFixed(2)} 卡时`,
+      `累计等待 ${formatDuration(project.wait_hours * 3600)}`];
+    if (project.sharing_allowed_gpu_hours) stats.push(`允许共享 ${project.sharing_allowed_gpu_hours.toFixed(2)} 卡时`);
+    head.appendChild(element("span", "", stats.join(" · ")));
+    card.appendChild(head);
+    for (const note of project.notes) {
+      const line = element("div", note.needs_user ? "recap-note recap-decision" : "recap-note");
+      line.appendChild(element("strong", "", note.needs_user ? "待你决定" : "结论"));
+      line.appendChild(element("span", "", note.summary));
+      line.appendChild(element("small", "", [note.id, formatDate(note.at)].filter(Boolean).join(" · ")));
+      card.appendChild(line);
+    }
+    const batches = new Map();
+    for (const job of project.jobs) {
+      const id = job.batch_id || "";
+      if (!batches.has(id)) batches.set(id, []);
+      batches.get(id).push(job);
+    }
+    for (const [id, jobs] of batches) {
+      const section = element("details", "recap-batch");
+      const issues = jobs.filter(job => job.issues.length).length;
+      const summary = element("summary", "", `${id ? "批次 " + id : "独立作业"} · ${jobs.length} 项`);
+      if (issues) summary.appendChild(element("strong", "recap-caution", ` · ${issues} 项需查看`));
+      section.open = issues > 0 || jobs.length <= 5;
+      section.appendChild(summary);
+      for (const job of jobs) section.appendChild(recapJob(job));
+      card.appendChild(section);
+    }
+    container.appendChild(card);
+  }
+  if (!container.children.length) container.appendChild(element("div", "empty-state", "该时段暂无可显示的作业"));
+}
+
+async function loadRecap() {
+  const id = ++state.recapRequestId;
+  const overview = byId("recap-overview");
+  const projects = byId("recap-project");
+  const since = byId("recap-since").value || "24h";
+  projects.disabled = true;
+  overview.replaceChildren(element("p", "", "正在读取队列和历史记录…"));
+  byId("recap-projects").replaceChildren();
+  try {
+    const data = await fetchJson(`/api/v1/recap?since=${encodeURIComponent(since)}`);
+    if (id !== state.recapRequestId) return;
+    state.recap = data;
+    const selected = projects.value;
+    projects.replaceChildren(element("option", "", "全部项目"));
+    projects.children[0].value = "";
+    for (const project of data.projects) {
+      const option = element("option", "", project.project);
+      option.value = project.project;
+      projects.appendChild(option);
+    }
+    projects.value = data.projects.some(p => p.project === selected) ? selected : "";
+    const decisions = data.projects.reduce((n, p) => n + p.needs_user, 0);
+    const metrics = element("div", "recap-metrics");
+    for (const [label, value] of [["全部作业", data.totals.count], ["待你决定", decisions],
+      ["需查看", data.totals.issues], ["去重后卡时", data.totals.card_hours.toFixed(2)]]) {
+      const metric = element("div", "card recap-metric");
+      metric.appendChild(element("span", "", label));
+      metric.appendChild(element("strong", "", value));
+      metrics.appendChild(metric);
+    }
+    overview.replaceChildren(metrics);
+    overview.appendChild(element("p", "", `截至 ${formatDate(data.to)} · 作业卡时按任务分别累计，去重后同一张卡的重叠时段只算一次。结果更新只说明修改时间在作业运行期间。`));
+    if (data.partial) {
+      const hosts = [...new Set(data.errors.map(error => error.server_id))].join("、");
+      const message = [hosts && `${hosts} 的数据不完整`, data.invalid_local_records && `${data.invalid_local_records} 条本地记录不可读`];
+      overview.appendChild(element("p", "recap-caution", message.filter(Boolean).join("，")));
+    }
+    renderRecapProjects();
+  } catch (error) {
+    if (id === state.recapRequestId) overview.replaceChildren(element("p", "recap-caution", `项目回顾读取失败 · ${error.message}`));
+  } finally {
+    if (id === state.recapRequestId) projects.disabled = false;
+  }
+}
+
+function describeQueueWait(wait) {
+  const duration = (s) => s < 60 ? `${Math.round(s)} 秒` : formatDuration(s);
+  const lines = [`共 ${duration(wait.wait_seconds)}`];
+  if (wait.as_of) lines.push(`统计至 ${formatDate(wait.as_of)}`);
+  for (const [reason, seconds] of Object.entries(wait.blocker_seconds)) {
+    const label = reason.split("+").map(code => QUEUE_REASONS[code] || code).join("、");
+    lines.push(`${label} · ${duration(seconds)}`);
+  }
+  if (wait.unobserved_seconds) lines.push(`未观测 · ${duration(wait.unobserved_seconds)}`);
+  return lines.join("\n");
+}
+
 function jobDetailLines(job) {
   const lines = [
     ["项目", job.project],
     ["服务器", job.server],
     ["GPU", job.gpus?.length ? job.gpus.join(", ") : "待分配"],
   ];
+  if (job.batch_id) lines.push(["批次", job.batch_id, "mono wrap-anywhere"]);
+  if (job.purpose) lines.push(["实验目的", job.purpose, "wrap-anywhere"]);
+  if (job.variant) lines.push(["实验条件", job.variant]);
+  if (job.seed) lines.push(["随机种子", job.seed]);
+  const {queue_wait: wait, progress: report} = job.explanation?.details || {};
+  if (wait) lines.push(["排队记录", describeQueueWait(wait), "wrap-anywhere"]);
+  const { health, result, health_history: history } = job.explanation?.details?.observation || {};
+  if (health) {
+    lines.push(["运行观察", HEALTH_LABELS[health.status] || "无法判断"]);
+    if (health.message) lines.push(["判断依据", health.message, "wrap-anywhere"]);
+    if (health.last_activity_at) lines.push(["上次活动", formatDate(health.last_activity_at)]);
+  }
+  if (history?.length) {
+    const transitions = history.map(entry =>
+      `${formatDate(entry.observed_at)} · ${HEALTH_LABELS[entry.status] || "无法判断"}\n${entry.message}`);
+    lines.push(["疑似异常记录", transitions.join("\n"), "wrap-anywhere"]);
+  }
+  if (result) {
+    lines.push(["结果检查", RESULT_LABELS[result.status] || "结果未知"]);
+    if (result.modified_at) lines.push(["结果修改时间", formatDate(result.modified_at)]);
+    if (result.message) lines.push(["检查说明", result.message, "wrap-anywhere"]);
+  }
+  if (result?.path || job.result_path) lines.push(["结果位置", result?.path || job.result_path, "mono wrap-anywhere"]);
   const mode = placementMode(job);
   if (mode) lines.push(["调度方式", mode]);
   const peers = (job.explanation?.details?.gpus || [])
@@ -767,9 +1097,13 @@ function jobDetailLines(job) {
   lines.push(job.finished_at
     ? ["完成时间", formatDate(job.finished_at)]
     : [job.eta?.scope === "phase" ? "阶段预计结束" : "预计结束", formatJobEta(job)]);
+  const progress = formatStructuredProgress({format: "gpuops_progress", progress: report})
+    || (!job.finished_at && formatStructuredProgress(job.eta));
+  if (progress) {
+    const stale = report?.stale ? " · 超过 10 分钟未更新" : "";
+    lines.push([job.finished_at ? "最后进度" : "阶段进度", progress + stale]);
+  }
   if (!job.finished_at && job.eta) {
-    const progress = formatStructuredProgress(job.eta);
-    if (progress) lines.push(["阶段进度", progress]);
     const source = {
       submitted: "提交时长",
       logs: job.eta.format === "gpuops_progress" ? "GPUOps 结构化日志" : "日志进度",
@@ -780,6 +1114,13 @@ function jobDetailLines(job) {
   if (job.explanation?.message) {
     lines.push([job.explanation.waiting ? "等待原因" : "状态说明", job.explanation.message]);
   }
+  const output = job.explanation?.details?.output_disk;
+  if (output) {
+    const free = output.free_bytes == null
+      ? "容量未知"
+      : `可用 ${Math.floor(output.free_bytes / (1024 * 1024))} MiB`;
+    lines.push(["输出磁盘", `${output.directory} · ${free} · 合计需要 ${output.required_mib} MiB`, "wrap-anywhere"]);
+  }
   if (job.explanation?.next_action) {
     lines.push([
       "建议操作",
@@ -788,6 +1129,11 @@ function jobDetailLines(job) {
   }
   if (job.failure_reason && !job.explanation?.details?.failure_reason) {
     lines.push(["失败原因", job.failure_reason]);
+  }
+  if (job.cancel_requested_at) lines.push(["请求取消", formatDate(job.cancel_requested_at)]);
+  if (job.cancel_reason) lines.push(["取消原因", job.cancel_reason, "wrap-anywhere"]);
+  if (job.console_incomplete) {
+    lines.push(["控制台日志", "磁盘空间或配额不足，部分输出可能未保存"]);
   }
   return lines;
 }
@@ -980,6 +1326,7 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
   updateConnection();
   try {
     const payload = await fetchJson(url);
+    if (poll.superseded) return;
     render(payload);
     poll.succeeded = true;
     poll.error = null;
@@ -997,6 +1344,7 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
     if (errorId) byId(errorId).replaceChildren(element("div", "error-banner", message));
     if (key === "eta") byId("eta-update").textContent = message;
   } finally {
+    poll.superseded = false;
     poll.pending = false;
     updateConnection();
   }
@@ -1007,7 +1355,8 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
 
 async function refresh({ manual = false, forceDetails = false } = {}) {
   if (manual || forceDetails || state.selectedJobAutoRefresh) refreshSelectedJob();
-  if (manual && state.queueMode === "history") {
+  if (manual && state.view === "recap") loadRecap();
+  if (manual && state.view !== "recap" && state.queueMode === "history") {
     loadHistory({
       cursor: state.historyCursor,
       previousCursors: state.historyPreviousCursors,
@@ -1031,6 +1380,8 @@ async function refresh({ manual = false, forceDetails = false } = {}) {
 }
 
 function setView(viewName) {
+  state.view = viewName;
+  if (viewName === "recap") loadRecap();
   document.querySelectorAll(".tab-button").forEach((button) => {
     const selected = button.dataset.view === viewName;
     button.classList.toggle("is-active", selected);
@@ -1049,6 +1400,8 @@ document.querySelectorAll(".tab-button").forEach((button) => {
 document.querySelectorAll(".queue-mode-button").forEach((button) => {
   button.addEventListener("click", () => setQueueMode(button.dataset.queueMode));
 });
+byId("recap-since").addEventListener("change", loadRecap);
+byId("recap-project").addEventListener("change", renderRecapProjects);
 byId("history-project").addEventListener("change", changeHistoryProject);
 byId("history-previous").addEventListener("click", showPreviousHistoryPage);
 byId("history-next").addEventListener("click", showNextHistoryPage);

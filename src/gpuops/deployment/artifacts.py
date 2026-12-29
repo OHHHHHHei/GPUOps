@@ -19,7 +19,6 @@ from gpuops.deployment.contracts import (
     CommandRunner,
     DeployError,
     DeploymentArtifact,
-    WheelArtifact,
 )
 
 _HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*$")
@@ -82,7 +81,7 @@ def build_wheel(
     output_directory: str | Path,
     *,
     command_runner: CommandRunner | None = None,
-) -> WheelArtifact:
+) -> DeploymentArtifact:
     """Build exactly one wheel and assign it a unique release ID."""
 
     root = Path(project_root).expanduser().resolve()
@@ -100,7 +99,7 @@ def build_wheel(
     wheel = wheels[0]
     if not _WHEEL_PATTERN.fullmatch(wheel.name):
         raise DeployError(f"unsafe wheel filename: {wheel.name!r}")
-    return WheelArtifact(
+    return DeploymentArtifact(
         path=wheel,
         release_id=uuid.uuid4().hex,
         size_bytes=wheel.stat().st_size,
@@ -143,9 +142,6 @@ def copy_artifact(
         cwd=None,
     )
     _require_local_success(result, "artifact upload")
-
-
-copy_wheel = copy_artifact
 
 
 def validate_host(host: str) -> None:

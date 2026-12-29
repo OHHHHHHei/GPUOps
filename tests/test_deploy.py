@@ -27,7 +27,7 @@ from gpuops.deploy import (
     DeployError,
     RemoteDeploymentManager,
     build_wheel,
-    copy_wheel,
+    copy_artifact,
 )
 from gpuops.models import JobSpec
 from gpuops.ssh import SSHClient, SSHResult
@@ -199,7 +199,7 @@ def test_copy_uses_fixed_cache_and_release_id(tmp_path: Path) -> None:
     runner = FakeCommandRunner()
     artifact = build_wheel(tmp_path, tmp_path / "dist", command_runner=runner)
     deployment_id = "d" * 32
-    copy_wheel(
+    copy_artifact(
         "lab-gpu01",
         artifact,
         deployment_id=deployment_id,
@@ -272,6 +272,37 @@ def test_deploy_builds_prepares_uploads_and_runs_static_installer(
         [] if start_after_install else ["--no-start"]
     )
     assert runner.calls[-1][0][0] == "scp"
+
+
+@pytest.mark.parametrize("fail_build", [True, False])
+def test_fleet_install_builds_once_and_reports_each_host(tmp_path, monkeypatch, capsys, fail_build):
+    from gpuops.cli import main
+
+    runner = FakeCommandRunner()
+    runner.fail_build = fail_build
+
+    class FleetSSH(FakeSSH):
+        def _response(self, host, script):
+            if script == REMOTE_DEPLOY_SCRIPT:
+                if host == "lab-gpu02":
+                    raise OSError("installation failed")
+                self.responses[script] = action_payload("deploy", self.calls[-1][3][3])
+            return super()._response(host, script)
+
+    ssh = FleetSSH({REMOTE_PREPARE_SCRIPT: {"ok": True, "available_upload_bytes": 1024}})
+    manager = RemoteDeploymentManager(ssh=ssh, command_runner=runner)
+    monkeypatch.setattr("gpuops.deploy.RemoteDeploymentManager", lambda: manager)
+    assert main(["deploy", "install", "--project-root", str(tmp_path), "--json"]) == 1
+    rows = json.loads(capsys.readouterr().out)
+    assert [row["ok"] for row in rows] == [not fail_build, False]
+    assert sum(command[0] == "uv" for command, _ in runner.calls) == 1
+    if fail_build:
+        assert not ssh.calls
+    else:
+        uploads = [cmd[-2] for cmd, _ in runner.calls if cmd[0] == "scp"]
+        assert len(uploads) == 2 and uploads[0] == uploads[1]
+        assert not Path(uploads[0]).exists()
+        assert rows[1]["error"] == "installation failed"
 
 
 def test_remote_install_failure_is_not_reported_as_success(tmp_path: Path) -> None:

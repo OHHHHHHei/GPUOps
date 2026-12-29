@@ -19,8 +19,9 @@ from types import FrameType
 from typing import Any, BinaryIO, Protocol
 
 from gpuops import __version__
-from gpuops.file_io import atomic_write_bytes
-from gpuops.models import StrictModel, utc_now
+from gpuops.file_io import SPACE_ERRORS, atomic_write_bytes
+from gpuops.models import OutputDiskStatus, StrictModel, utc_now
+from gpuops.worker.health import JobHealth
 from gpuops.worker.process_identity import parse_proc_start_ticks, read_procfs_record
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ class WorkerHeartbeat(StrictModel):
     last_tick_started_at: datetime | None = None
     last_tick_finished_at: datetime | None = None
     last_tick_error: str | None = None
+    output_disks: dict[str, OutputDiskStatus] | None = None
+    job_health: dict[str, JobHealth] | None = None
 
 
 class WorkerProcessState(str, Enum):
@@ -268,6 +271,7 @@ class WorkerRuntime:
                             sampler.tick()
                         except Exception as error:
                             tick_error = self._error_text(error)
+                    tick_result = None
                     try:
                         tick_result = self.tick()
                         worker_error = self._tick_result_error(tick_result)
@@ -288,9 +292,16 @@ class WorkerRuntime:
                             "last_tick_started_at": tick_started_at,
                             "last_tick_finished_at": tick_finished_at,
                             "last_tick_error": tick_error,
+                            "output_disks": getattr(tick_result, "output_disks", None),
+                            "job_health": getattr(tick_result, "job_health", None),
                         }
                     )
-                    write_heartbeat(self.paths.heartbeat_path, heartbeat)
+                    try:
+                        write_heartbeat(self.paths.heartbeat_path, heartbeat)
+                    except OSError as error:
+                        if error.errno not in SPACE_ERRORS:
+                            raise
+                        # Let the last heartbeat expire. The next tick writes a fresh one.
                     if self.stop_event.is_set() or (
                         max_iterations is not None and heartbeat.iteration >= max_iterations
                     ):

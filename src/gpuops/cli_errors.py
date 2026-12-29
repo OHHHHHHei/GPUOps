@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import shlex
 import sys
 from typing import Any
 
 from pydantic import ValidationError
 
+from gpuops.cli_output import print_json
 from gpuops.control import HostSelectionError, SubmissionConflict
 
 
@@ -43,7 +43,15 @@ def error_payload(
             code = "invalid_argument"
         else:
             code = "operation_failed"
-    payload: dict[str, Any] = {"ok": False, "error": str(error), "error_code": code}
+    if isinstance(error, ValidationError):
+        issues = error.errors(include_input=False, include_url=False, include_context=False)
+        details = [
+            f"{'.'.join(map(str, issue['loc'])) or 'input'}: {issue['msg']}" for issue in issues
+        ]
+        message = f"{len(details)} validation error(s): " + "; ".join(details)
+    else:
+        message = str(error)
+    payload: dict[str, Any] = {"ok": False, "error": message, "error_code": code}
     identity = getattr(error, "run_id", None) or run_id
     if identity is not None:
         payload["run_id"] = identity
@@ -71,7 +79,7 @@ def error_payload(
 
 def print_error(payload: dict[str, Any], *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False))
+        print_json(payload)
         return
     print(f"gpuops: {payload['error']}", file=sys.stderr)
     if payload.get("run_id"):

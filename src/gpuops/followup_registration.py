@@ -10,20 +10,15 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from gpuops.antigravity_delivery import AntigravityAgentAPI
-from gpuops.config import select_client_targets
-from gpuops.control import SubmissionJournal
-from gpuops.models import RunId, StrictModel
+from gpuops.followup_delivery import ORCA_CHAT, adapter_session_id
+from gpuops.models import StrictModel
+from gpuops.watch import JobReference
 
 _SESSION_ENV = {
     "codex-desktop": "CODEX_THREAD_ID",
     "claude-desktop": "CLAUDE_CODE_SESSION_ID",
     "antigravity": "ANTIGRAVITY_CONVERSATION_ID",
 }
-
-
-class JobReference(StrictModel):
-    run_id: RunId
-    server_id: str | None = None
 
 
 class FollowupTarget(StrictModel):
@@ -35,7 +30,8 @@ class FollowupTarget(StrictModel):
 class FollowupRequest(StrictModel):
     api_version: Literal["gpuops.followup/v1"] = "gpuops.followup/v1"
     name: str | None = Field(default=None, min_length=1)
-    jobs: list[JobReference] = Field(min_length=1)
+    jobs: list[JobReference] = Field(default_factory=list)
+    batch_id: str | None = Field(default=None, min_length=1)
     target: FollowupTarget = Field(default_factory=FollowupTarget)
     mode: Literal["per_job", "all_terminal"] = "all_terminal"
     action: str = ""
@@ -45,6 +41,8 @@ class FollowupRequest(StrictModel):
 
     @model_validator(mode="after")
     def require_followup_action(self) -> FollowupRequest:
+        if bool(self.jobs) == bool(self.batch_id):
+            raise ValueError("provide either jobs or a local batch_id")
         if self.resume and not self.action.strip():
             raise ValueError("resuming a session requires an action")
         if not self.resume and self.notify == "analysis_complete":
@@ -53,29 +51,48 @@ class FollowupRequest(StrictModel):
 
 
 def _environment_session(harness: str) -> str | None:
+    if harness == ORCA_CHAT:
+        if os.environ.get("ORCA_STRUCTURED_SESSION") != "1":
+            return None
+        session_id = os.environ.get("ORCA_AGENT_SESSION_ID")
+        return _registration_session(harness, session_id) if session_id else None
     if harness == "claude-desktop" and os.environ.get("CLAUDE_CODE_ENTRYPOINT") != "claude-desktop":
         return None
     variable = _SESSION_ENV.get(harness)
     return (os.environ.get(variable) or None) if variable else None
 
 
-def detect_origin() -> tuple[str, str] | None:
+def current_sessions() -> list[tuple[str, str]]:
+    """Default registration target first, followed by any prior nested targets."""
+    orca = _environment_session(ORCA_CHAT)
+    if not orca and os.environ.get("ORCA_STRUCTURED_SESSION") == "1":
+        raise ValueError("follow-up is unbound: missing ORCA_AGENT_SESSION_ID in Orca chat")
     candidates = [
         (harness, session_id)
         for harness in _SESSION_ENV
         if (session_id := _environment_session(harness)) is not None
     ]
+    if orca:
+        # Old registrations may still be bound to the inner provider.
+        return [(ORCA_CHAT, orca), *candidates]
     if len(candidates) > 1:
         names = ", ".join(harness for harness, _ in candidates)
         raise ValueError(f"follow-up is unbound: ambiguous chat origin ({names}); specify harness")
-    return candidates[0] if candidates else None
+    return candidates
+
+
+def detect_origin() -> tuple[str, str] | None:
+    sessions = current_sessions()
+    return sessions[0] if sessions else None
 
 
 def _registration_session(harness: str, session_id: str) -> str:
-    if harness == "codex-desktop" and session_id:
+    if harness in {"codex-desktop", ORCA_CHAT} and session_id:
         try:
-            return str(UUID(session_id))
+            return str(UUID(adapter_session_id(harness, session_id)))
         except ValueError:
+            if harness == ORCA_CHAT:
+                raise ValueError("follow-up is unbound: Orca session_id must be a UUID") from None
             raise ValueError("Codex session_id must be a UUID") from None
     return session_id
 
@@ -114,6 +131,9 @@ def validate_receipt_session(
     harness: str, saved_session: str, explicit_session: str | None = None
 ) -> None:
     current_session = _environment_session(harness)
+    saved_session = adapter_session_id(harness, saved_session)
+    if explicit_session is not None:
+        explicit_session = adapter_session_id(harness, explicit_session)
     original = (
         "original Codex chat" if harness == "codex-desktop" else f"original {harness} session"
     )
@@ -122,16 +142,3 @@ def validate_receipt_session(
     supplied_session = explicit_session if explicit_session is not None else current_session
     if not saved_session or supplied_session != saved_session:
         raise ValueError(f"use the {original} or provide its ID with --session")
-
-
-def resolve_job(reference: JobReference) -> tuple[str, str]:
-    journal = SubmissionJournal(Path.home() / ".local/state/gpuops/control-journal")
-    entry = journal.get(reference.run_id)
-    if entry is not None:
-        if reference.server_id and reference.server_id != entry.server_id:
-            raise ValueError("server_id conflicts with the saved submission destination")
-        return entry.server_id, entry.ssh_host
-    if not reference.server_id:
-        raise ValueError(f"job {reference.run_id!r} has no local journal entry; provide server_id")
-    target = select_client_targets([reference.server_id])[0]
-    return target.id, target.ssh_host

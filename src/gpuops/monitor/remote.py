@@ -152,6 +152,16 @@ except CacheError as exc:
         "code": exc.code, "message": str(exc)[:500],
     }}, separators=(",", ":")), flush=True)
 else:
+    # A release or a new request can arrive between two telemetry publications.
+    try:
+        with open(os.path.join(os.path.dirname(CACHE_PATH), "gpu-holds.json"), "rb") as stream:
+            holds = json.load(stream)
+    except (OSError, ValueError):
+        holds = {}
+    for gpu in data["gpus"]:
+        hold = holds.get(str(gpu.get("index"))) if isinstance(holds, dict) else None
+        if isinstance(hold, dict) and hold.get("server_id") == snapshot["server_id"]:
+            gpu["hold"] = hold
     print(json.dumps(data, separators=(",", ":"), ensure_ascii=False), flush=True)
 """
 )

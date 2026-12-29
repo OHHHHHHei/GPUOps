@@ -12,15 +12,15 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from pydantic import StrictBool
 
 from gpuops import alerts
-from gpuops.cli_errors import CommandError, error_payload, print_error
+from gpuops.cli_errors import error_payload, print_error
+from gpuops.cli_output import print_json
 from gpuops.config import select_targets
 from gpuops.control import RemoteTarget
 from gpuops.file_io import atomic_write_bytes
@@ -36,20 +36,18 @@ from gpuops.followup_groups import (
     pending_group_events,
     pending_group_jobs,
 )
+from gpuops.followup_lookup import IdleFollowups
 from gpuops.followups import (
     CodexQueue,
     FollowupStore,
-    JobObservations,
-    apply_followup_observations,
     deliver_followups,
     pending_delivery,
     pending_email,
-    pending_followup_jobs,
     recover_interrupted,
 )
-from gpuops.models import JobRecord, StrictModel, utc_now
+from gpuops.models import StrictModel, utc_now
 from gpuops.transport import SshWorkerTransport
-from gpuops.worker.rpc import MAX_WATCH_JOBS
+from gpuops.watch import WATCH_TIMEOUT_SECONDS, WatchRound
 
 LABEL = "io.gpuops.background"
 INTERVAL_SECONDS = 60
@@ -59,10 +57,6 @@ PAUSED_MESSAGE = "Follow-ups are paused; run gpuops followup enable to process t
 class Switches(StrictModel):
     alerts: StrictBool = False
     followups: StrictBool = False
-
-
-class WatchTransport(Protocol):
-    async def watch(self, target: RemoteTarget, run_ids: list[str]) -> dict[str, Any]: ...
 
 
 def _launchctl(*args: str, check: bool = True) -> bool:
@@ -79,86 +73,6 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
 
 def _retryable_harnesses(adapters: dict[str, AdapterSettings]) -> set[str]:
     return {name for name, settings in adapters.items() if settings.idempotent}
-
-
-@dataclass
-class Round:
-    started: float = field(default_factory=monotonic)
-    targets: int = 0
-    jobs: int = 0
-    ssh_calls: int = 0
-    errors: list[dict[str, Any]] = field(default_factory=list)
-    jobs_observed: JobObservations = field(default_factory=dict)
-    workers: dict[RemoteTarget, dict[str, Any]] = field(default_factory=dict)
-    worker_errors: dict[RemoteTarget, str] = field(default_factory=dict)
-
-    def error(
-        self,
-        scope: str,
-        error: Exception,
-        *,
-        target: RemoteTarget | None = None,
-        run_id: str | None = None,
-        followup_id: str | None = None,
-    ) -> None:
-        row = {"scope": scope, **error_payload(error)}
-        row.pop("ok", None)
-        if target is not None:
-            row.update(server_id=target.server_id, ssh_host=target.ssh_host)
-        if run_id is not None:
-            row["run_id"] = run_id
-        if followup_id is not None:
-            row["followup_id"] = followup_id
-        self.errors.append(row)
-
-    async def collect(
-        self, transport: WatchTransport, requests: dict[RemoteTarget, set[str]]
-    ) -> None:
-        self.targets = len(requests)
-        self.jobs = sum(len(ids) for ids in requests.values())
-        await asyncio.gather(
-            *(
-                self._watch_target(transport, target, sorted(ids))
-                for target, ids in requests.items()
-            )
-        )
-
-    async def _watch_target(
-        self, transport: WatchTransport, target: RemoteTarget, run_ids: list[str]
-    ) -> None:
-        # Empty batches still read Worker status for alerts.
-        for offset in range(0, len(run_ids) or 1, MAX_WATCH_JOBS):
-            batch = run_ids[offset : offset + MAX_WATCH_JOBS]
-            self.ssh_calls += 1
-            try:
-                payload = await transport.watch(target, batch)
-                jobs = payload["jobs"]
-                worker = payload["worker"]
-                self.workers.setdefault(target, worker)
-            except Exception as error:
-                self.error("watch", error, target=target)
-                self.worker_errors[target] = str(error)
-                self.jobs_observed.update(((target, run_id), str(error)) for run_id in batch)
-                continue
-            if worker.get("error_code") == "version_mismatch":
-                mismatch = CommandError("version_mismatch", worker["reason"])
-                self.error("worker", mismatch, target=target)
-                self.worker_errors[target] = str(mismatch)
-            for run_id in batch:
-                try:
-                    value = jobs[run_id]
-                    if value is None:
-                        raise ValueError("registered job was not found on its original server")
-                    if isinstance(value, dict) and "error" in value:
-                        detail = value["error"]
-                        raise CommandError(detail["code"], detail["message"])
-                    job = JobRecord.model_validate(value)
-                    if job.run_id != run_id:
-                        raise ValueError("observed job does not match the requested run_id")
-                    self.jobs_observed[target, run_id] = job
-                except (KeyError, TypeError, ValueError) as error:
-                    self.error("job", error, target=target, run_id=run_id)
-                    self.jobs_observed[target, run_id] = str(error)
 
 
 class Background:
@@ -284,20 +198,29 @@ class Background:
 
     @staticmethod
     def pending(events: FollowupStore, groups: GroupStore) -> dict[str, int]:
-        records = events.list()
-        retryable = (
-            _retryable_harnesses(load_adapters())
-            if any(
-                row.status == "delivery_unknown" and row.harness not in BUILTIN_HARNESSES
-                for row in records
-            )
-            else set()
+        root = events.directory.parent
+        if IdleFollowups.current(root) is not None:
+            return {"waiting_jobs": 0, "events": 0, "emails": 0, "total": 0}
+        records, invalid_events = events.scan()
+        depends_on_adapters = any(
+            row.status == "delivery_unknown" and row.harness not in BUILTIN_HARNESSES
+            for row in records
         )
-        group_records = groups.list()
-        waiting = len({*pending_followup_jobs(records), *pending_group_jobs(group_records, events)})
+        retryable = _retryable_harnesses(load_adapters()) if depends_on_adapters else set()
+        group_records, invalid_groups = groups.scan()
+        waiting = len(set(pending_group_jobs(group_records, events)))
         deliveries = sum(pending_delivery(row, retryable) for row in records)
         deliveries += pending_group_events(group_records, events)
         emails = sum(pending_email(row) for row in records)
+        if not (
+            waiting
+            or deliveries
+            or emails
+            or invalid_events
+            or invalid_groups
+            or depends_on_adapters
+        ):
+            IdleFollowups.remember(root, records, group_records)
         return {
             "waiting_jobs": waiting,
             "events": deliveries,
@@ -310,11 +233,16 @@ class Background:
             last_round = json.loads(self.stats.read_text())
         except FileNotFoundError:
             last_round = None
+        idle = IdleFollowups.current(self.followup_root)
+        unacknowledged = idle.unacknowledged if idle else 0
+        if idle is None and (self.followup_root / "records").is_dir():
+            unacknowledged = sum(row.status == "queued" for row in self.event_store().list())
         return {
             "ok": True,
             "enabled": self.switches().model_dump(),
             "loaded": self.is_loaded(),
             "last_round": last_round,
+            "unacknowledged": unacknowledged,
         }
 
     async def run_round(self, *, followup_only: bool = False) -> dict[str, Any]:
@@ -324,7 +252,7 @@ class Background:
             return await self._run_round(followup_only=followup_only)
 
     async def _run_round(self, *, followup_only: bool) -> dict[str, Any]:
-        run = Round()
+        run = WatchRound()
         requests: dict[RemoteTarget, set[str]] = {}
         labels: dict[RemoteTarget, str] = {}
         events = self.event_store()
@@ -341,30 +269,31 @@ class Background:
                         requests[target] = set()
                 except Exception as error:
                     run.error("alerts", error)
-            if switches.followups:
+            check_followups = (
+                switches.followups and IdleFollowups.current(self.followup_root) is None
+            )
+            if check_followups:
                 try:
                     records, invalid = events.scan()
                     group_records, invalid_groups = groups.scan()
                     for row in [*invalid, *invalid_groups]:
                         run.errors.append({"scope": "followups", **row})
                     recover_interrupted(events, records)
-                    for target, run_id in [
-                        *pending_followup_jobs(records),
-                        *pending_group_jobs(group_records, events),
-                    ]:
+                    for target, run_id in pending_group_jobs(group_records, events):
                         requests.setdefault(target, set()).add(run_id)
                 except Exception as error:
                     run.error("followups", error)
 
         if requests:
-            await run.collect(SshWorkerTransport(timeout_seconds=10), requests)
+            await run.collect(SshWorkerTransport(timeout_seconds=WATCH_TIMEOUT_SECONDS), requests)
 
-        if switches.followups:
+        if check_followups:
             try:
                 with events.lock():
                     if self.followups_enabled():
-                        apply_group_observations(groups, events, run.jobs_observed)
-                        apply_followup_observations(events, run.jobs_observed)
+                        apply_group_observations(
+                            groups, events, run.jobs_observed, run.observations
+                        )
             except Exception as error:
                 run.error("followups", error)
         if labels:
@@ -386,7 +315,7 @@ class Background:
             except Exception as error:
                 run.error("alerts", error)
 
-        if switches.followups:
+        if check_followups:
             try:
                 adapters = load_adapters()
             except (OSError, ValueError) as error:
@@ -449,7 +378,7 @@ def run_command(args: argparse.Namespace) -> int:
         if args.background_command == "status":
             payload = background.status()
             if args.as_json:
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                print_json(payload)
             else:
                 print(f"Background checker: {'loaded' if payload['loaded'] else 'unloaded'}.")
                 for name, enabled in payload["enabled"].items():

@@ -10,14 +10,17 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from gpuops.config import SchedulerSettings
+from gpuops.core.holds import HoldRequest, ReleaseRequest
 from gpuops.core.resources import (
     DEFAULT_RESOURCE_ELIGIBILITY_POLICY,
     normalize_nonnegative_number,
     telemetry_from_mapping,
 )
 from gpuops.history import decode_cursor, encode_cursor
+from gpuops.models import utc_now
 from gpuops.monitor import MonitorService
 from gpuops.monitor.service import ServerResult
+from gpuops.recap import project_view, window_start
 from gpuops.web.log_eta import LogEtaCollector
 
 JsonObject = dict[str, Any]
@@ -39,6 +42,9 @@ class DashboardProvider(Protocol):
     async def get_queue(self, *, fresh: bool = False) -> JsonObject:
         """Return queued and running jobs; ``fresh`` skips any short-lived cache."""
 
+    async def get_recap(self, *, since: str, project: str | None) -> JsonObject:
+        """Return a read-only project review on demand."""
+
     async def get_history(
         self, *, limit: int = 50, project: str | None = None, cursor: str | None = None
     ) -> JsonObject:
@@ -52,6 +58,9 @@ class DashboardProvider(Protocol):
 
     async def cancel_job(self, job_id: str, *, server: str | None = None) -> JsonObject | None:
         """Request cancellation of one managed job, or return None when absent."""
+
+    async def gpu_hold(self, request: HoldRequest | ReleaseRequest) -> JsonObject:
+        """Create or release a temporary GPU hold."""
 
     async def health(self) -> JsonObject:
         """Return provider and upstream health information."""
@@ -85,6 +94,13 @@ class LiveProvider:
         self._cached_results: list[ServerResult] | None = None
         self._last_good_data: dict[str, JsonObject] = {}
         self._seen_gpu_indices: dict[str, set[int]] = {}
+
+    async def invalidate(self) -> None:
+        async with self._lock:
+            self._cached_results = None
+
+    async def gpu_hold(self, request: HoldRequest | ReleaseRequest) -> JsonObject:
+        raise ProviderUnavailable("监控模式不支持占卡")
 
     async def _results(self) -> list[ServerResult]:
         cached = self._cached_if_fresh()
@@ -216,6 +232,8 @@ class LiveProvider:
                 old = previous_gpus.get(gpu.get("index"))
                 if old is not None:
                     preserved = deepcopy(old)
+                    # The hold comes from current Worker state, independently of telemetry.
+                    preserved.pop("hold", None)
                     preserved.update(
                         {key: value for key, value in gpu.items() if value is not None}
                     )
@@ -276,6 +294,10 @@ class LiveProvider:
 
     async def get_queue(self, *, fresh: bool = False) -> JsonObject:
         return {"updated_at": _now_iso(), "mode": "monitor-only", "items": []}
+
+    async def get_recap(self, *, since: str, project: str | None) -> JsonObject:
+        now = utc_now()
+        return project_view([], window_start(now, since), now, [], {}, 0)
 
     async def get_history(
         self, *, limit: int = 50, project: str | None = None, cursor: str | None = None
@@ -412,6 +434,12 @@ class LiveProvider:
             "id": f"gpu-{index}",
             "index": index,
             "name": raw.get("name") or "Unknown",
+            "uuid": raw.get("uuid"),
+            "hold": raw.get("hold"),
+            "hold_allowed": raw.get("hold_allowed")
+            if forced_status is None and not card_error
+            else None,
+            "after_run_id": raw.get("after_run_id"),
             "status": status,
             "utilization_percent": telemetry.utilization_percent,
             "memory_used_mib": telemetry.memory_used_mib,
@@ -483,6 +511,9 @@ class DemoProvider:
     async def get_snapshot(self) -> JsonObject:
         return deepcopy(self._snapshot)
 
+    async def gpu_hold(self, request: HoldRequest | ReleaseRequest) -> JsonObject:
+        raise ProviderUnavailable("演示模式不支持占卡")
+
     async def get_process_etas(self) -> JsonObject:
         return {"updated_at": self._NOW, "servers": []}
 
@@ -536,6 +567,37 @@ class DemoProvider:
             "next_cursor": next_cursor,
             "servers": [],
         }
+
+    async def get_recap(self, *, since: str, project: str | None) -> JsonObject:
+        now = datetime.fromisoformat(self._NOW)
+        start = window_start(now, since)
+        rows = []
+        for job in self._jobs.values():
+            finished = job.get("finished_at")
+            end = datetime.fromisoformat(finished) if finished else now
+            if end < start or (project and job["project"] != project):
+                continue
+            queued = job["state"] == "queued"
+            submitted = datetime.fromisoformat(job["submitted_at"])
+            elapsed = max(0.0, (end - max(start, submitted)).total_seconds())
+            rows.append(
+                {
+                    "server_id": job["server"],
+                    "run_id": job["id"],
+                    "name": job["name"],
+                    "project": job["project"],
+                    "status": job.get("raw_state", job["state"]),
+                    "finished_at": finished,
+                    "created_at": job["submitted_at"],
+                    "issues": ["failed"] if job["state"] == "failed" else [],
+                    "allows_sharing": not job.get("exclusive", True),
+                    "_cards": job["gpus"],
+                    "_span": (max(start, submitted), end) if not queued else None,
+                    "gpu_seconds": 0 if queued else elapsed * len(job["gpus"]),
+                    "wait_seconds": elapsed if queued else 0,
+                }
+            )
+        return project_view(rows, start, now, [], {}, 0)
 
     async def get_job(self, job_id: str, *, server: str | None = None) -> JsonObject | None:
         job = self._jobs.get(job_id)

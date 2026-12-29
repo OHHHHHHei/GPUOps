@@ -216,7 +216,8 @@ def test_remote_rpc_reads_one_json_request(monkeypatch, capsys, tmp_path) -> Non
     assert response["result"]["server_id"] == "gpu01"
 
 
-def test_cancel_command_locates_job_and_forwards_reason(monkeypatch, capsys) -> None:
+def test_cancel_command_locates_job_and_forwards_reason(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     spec = JobSpec(
         id="cancel-me",
         project="tests",
@@ -234,9 +235,10 @@ def test_cancel_command_locates_job_and_forwards_reason(monkeypatch, capsys) -> 
     class FakeTransport:
         def __init__(self) -> None:
             self.cancel_calls = []
+            self.hosts = {"gpu02"}
 
         async def get_job(self, target, run_id):  # type: ignore[no-untyped-def]
-            return queued if target.server_id == "gpu02" and run_id == queued.run_id else None
+            return queued if target.server_id in self.hosts and run_id == queued.run_id else None
 
         async def cancel(self, target, run_id, *, reason=None):  # type: ignore[no-untyped-def]
             self.cancel_calls.append((target.server_id, run_id, reason))
@@ -246,27 +248,17 @@ def test_cancel_command_locates_job_and_forwards_reason(monkeypatch, capsys) -> 
 
     transport = FakeTransport()
     monkeypatch.setattr("gpuops.transport.SshWorkerTransport", lambda: transport)
-    monkeypatch.setattr(
-        "gpuops.control.SubmissionJournal",
-        lambda _path: object(),
-    )
-
-    assert (
-        main(
-            [
-                "cancel",
-                queued.run_id,
-                "--reason",
-                "superseded",
-                "--json",
-            ]
-        )
-        == 0
-    )
+    assert main(["cancel", queued.run_id, "--reason", "superseded", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["server_id"] == "gpu02"
     assert payload["job"]["status"] == "cancelled"
+    transport.hosts.add("gpu01")
+    assert main(["cancel", queued.run_id, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error_code"] == "ambiguous_job"
+    transport.hosts.clear()
+    assert main(["cancel", queued.run_id, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error_code"] == "job_not_found"
     assert transport.cancel_calls == [("gpu02", queued.run_id, "superseded")]
 
 
@@ -330,8 +322,10 @@ def test_reconcile_pending_is_not_reported_as_success(monkeypatch, capsys) -> No
 
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_job_lookup_distinguishes_unavailable_hosts_from_missing_job(
-    monkeypatch, capsys, mismatch
+    tmp_path, monkeypatch, capsys, mismatch
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
     class FakeTransport:
         async def get_job(self, target, run_id):  # type: ignore[no-untyped-def]
             del run_id
@@ -353,6 +347,7 @@ def test_job_lookup_distinguishes_unavailable_hosts_from_missing_job(
         assert payload["error_code"] == "version_mismatch"
         assert "gpu02: upgrade gpu02" in payload["error"]
         return
+    assert payload["error_code"] == "job_lookup_incomplete"
     assert "could not be located" in payload["error"]
     assert "gpu02: SSH timed out" in payload["error"]
     assert "not found on: gpu01" in payload["error"]

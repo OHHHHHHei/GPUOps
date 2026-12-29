@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import errno
 import os
 import stat
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,13 +40,13 @@ def test_usage_ignores_temporary_file_removed_after_enumeration(
     regular_files = StorageBudget._regular_files
 
     def enumerate_then_finish_write(directory):
-        paths = regular_files(directory)
-        if temporary in paths:
+        entries = list(regular_files(directory))
+        if temporary.name in {entry.name for entry in entries}:
             if finish_write == "replace":
                 temporary.replace(heartbeat)
             else:
                 temporary.unlink()
-        return paths
+        return entries
 
     monkeypatch.setattr(StorageBudget, "_regular_files", staticmethod(enumerate_then_finish_write))
 
@@ -60,21 +61,14 @@ def test_usage_ignores_temporary_file_removed_after_enumeration(
 @pytest.mark.parametrize("error", [PermissionError("permission denied"), OSError("I/O error")])
 def test_usage_propagates_other_file_stat_errors(tmp_path, monkeypatch, error) -> None:
     storage = StorageBudget(tmp_path)
-    heartbeat = tmp_path / "worker-health.json"
-    heartbeat.write_bytes(b"heartbeat")
-    original_stat = Path.stat
 
-    def fail_heartbeat_stat(path, *args, **kwargs):
-        if path == heartbeat:
-            raise error
-        return original_stat(path, *args, **kwargs)
+    def fail_stat(*, follow_symlinks):
+        raise error
 
+    heartbeat = SimpleNamespace(path=str(tmp_path / "worker-health.json"), stat=fail_stat)
     monkeypatch.setattr(
-        StorageBudget,
-        "_regular_files",
-        staticmethod(lambda directory: [heartbeat] if directory == tmp_path else []),
+        StorageBudget, "_regular_files", staticmethod(lambda directory: [heartbeat])
     )
-    monkeypatch.setattr(Path, "stat", fail_heartbeat_stat)
 
     with pytest.raises(type(error)) as caught:
         storage.usage()
@@ -240,6 +234,22 @@ def test_log_reservation_is_atomic_counted_and_releasable(tmp_path) -> None:
 
     storage.release_log_capacity("active-run")
     assert storage.usage().log_bytes == 0
+
+
+@pytest.mark.parametrize("operation", ["ftruncate", "fsync"])
+def test_log_reservation_can_retry_after_disk_full(tmp_path, monkeypatch, operation):
+    storage = StorageBudget(tmp_path)
+
+    def full(*args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as pressure:
+        pressure.setattr(os, operation, full)
+        with pytest.raises(OSError, match="disk full"):
+            storage.reserve_log_capacity("retry", 256)
+
+    assert not list(storage.reservation_directory.iterdir())
+    assert storage.reserve_log_capacity("retry", 256).stat().st_size == 256
 
 
 @pytest.mark.parametrize("run_id", ["_review", ".review", "x" * 192])

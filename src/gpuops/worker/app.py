@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import socket
 import sys
@@ -15,6 +14,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from gpuops import __version__
+from gpuops.cli_output import print_json
 from gpuops.config import load_scheduler_settings
 from gpuops.core.capacity import ALLOCATED_STATUSES
 from gpuops.core.queue import QueueStore
@@ -24,6 +24,8 @@ from gpuops.models import utc_now
 from gpuops.notifications import JobNotifier
 from gpuops.version import release_mismatch_message
 from gpuops.worker.cuda_readiness import CudaReadiness
+from gpuops.worker.health import JobHealthObserver
+from gpuops.worker.holds import HoldManager
 from gpuops.worker.runtime import (
     RuntimePaths,
     WorkerHeartbeat,
@@ -55,6 +57,7 @@ class WorkerReadiness:
     reason: str
     release: str | None = None
     error_code: str | None = None
+    fresh_heartbeat: bool = False
 
 
 def worker_readiness(
@@ -87,8 +90,6 @@ def worker_readiness(
         heartbeat = WorkerHeartbeat.model_validate(status.heartbeat)
     except ValidationError:
         return WorkerReadiness(False, "worker heartbeat is invalid", release)
-    if heartbeat.status != "running":
-        return WorkerReadiness(False, f"worker heartbeat status is {heartbeat.status!r}", release)
     current = now or utc_now()
     if heartbeat.heartbeat_at.tzinfo is None or current.tzinfo is None:
         return WorkerReadiness(False, "worker heartbeat timestamp is not timezone-aware", release)
@@ -97,7 +98,14 @@ def worker_readiness(
         return WorkerReadiness(False, "worker heartbeat is implausibly in the future", release)
     if age > max_age_seconds:
         return WorkerReadiness(False, f"worker heartbeat is stale ({age:.1f}s old)", release)
-    return WorkerReadiness(True, "ready", release)
+    if heartbeat.status != "running":
+        return WorkerReadiness(
+            False,
+            f"worker heartbeat status is {heartbeat.status!r}",
+            release,
+            fresh_heartbeat=heartbeat.status == "degraded",
+        )
+    return WorkerReadiness(True, "ready", release, fresh_heartbeat=True)
 
 
 def build_worker_runtime(
@@ -118,17 +126,23 @@ def build_worker_runtime(
     # One checker serves the scheduler and the published GPU sample.
     cuda_readiness = CudaReadiness()
     settings = load_scheduler_settings()
+    holds = HoldManager(store, cached_probe)
     scheduler = Scheduler(
         store,
         cached_probe,
         server_id=server_id,
         worker_id=worker_id,
         settings=settings,
-        confirmation_provider=cached_probe,
+        confirmation_provider=holds,
+        preferred_gpus=holds.children,
         gpu_ready=cuda_readiness,
     )
-    supervisor = DurableJobSupervisor(state / "runs", storage=storage)
-    worker = Worker(store, scheduler, DurableSupervisorLauncher(supervisor))
+    runs_directory = state / "runs"
+    supervisor = DurableJobSupervisor(runs_directory, storage=storage)
+    health = JobHealthObserver(
+        storage.logs_directory, runs_directory, gpu_snapshot=cached_probe.snapshot
+    )
+    worker = Worker(store, scheduler, DurableSupervisorLauncher(supervisor), health, holds)
     return WorkerRuntime(
         server_id=server_id,
         worker_id=worker_id,
@@ -251,7 +265,7 @@ def worker_status(*, state_directory: Path = DEFAULT_STATE_DIRECTORY) -> dict[st
 
 def render_worker_result(value: dict[str, Any], *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(value, ensure_ascii=False, indent=2))
+        print_json(value)
         return
     print(value.get("status", "unknown"))
 

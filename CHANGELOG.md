@@ -3,6 +3,108 @@
 Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
 for tested behavior and limits.
 
+## 0.7.3 — Development build
+
+- Shorten Follow-up chat delivery to status counts and an ACK command. The
+  first receipt returns the action and key outcomes. Saved context and all
+  original members remain available through `followup show EVENT_ID`.
+- Add temporary GPU holds to the Web overview. Reserve the next run's
+  expected memory on an idle GPU or after a managed job finishes. Release
+  early, hand off automatically when a job is assigned, or let the helper
+  expire after at most 30 minutes.
+
+## 0.7.2
+
+- Recognize the outer Orca chat for Follow-up registration and receipts.
+  The Mac needs a configured `orca-chat` adapter. Missing configuration
+  blocks automatic registration in Orca. Existing registrations and the
+  Worker protocol remain unchanged.
+- Shorten interim `wait` results, including timeout and early failure. Each
+  job keeps its identity, status, terminal exit code and actionable warnings.
+  Use `--full` for all details during a partial wait.
+- Record sampled queue blockers without changing job records or eligibility.
+  Inspect a run with `job`, the observed totals with `recap`, and per-run
+  evidence with `recap --full`. Historical wait reasons cannot be reconstructed.
+- Show the latest valid `GPUOPS_PROGRESS` report in job details, including
+  after failure. Only a running phase with sufficient evidence gets an ETA.
+
+## 0.7.1
+
+- Route `job`, `logs` and `cancel` directly to the saved server when it
+  matches the current configuration. An offline peer no longer delays
+  these calls. Unconfirmed cancellations require an explicit destination.
+- Fetch the active queue and first 100 recent results in one `recap`
+  request per server. Preserve other hosts and completed pages on failure.
+- Index pending submissions and idle follow-ups locally. Avoid repeated
+  metadata lookups when accounting for Worker storage.
+- Recommend waiting for temporary GPU memory pressure. Suggest changing
+  resources only when the measured total capacity rules out a fit. Keep
+  scheduling and memory reservations unchanged.
+- Retain the first cancellation request time and optional reason through
+  Worker restarts, job details, batch outcomes, completion messages and recap.
+  Ordinary records omit both fields. Once a new cancellation has been saved,
+  older releases may reject those records. Update the controller, Web service
+  and Workers together.
+- Guide Agents through staged cross-server batches, long waits under client
+  limits, final checks after early failures and separate result paths on reruns.
+
+## 0.7.0 — CLI v2
+
+- Default to compact JSON summaries. Use `--full` on supported commands
+  to request the prior detail level. Consumers of nested job records or
+  process details should detect `gpuops.cli/v2` via `version --json`.
+- Return ten entries by default for history, batch listings and follow-up
+  listings. Page recap details separately from whole-window totals.
+  JSON log tails default to 4 KiB. Explicit byte limits take precedence.
+- Send one trigger outcome per per-job chat message. Keep decision flags,
+  result warnings and recovery information, with full records still available.
+  The Worker RPC, Web interface, adapter envelope and stored state are unchanged.
+
+## 0.7.0 — Development build
+
+- Save complete batch plans before the first submission. List, inspect, resume
+  or wait for a batch by ID from another chat on the same controller.
+- Check declared result paths on the server and report when the file was
+  changed again after a run ended. Show activity, checkpoint waits and
+  possible stalls without sending alerts or changing the job.
+- Review projects with `gpuops recap` and the Web console. Report both job
+  GPU-hours and time with overlapping jobs on a card counted once. Preserve
+  batch notes, follow-up conclusions and pending decisions.
+- Update the controller, Workers and local checker together. The local checker
+  now reads observation details and decision flags on follow-up records.
+
+### Included work from the 0.6.0 development build
+
+- Upgrade the control client, Workers and Agent skill together. A 0.5 Worker
+  cannot read a queue with an `output_disk` request or a `console_incomplete`
+  flag, even when the job has finished. Already running jobs keep their old
+  supervisor.
+- Check [output disk space](docs/CHECKPOINTS.md) at submission and before GPU
+  allocation. Report persistent shortages for running jobs via Mac alerts.
+  Bundle a single-file checkpoint helper that keeps the previous save and
+  retries the same step after a space or quota failure.
+- Keep running experiments alive when the console filesystem fills. Retry
+  final records with the original outcome and let Worker heartbeats recover.
+  Retry launches after space returns. Enabled Worker alerts warn below
+  512 MiB free on the state volume and reset at 1 GiB.
+- Submit multiple manifests in order with progress on stderr and a compact
+  result per file. Report local journal creation failures as unsent.
+  Fresh jobs skip the preliminary remote lookup. Recovery still uses the
+  original server and run ID.
+- Wait for a batch with `gpuops wait RUN_ID ... --json`. This process returns
+  the outcomes without sending a message. Look up existing registrations
+  with `followup list --run-id RUN_ID --json`. The checker skips delivery
+  work for inactive events.
+- Use one completion mechanism per comparison. A native Agent wait or
+  trigger takes precedence. Otherwise use `followup register` for one job
+  or a group. This replaces `followup add`. New waiting jobs live in groups.
+  Existing event history remains readable. Resolve any old standalone
+  `waiting` registrations before upgrading. Background status counts queued
+  messages awaiting acknowledgement separately.
+- Package a fleet deployment once. Retire the old symlink installer, the
+  0.3 protocol workaround and the one-time 0.4 migration tools. The original
+  [restore procedure](docs/VALIDATION.md#archived-040-cutover) remains available.
+
 ## 0.5.0 — Unreleased
 
 - Show managed log estimates in the active queue without requiring a visit to
@@ -63,7 +165,7 @@ for tested behavior and limits.
   stopped, as used by the 0.4 upgrade.
 
 - Remove the unused `tracking` field from `gpuops/v1` manifests. The [0.4
-  upgrade](docs/UPGRADE_0_4.md) converts saved records and fills in explicit
+  upgrade](docs/VALIDATION.md#archived-040-cutover) converts saved records and fills in explicit
   result fields and single-job follow-up outcomes.
 
 - Add lightweight `watch` batches and share one on-demand macOS checker between

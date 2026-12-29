@@ -13,16 +13,15 @@ from pydantic import Field, model_validator
 from gpuops.contracts import RunId
 from gpuops.control import RemoteTarget
 from gpuops.file_io import atomic_write_bytes
+from gpuops.followup_delivery import adapter_session_id
 from gpuops.followups import (
     Followup,
     FollowupStore,
-    JobKey,
-    JobObservations,
     completion_message,
-    job_key,
-    job_outcome,
 )
+from gpuops.local_index import invalidate_idle_index
 from gpuops.models import JobRecord, StrictModel, utc_now
+from gpuops.watch import JobKey, JobObservations, flag_reused_results, job_key, job_outcome
 
 GroupMode = Literal["per_job", "all_terminal"]
 NotifyMode = Literal["none", "terminal", "analysis_complete"]
@@ -35,6 +34,7 @@ class RemoteJob(StrictModel):
     server_id: str
     ssh_host: str
     job: JobRecord | None = None
+    observation: dict[str, Any] | None = None
     error: str | None = None
     event_id: str | None = None
 
@@ -126,6 +126,7 @@ class GroupStore:
         return self.scan()[0]
 
     def save(self, group: GroupRecord) -> None:
+        invalidate_idle_index(self.directory)
         atomic_write_bytes(self._path(group.id), group.model_dump_json(indent=2).encode())
 
 
@@ -141,8 +142,9 @@ def _same_registration_target(
     existing: GroupRecord,
     candidate: GroupRecord,
 ) -> bool:
-    target = (existing.harness, existing.thread_id, existing.workspace)
-    if target != (candidate.harness, candidate.thread_id, candidate.workspace):
+    if existing.harness != candidate.harness or existing.workspace != candidate.workspace:
+        return False
+    if adapter_session_id(existing.harness, existing.thread_id) != candidate.thread_id:
         return False
     if candidate.name is not None:
         return existing.name == candidate.name
@@ -260,10 +262,17 @@ def _create_event(
         group_id=group.id,
         mode=group.mode,
         context=dict(group.context),
-        outcomes=[job_outcome(item.server_id, item.run_id, item.job) for item in group.members],
+        outcomes=[
+            {
+                **job_outcome(item.server_id, item.run_id, item.job),
+                **({"observation": item.observation} if item.observation else {}),
+            }
+            for item in group.members
+        ],
         resume=group.resume,
         notify=group.notify,
     )
+    flag_reused_results(event.outcomes)
     if group.resume:
         event.message = completion_message(event)
     events.save(event)
@@ -308,7 +317,10 @@ def pending_group_events(records: list[GroupRecord], events: FollowupStore) -> i
 
 
 def apply_group_observations(
-    groups: GroupStore, events: FollowupStore, observations: JobObservations
+    groups: GroupStore,
+    events: FollowupStore,
+    observations: JobObservations,
+    details: dict[JobKey, dict[str, Any]] | None = None,
 ) -> None:
     """Apply observations to current group records and create eligible events under the lock."""
     for group in groups.list():
@@ -317,7 +329,8 @@ def apply_group_observations(
         changed = False
         newly_terminal = []
         for member in _pending_members(group, events):
-            result = observations.get(job_key(member.server_id, member.ssh_host, member.run_id))
+            key = job_key(member.server_id, member.ssh_host, member.run_id)
+            result = observations.get(key)
             if result is None:
                 continue
             changed = True
@@ -327,6 +340,7 @@ def apply_group_observations(
                 member.job = result
                 member.error = None
                 if result.status.terminal:
+                    member.observation = details.get(key) if details else None
                     newly_terminal.append(member)
         if changed:
             groups.save(group)
@@ -444,7 +458,7 @@ def stop_group(
             if not _event_exists(events, event_id):
                 continue
             event = events.get(event_id)
-            if event.status in {"waiting", "ready"} or (
+            if event.status == "ready" or (
                 event.status == "observed" and event.email_sent_at is None
             ):
                 event.status = "stopped"

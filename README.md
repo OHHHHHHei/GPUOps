@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.5.0 is in development. Install this checkout with the Web
+machine. Version 0.7.3 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -33,8 +33,7 @@ terminal.
 For a published version, download its wheel from
 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and use the
 instructions for that release. GPUOps is not published to PyPI. Keep the
-controller and Workers on the same build. For an existing 0.3 installation,
-read the [one-time migration guide](docs/UPGRADE_0_4.md) before upgrading.
+controller and Workers on the same build.
 
 For development, run `uv sync --all-extras --frozen` in the repository and
 prefix the commands below with `uv run`. See [Contributing](CONTRIBUTING.md).
@@ -95,14 +94,50 @@ and free-memory requirement with your experiment's values:
 ```bash
 gpuops submit job.json --json
 gpuops job RUN_ID --json
-gpuops logs RUN_ID --tail-bytes 65536 --json
+gpuops logs RUN_ID --json
 gpuops queue --json
 gpuops history --json
 ```
 
+CLI v2 returns compact JSON summaries. Use `next_cursor` for ten-job
+`history` pages. Use `--offset` with `next_offset` for `recap`, `batch list`
+and `followup list`. Inspect commands and environment with
+`gpuops job RUN_ID --full --json`, or process ownership with
+`gpuops status --server ID --full --json`. Log queries start with 4 KiB.
+If `truncated` is true and the first error is missing, try `--tail-bytes 16384`.
+
 Save the returned `run_id` and check `submission_state: "accepted"`. Submission
 validates the manifest automatically. `gpuops validate job.json --json` is
 available when you want to check it without submitting.
+
+For a batch, run `gpuops submit baseline.json candidate.json --json`.
+The client saves the whole plan first and prints a batch ID to stderr.
+Read the final JSON's `batch_id` and `submissions[]` even on exit 1. To
+continue from another chat on the same controller, use the saved ID.
+
+```bash
+gpuops batch list --json
+gpuops batch BATCH_ID --json
+gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
+gpuops wait --batch BATCH_ID --timeout 7000 --json  # example for a two-hour task
+gpuops recap --since 24h --json
+```
+
+For a comparison submitted in stages, create a named batch with
+`gpuops submit baseline.json --batch comparison-01 --json`. Use that name
+on the same controller for the remaining submissions, even across servers.
+Every new `submit` adds runs. Recover an interruption with `batch resume`.
+Choose one native wait or one registered follow-up for the group.
+
+Use string fields in `metadata` to pass the purpose, variant, seed and an
+independent result path for each run. For example, use
+`{"purpose":"Compare loss","variant":"baseline","seed":"7","result_path":"out/base-7.json"}`.
+On a rerun, change both the program's output destination and `result_path`.
+Changing the working directory leaves an absolute output path unchanged.
+The [health and result checks](docs/JOB_HEALTH.md) are read-only. Check file
+contents before drawing conclusions. The **项目回顾** Web tab shows jobs,
+issues, notes and GPU hours by project. See the [CLI contract](docs/CLI_CONTRACT.md#experiment-batches-and-project-review)
+for recovery and resource accounting.
 
 Omit `resources.gpus` for normal use: the Worker chooses eligible physical GPUs
 within the requested host and count. Use `gpus` when you require particular
@@ -110,6 +145,16 @@ physical indices. By default jobs run exclusively and require `memory_mib` free
 per GPU. For sharing, set `"exclusive": false` and request a positive per-GPU
 `memory_mib`. The Worker reserves that amount until release and admits up to two
 managed jobs per card by default. GPU memory usage is unrestricted at runtime.
+For a queued job, check `job RUN_ID --json`. Keep the requested peak on
+`wait`. For memory blockers, `adjust_resources` means too few candidate GPUs
+can fit that peak even at total capacity. On `inspect_gpu_status` check the
+GPU samples and current workloads.
+
+`job` also shows sampled [queue delays](docs/CLI_CONTRACT.md#queue-wait-observations)
+under `explanation.details.queue_wait` when recorded. A training program that
+emits [structured progress](docs/PROGRESS.md#job-query) can supply
+`explanation.details.progress`. Its ETA covers the reported phase only.
+After a failure, check the last report before opening the logs.
 
 `host: "auto"` also chooses the server. Use it only when every candidate
 is authorized and has the experiment assets prepared. Host selection is frozen
@@ -126,7 +171,33 @@ gpuops reconcile --list --json
 Each new `submit` without `--run-id` creates a distinct experiment. Recover an
 uncertain request with `reconcile` to preserve its identity. To cancel managed
 work, use `gpuops cancel RUN_ID --reason "superseded" --json` and query until it
-reaches a terminal state.
+reaches a terminal state. The first cancellation time and optional reason
+are retained. Keep the reason safe to share in follow-up receipts.
+
+## Protect checkpoints on a data disk
+
+Add the following object inside a job's `resources` to check an existing
+remote directory. The example budgets 12 GiB for the next complete save.
+
+```json
+{"output_disk": {"directory": "/data/run", "min_free_mib": 12288}}
+```
+
+The Worker waits for space before allocating a GPU. Jobs on the same
+filesystem share the available space. For protection during a write, copy
+[the helper](examples/checkpoint.example.py) to the training project as
+`checkpoint_saving.py` and change the save call.
+
+```python
+from checkpoint_saving import save_checkpoint
+
+save_checkpoint("/data/run/latest.pt", lambda f: torch.save(state, f))
+```
+
+The helper keeps the previous file until the replacement is complete. A full
+disk or exhausted quota makes the training process wait at the same step.
+It keeps its GPU. See [the guide](docs/CHECKPOINTS.md) for timeouts, sizing
+and multi-GPU training.
 
 ## Use any terminal Agent
 
@@ -159,6 +230,14 @@ paginated history, job explanations, and bounded logs.
 `gpuops web --demo` shows deterministic example data. The Web server accepts
 loopback binds only; use a trusted tunnel when you need remote access.
 
+For a brief gap between runs, use **占卡** on an idle GPU or **结束后占卡**
+on a GPU with one running job managed by this Worker. Enter the next run's
+memory in GiB per card and a duration of 1–30 minutes (default 30). The timer
+starts when the CUDA helper starts. Allow some headroom for its context.
+Only **占卡中** confirms the allocation. The Worker releases it before starting
+the next job assigned to that card. Release it manually before a direct launch.
+Use this only where permitted. See [handoff limits](docs/REMOTE_WORKER.md#temporary-gpu-holds).
+
 Running jobs can show a training or phase ETA in the queue before you open
 their details. The queue reuses the GPU overview's log samples when it can
 match a process to the job. If logs cannot predict an end time, the dashboard
@@ -187,10 +266,33 @@ it with `gpuops submit job.json --email off --json`, then select
 
 ## Return to the original chat (experimental)
 
-When registered experiments finish, GPUOps can return to the Codex Desktop,
-Claude Code Desktop, or Antigravity chat that registered them. That chat keeps
-its context, reads the saved results, performs the requested analysis, and
-reports there.
+If an Agent will wait in the current turn or resume the chat with its own
+background task or trigger, skip registration. Otherwise register one group
+per comparison and leave waiting to GPUOps.
+
+If the client resumes the chat when a background command exits, run one
+command for the whole comparison using the IDs returned by `submit`. Set a
+long timeout within the remaining command budget. This example assumes
+a new background task with a two-hour limit.
+
+```bash
+gpuops wait baseline-01 candidate-01 --timeout 7000 --json
+```
+
+This process waits for all jobs. On timeout (exit 124), continue with the
+original IDs. If `--fail-fast` returns early on a failure or cancellation,
+inspect it and wait again for the original IDs without the flag. If you
+continue with `pending_run_ids` alone, refresh the full set before reporting.
+Interrupting the command leaves the jobs running. Until the group finishes,
+`wait` keeps status and warnings and skips routine experiment metadata.
+Use `--full` for interim details.
+When taking over, check `gpuops followup list --run-id baseline-01 --json`
+and any existing native trigger first.
+
+When registered experiments finish, GPUOps can return to the original
+Codex Desktop, Claude Code Desktop, Antigravity or [Orca chat](docs/FOLLOWUPS.md#orca-chats).
+The original chat reads the saved results and reports the requested analysis.
+Orca uses the outer session ID and a configured `orca-chat` adapter.
 
 Edit [`examples/followup.example.json`](examples/followup.example.json) and
 register it from the original chat:
@@ -204,13 +306,19 @@ span servers. `per_job` emits one event as each member succeeds, fails, or is
 cancelled; `all_terminal` waits for every member and emits one grouped event.
 Chat continuation and human email (`none`, `terminal`, or `analysis_complete`)
 are chosen independently. The registering Agent supplies the action and context;
-GPUOps observes the jobs and delivers the events.
+The chat receives status counts and an ACK command. The first ACK supplies
+the task. Use `gpuops followup show EVENT_ID --json` for context and full membership.
 
-In Codex, `gpuops followup add RUN_ID --action '...' --json` is a shortcut for a
-single job. See [follow-ups](docs/FOLLOWUPS.md) for tested client versions,
+For a single job, give `register` a one-member group. See [follow-ups](docs/FOLLOWUPS.md) for tested client versions,
 receive/complete ACKs, email setup, and external adapters.
 
 ## Get Worker alerts on macOS
+
+Enabled alerts also warn when the Worker state filesystem has less than
+512 MiB free. The warning resets at 1 GiB. During disk pressure the
+supervisor keeps draining the child's output and retries final records.
+Check `job.console_incomplete` for gaps in console capture. Alerts also cover
+inaccessible output directories and persistent low space on declared data disks.
 
 Get a desktop notification when a Worker stops and another when it is ready
 again:
@@ -267,12 +375,17 @@ most 1 GiB per server for installation, cache, durable state, and bounded logs;
 experiment outputs and datasets stay with your project.
 
 The control machine, server CLIs, and running Workers use the same release; a
-mismatch returns `version_mismatch`. To upgrade a registered server:
+mismatch returns `version_mismatch`. Update the older side. Run the following
+from an updated controller when upgrading a registered server.
 
 ```bash
 gpuops deploy install --server gpu-server --json
 gpuops deploy status --server gpu-server --json
 ```
+
+To update all registered servers, `gpuops deploy install --json` builds one
+package and reports each host separately. Refresh the local Agent instructions
+with `gpuops skill install --json` after updating the control client.
 
 Other maintenance commands are `gpuops deploy rollback|uninstall` and
 `gpuops fleet start|stop|status`. To disconnect a server after its managed work

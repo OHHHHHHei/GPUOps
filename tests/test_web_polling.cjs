@@ -26,7 +26,9 @@ class Element {
   }
   setAttribute() {}
   focus(options) { this.focusOptions = options; }
-  addEventListener() {}
+  addEventListener(type, listener) { this[`on${type}`] = listener; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   querySelector(selector) {
     for (const child of this.children) {
       if (child.className?.split(" ").includes(selector.slice(1))) return child;
@@ -113,12 +115,12 @@ async function dashboard() {
       setInterval(callback) { poll = callback; },
       confirm: () => true,
     },
-    fetch: async (url) => {
+    fetch: async (url, options) => {
       requests.push(url);
       // A manual refresh bypasses the queue cache but reads the same route.
       const route = url === "/api/v1/queue?fresh=true" && !routes.has(url) ? "/api/v1/queue" : url;
       assert.ok(routes.has(route), `unexpected request: ${url}`);
-      return routes.get(route)();
+      return routes.get(route)(options);
     },
   });
   vm.runInContext(script, context, { filename: "app.js" });
@@ -306,7 +308,8 @@ test("a detail poll keeps cancellation disabled while the cancel request is pend
   let detailReads = 0;
   let currentJob = job("run-a", "logs");
   app.routes.set("/api/v1/jobs/run-a", () => { detailReads += 1; return response(currentJob); });
-  app.routes.set("/api/v1/jobs/run-a/cancel", () => {
+  app.routes.set("/api/v1/jobs/run-a/cancel", (options) => {
+    assert.equal(options.method, "POST");
     cancelRequests += 1;
     return cancelling.promise;
   });
@@ -314,6 +317,7 @@ test("a detail poll keeps cancellation disabled while the cancel request is pend
   const pending = app.context.cancelJob(currentJob, app.detail().querySelector(".danger-button"));
   await app.poll();
   const replacementButton = app.detail().querySelector(".danger-button");
+  assert.equal(replacementButton.textContent, "正在取消...");
   assert.equal(replacementButton.disabled, true);
   assert.equal(replacementButton.textContent, "正在取消...");
   await app.context.cancelJob(currentJob, replacementButton);
@@ -433,6 +437,42 @@ test("known next actions are labelled and an explained failure is not repeated",
   assert.ok(lines.some((line) => line.label === "建议操作" && line.value === "查看作业日志"));
   assert.equal(lines.filter((line) => line.label === "失败原因").length, 0);
   assert.equal(lines.filter((line) => line.value.includes(failureReason)).length, 1);
+});
+
+test("a low disk warning advises freeing space in the job detail", async () => {
+  const app = await dashboard();
+  app.routes.set("/api/v1/jobs/run-a", () => response(job("run-a", "", {
+    explanation: { waiting: true, message: "Low disk space", next_action: "free_disk_space" },
+  })));
+  await app.context.selectJob("run-a");
+  const details = app.detail().children.find((node) => node.className === "job-definitions");
+  assert.ok(details.children.some((line) => line.children[1].textContent === "先释放磁盘空间"));
+});
+
+test("job detail distinguishes low output space from a missing directory", async () => {
+  const app = await dashboard();
+  function fields(free) {
+    const output_disk = { directory: "/data/weights", free_bytes: free, required_mib: 16000 };
+    const explanation = {
+      next_action: free == null ? "check_output_directory" : "free_disk_space",
+      details: { output_disk },
+    };
+    return Object.fromEntries(app.context.jobDetailLines(job("run-a", "", { explanation })));
+  }
+  assert.equal(fields(0)["输出磁盘"], "/data/weights · 可用 0 MiB · 合计需要 16000 MiB");
+  assert.match(fields(null)["输出磁盘"], /容量未知/);
+  assert.equal(fields(null)["建议操作"], "检查输出目录、挂载和写入权限");
+});
+
+test("job detail flags missing console output even when saved logs are readable", async () => {
+  const app = await dashboard();
+  app.routes.set("/api/v1/jobs/run-a", () => response(job("run-a", "retained", {
+    console_incomplete: true,
+  })));
+  await app.context.selectJob("run-a");
+  const details = app.detail().children.find((node) => node.className === "job-definitions");
+  assert.ok(details.children.some((line) => line.children[1].textContent.includes("部分输出可能未保存")));
+  assert.equal(app.detail().querySelector(".log-output").textContent, "retained");
 });
 
 test("history is loaded on demand and active polling does not replace it", async () => {
@@ -998,6 +1038,108 @@ test("an idle GPU shows its job reservation until the worker releases it", async
   assert.equal(show([]).querySelector(".capacity-cell").textContent, "-");
 });
 
+function holdCard(overrides = {}) {
+  return {
+    index: 3, uuid: "GPU-a", status: "idle", processes: [],
+    memory_total_mib: 24576, memory_used_mib: 512, ...overrides,
+  };
+}
+
+test("idle GPU holds take GiB, survive polling and release only the confirmed reservation", async () => {
+  const app = await dashboard();
+  const snapshot = { summary: {}, servers: [server("s", { gpus: [holdCard({ hold_allowed: "now" })] })] };
+  const list = () => app.element("server-list");
+  const button = () => list().querySelector(".hold-button");
+  const submit = () => app.element("hold-form").onsubmit({ preventDefault() {} });
+  const oldRead = deferred();
+  const creation = deferred();
+  const sent = [];
+  app.routes.set("/api/v1/snapshot", () => oldRead.promise);
+  app.routes.set("/api/v1/gpu-holds", ({ body, method }) => {
+    assert.equal(method, "POST");
+    sent.push(JSON.parse(body));
+    return creation.promise;
+  });
+  app.context.renderSnapshot(structuredClone(snapshot));
+  assert.equal(button().textContent, "占卡");
+  button().onclick();
+  assert.equal(app.element("hold-dialog").open, true);
+  assert.equal(app.element("hold-target").textContent, "S · GPU 3");
+  assert.equal(app.element("hold-minutes").value, "30");
+  assert.equal(app.element("hold-memory").max, "23.5");
+  app.element("hold-memory").value = "12.1";
+  app.element("hold-memory").oninput();
+  assert.match(app.element("hold-size").textContent, /12,391 MiB/);
+  const read = app.poll();
+  const request = submit();
+  await submit();
+  assert.deepEqual(sent, [{
+    server_id: "s", gpu_index: 3, gpu_uuid: "GPU-a", memory_mib: 12391, minutes: 30,
+  }]);
+  assert.equal(app.element("hold-submit").disabled, true);
+  const hold = { id: "hold-a", status: "pending", memory_mib: 12391, minutes: 30 };
+  creation.resolve(response({ hold }));
+  await request;
+  oldRead.resolve(response(snapshot));
+  await read;
+  assert.equal(app.element("hold-dialog").open, false);
+  assert.match(texts(list()), /申请中/);
+  assert.doesNotMatch(texts(list()), /占卡中/);
+  app.routes.set("/api/v1/snapshot", () => response({
+    summary: {}, servers: [server("s", { gpus: [holdCard({
+      status: "busy", hold: { ...hold, status: "holding", expires_at: "2099-03-01T12:34:00Z" },
+    })] })],
+  }));
+  await app.poll();
+  assert.match(texts(list()), /占卡中.*提前释放.*到期/);
+  button().onclick();
+  assert.equal(app.element("hold-fields").disabled, true);
+  app.routes.set("/api/v1/gpu-holds/release", ({ body }) => {
+    assert.deepEqual(JSON.parse(body), { server_id: "s", gpu_index: 3, hold_id: "hold-a" });
+    return response({ hold: null });
+  });
+  await submit();
+  assert.equal(button(), null);
+  assert.doesNotMatch(texts(list()), /占卡中/);
+});
+
+test("after-job holds refer to one managed run and surface a conflict without claiming success", async () => {
+  const app = await dashboard();
+  const card = holdCard({
+    status: "busy", hold_allowed: "after", after_run_id: "train-a",
+    capacity: { jobs: [{ run_id: "train-a", memory_mib: 16384, exclusive: true }] },
+  });
+  const show = (gpu, stale = false) => {
+    app.context.renderSnapshot({ summary: {}, servers: [server("s", { gpus: [gpu], stale })] });
+    return app.element("server-list").querySelector(".hold-button");
+  };
+  assert.equal(show(card, true), null);
+  assert.equal(show(holdCard({ status: "busy" })), null);
+  assert.equal(show(holdCard({ status: "unknown", hold_allowed: "now" })), null);
+  assert.equal(show(card).textContent, "结束后占卡");
+  show(card).onclick();
+  assert.match(app.element("hold-description").textContent, /train-a/);
+  assert.equal(app.element("hold-memory").value, "16");
+  assert.equal(app.element("hold-memory").max, "24");
+  app.element("hold-minutes").value = "5";
+  app.routes.set("/api/v1/gpu-holds", ({ body }) => {
+    assert.deepEqual(JSON.parse(body), {
+      server_id: "s", gpu_index: 3, gpu_uuid: "GPU-a", after_run_id: "train-a",
+      memory_mib: 16384, minutes: 5,
+    });
+    return { ok: false, status: 409, json: async () => ({ detail: "作业已结束" }) };
+  });
+  await app.element("hold-form").onsubmit({ preventDefault() {} });
+  assert.equal(app.element("hold-dialog").open, true);
+  assert.match(app.element("hold-error").textContent, /作业已结束/);
+  app.element("hold-back").onclick();
+  const hold = { id: "hold-a", status: "armed", memory_mib: 16384, minutes: 5 };
+  assert.equal(show({ ...card, hold }).textContent, "取消设置");
+  assert.equal(show({ ...card, hold: { ...hold, status: "releasing" } }), null);
+  assert.equal(show({ ...card, hold: { ...hold, status: "failed", message: "显存不足" } }).textContent, "清除");
+  assert.match(texts(app.element("server-list")), /占卡失败.*显存不足/);
+});
+
 test("job details list the other jobs sharing each card", async () => {
   const app = await dashboard();
   app.routes.set("/api/v1/jobs/qwen-a", () => response(job("qwen-a", "line", {
@@ -1110,4 +1252,83 @@ test("a queue refresh keeps the focused row without scrolling the page", async (
   const rows = app.element("queue-body").children;
   assert.equal(rows[0].focusOptions, undefined);
   assert.equal(JSON.stringify(rows[1].focusOptions), JSON.stringify({ preventScroll: true }));
+});
+
+test("the project recap is on demand and identifies results that changed later", async () => {
+  const app = await dashboard();
+  const path = "/api/v1/recap?since=24h";
+  assert.equal(app.requests.includes(path), false);
+  app.routes.set(path, () => response({
+    partial: true, errors: [{server_id: "gpu02"}], to: "2026-12-26T09:00:00Z",
+    totals: { count: 4, issues: 1, job_gpu_hours: 40, card_hours: 10 },
+    projects: [{ project: "study", count: 4, needs_user: 1, job_gpu_hours: 40,
+      card_hours: 10, wait_hours: 1, sharing_allowed_gpu_hours: 40,
+      notes: [{ needs_user: true, summary: "Choose baseline", source: "batch", id: "test-batch" }],
+      jobs: [{ run_id: "a", status: "succeeded", name: "Trial", batch_id: "test-batch",
+        server_id: "gpu01", issues: ["result_changed_after_finish"], gpu_seconds: 36000,
+        observation: {result: { status: "changed_after_finish", path: "metrics.json" }} }]
+    }]
+  }));
+  vm.runInContext("setView('recap')", app.context);
+  await new Promise(setImmediate);
+  assert.match(texts(app.element("recap-overview")), /去重后卡时 10.00/);
+  assert.match(texts(app.element("recap-overview")), /gpu02 的数据不完整/);
+  const content = texts(app.element("recap-projects"));
+  assert.match(content, /待你决定 Choose baseline/);
+  assert.match(content, /结束后文件有改动/);
+  assert.match(content, /40.00 作业卡时/);
+  await app.poll();
+  assert.equal(app.requests.filter(p => p === path).length, 1);
+});
+
+test("detail distinguishes past queue blockers and the last reported phase from job success", async () => {
+  const app = await dashboard();
+  const details = {
+    queue_wait: { wait_seconds: 120, blocker_seconds: { "external_process+gpu_occupied": 110 }, unobserved_seconds: 10 },
+    progress: { phase: "validation", current: 3, total: null },
+  };
+  const fields = (finished_at) => Object.fromEntries(
+    app.context.jobDetailLines(job("run-a", "", { finished_at, explanation: { details } }))
+  );
+  const ended = fields("2026-12-20T00:00:00Z");
+  assert.equal(ended["最后进度"], "validation · 3/总量未知");
+  assert.match(ended["排队记录"], /外部进程占用、GPUOps 作业占用/);
+  assert.match(ended["排队记录"], /未观测 · 10 秒/);
+  details.progress.stale = true;
+  assert.match(fields(null)["阶段进度"], /超过 10 分钟未更新/);
+});
+
+test("health explains the evidence independently of lifecycle and result", async () => {
+  const app = await dashboard();
+  app.context.record = job("train", "", { batch_id: "round-a", purpose: "compare", seed: "12",
+    explanation: {details: {observation: {
+      health: {status: "possibly_not_exiting", message: "Waiting on a child."},
+      result: {status: "updated", path: "/work/result.tsv"}
+    }}}});
+  const content = vm.runInContext("JSON.stringify(jobDetailLines(record))", app.context);
+  for (const part of ["可能未退出", "Waiting on a child.", "结果已更新", "round-a", "/work/result.tsv"]) {
+    assert.ok(content.includes(part));
+  }
+});
+
+test("the detail retains health transitions after execution", async () => {
+  const app = await dashboard();
+  app.context.record = job("done", "", { state: "finished",
+    explanation: {details: {observation: {health_history: [
+      {status: "possibly_stalled", message: "Quiet", observed_at: "2026-12-26T08:44:00Z"},
+      {status: "active", message: "Resumed", observed_at: "2026-12-26T09:10:00Z"},
+    ]}}}});
+  const lines = vm.runInContext("JSON.stringify(jobDetailLines(record))", app.context);
+  assert.match(lines, /疑似异常记录.*可能停滞.*有活动/);
+});
+
+test("job detail distinguishes a cancellation request from a failure", async () => {
+  const app = await dashboard();
+  const fields = Object.fromEntries(app.context.jobDetailLines(job("stopped", "", {
+    raw_state: "cancelled", cancel_requested_at: "2026-12-26T08:44:00Z",
+    cancel_reason: "替换旧配置",
+  })));
+  assert.ok(fields["请求取消"]);
+  assert.equal(fields["取消原因"], "替换旧配置");
+  assert.equal(fields["失败原因"], undefined);
 });

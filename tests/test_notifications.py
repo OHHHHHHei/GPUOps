@@ -108,7 +108,13 @@ def test_first_enable_and_restart_deliver_only_new_terminal_jobs(tmp_path, queue
         )
 
     assert notifier(queue).check_once() == 0
-    queue.transition("running-at-enable", JobStatus.SUCCEEDED, exit_code=0, now=NOW + SECOND)
+    queue.transition(
+        "running-at-enable",
+        JobStatus.SUCCEEDED,
+        exit_code=0,
+        now=NOW + SECOND,
+        console_incomplete=True,
+    )
     _start(queue, spec, "failed", at=NOW + 2 * SECOND)
     queue.transition(
         "failed",
@@ -116,7 +122,8 @@ def test_first_enable_and_restart_deliver_only_new_terminal_jobs(tmp_path, queue
         now=NOW + 4 * SECOND,
         failure_reason="worker lost process\nprivate full log" + "x" * 500,
     )
-    _cancel(queue, spec, "cancelled", at=NOW + 5 * SECOND)
+    queue.enqueue(spec, run_id="cancelled", now=NOW + 4 * SECOND)
+    queue.request_cancel("cancelled", reason="Superseded\nprivate full log", now=NOW + 5 * SECOND)
     assert notifier(queue).check_once() == 3
     assert notifier(QueueStore(queue.root)).check_once() == 0
     assert [_run_id(message) for message in messages] == [
@@ -127,6 +134,8 @@ def test_first_enable_and_restart_deliver_only_new_terminal_jobs(tmp_path, queue
 
     success, failure, cancelled = (message.get_content() for message in messages)
     assert "Status: succeeded" in success
+    assert "Console output may be incomplete" in success
+    assert "Console output may be incomplete" not in failure
     assert "Server: gpu01" in success and "Project: experiments" in success
     assert "Job: Train baseline" in success and "Exit code: 0" in success
     assert "Duration: 0:00:04" in success and "Started: 2026-11-06" in success
@@ -134,6 +143,10 @@ def test_first_enable_and_restart_deliver_only_new_terminal_jobs(tmp_path, queue
     assert "gpuops logs --server gpu01 -- running-at-enable" in success
     assert "Status: failed" in failure and "Reason: worker lost process" in failure
     assert "Status: cancelled" in cancelled and "Started: not started" in cancelled
+    assert f"Cancellation requested: {(NOW + 5 * SECOND).isoformat()}" in cancelled
+    assert "Cancellation reason: Superseded" in cancelled
+    assert "private full log" not in cancelled
+    assert "Cancellation" not in failure + success
     assert "Duration:" not in cancelled
     assert not any(
         secret in str(message)

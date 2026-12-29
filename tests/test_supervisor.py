@@ -488,6 +488,7 @@ def test_pre_refactor_persisted_records_reconcile_without_schema_drift(
         "started_at",
         "finished_at",
         "launch_error",
+        "console_incomplete",
     }
 
 
@@ -784,7 +785,25 @@ def test_cancel_without_artifacts_stays_pending_while_launch_lock_is_owned(
         os.close(lock_fd)
 
 
-def test_cancel_with_intent_but_no_receipt_stays_pending(tmp_path: Path) -> None:
+def test_cancel_releases_unclaimed_intent_only_after_supervisor_exits(tmp_path: Path) -> None:
+    storage = StorageBudget(tmp_path)
+    supervisor = DurableJobSupervisor(tmp_path / "runs", storage=storage)
+    paths = SupervisorPaths.create(tmp_path / "runs", "launching")
+    reservation = storage.reserve_log_capacity("launching", 128)
+    supervisor_records_module.atomic_write_json(
+        paths.intent, {"run_id": "launching", "launch_token": "pending-token"}
+    )
+    with paths.lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert supervisor.request_cancel("launching") is False
+        assert paths.intent.exists() and reservation.exists()
+
+    assert supervisor.request_cancel("launching") is True
+    assert not paths.intent.exists() and not reservation.exists()
+    assert supervisor.request_cancel("launching") is True
+
+
+def test_cancel_with_recorded_launch_but_missing_receipt_stays_pending(tmp_path: Path) -> None:
     supervisor = DurableJobSupervisor(tmp_path / "runs", proc_root=tmp_path / "proc")
     paths = SupervisorPaths.create(tmp_path / "runs", "launching")
     supervisor_records_module.atomic_write_json(

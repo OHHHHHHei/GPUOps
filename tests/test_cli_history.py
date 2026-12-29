@@ -92,6 +92,10 @@ def test_queue_returns_active_summaries(query_fleet, capsys):
 def test_cli_and_web_share_history_pages_and_cursors(query_fleet, capsys):
     transport, ssh, workers = query_fleet
     assert main(["history", "--json"]) == 0
+    short = json.loads(capsys.readouterr().out)
+    assert len(short["jobs"]) == 10 and short["next_cursor"]
+    assert "projects" not in short and "gpu_uuids" not in short["jobs"][0]
+    assert main(["history", "--full", "--json"]) == 0
     output = capsys.readouterr().out
     first = json.loads(output)
     assert len(first["jobs"]) == 50
@@ -108,7 +112,7 @@ def test_cli_and_web_share_history_pages_and_cursors(query_fleet, capsys):
         ]
         # New completion does not shift the next page; a Web cursor works in the CLI.
         workers["gpu01"].queue.request_cancel("run-31", now=NOW + timedelta(hours=1))
-        assert main(["history", "--cursor", page["next_cursor"], "--json"]) == 0
+        assert main(["history", "--cursor", page["next_cursor"], "--full", "--json"]) == 0
         second = json.loads(capsys.readouterr().out)
     assert second["next_cursor"] is None
     seen = [(job["server_id"], job["run_id"]) for job in first["jobs"] + second["jobs"]]
@@ -163,7 +167,7 @@ def test_invalid_history_input_never_sends_an_rpc(query_fleet, capsys, args):
 @pytest.mark.parametrize("query_fleet", [2], indirect=True)
 def test_historical_detail_remains_a_direct_full_record_query(query_fleet, capsys):
     _transport, ssh, workers = query_fleet
-    assert main(["job", "run-00", "--server", "gpu01", "--json"]) == 0
+    assert main(["job", "run-00", "--server", "gpu01", "--full", "--json"]) == 0
     detail = json.loads(capsys.readouterr().out)
     assert detail["job"] == workers["gpu01"].queue.get("run-00").model_dump(mode="json")
     assert [request["method"] for _server, request in ssh.calls] == ["show"]

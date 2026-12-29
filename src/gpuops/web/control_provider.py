@@ -12,26 +12,31 @@ from typing import Protocol
 
 import gpuops.config as config
 from gpuops.control import RemoteTarget
+from gpuops.core.holds import HoldRequest, ReleaseRequest
 from gpuops.models import (
     ACTIVE_JOB_STATUSES,
     JobRecord,
     JobStatus,
     JobSummary,
+    experiment_fields,
     utc_now,
 )
 from gpuops.queries import collect_history
+from gpuops.recap import RecapTransport, collect_recap
+from gpuops.ssh import SSHError
 from gpuops.transport import JobDetail, JobHistory, RemoteWorkerError, unknown_job_explanation
 from gpuops.web.job_eta import job_estimate, managed_log_estimate
 from gpuops.web.log_eta import JOB_LOG_MAX_AGE_SECONDS, LogEtaCollector
 from gpuops.web.provider import (
     DashboardProvider,
     JsonObject,
+    LiveProvider,
     ProviderConflict,
     ProviderUnavailable,
 )
 
 
-class QueueTransport(Protocol):
+class QueueTransport(RecapTransport, Protocol):
     async def list_summaries(
         self, target: RemoteTarget, *, statuses: set[JobStatus]
     ) -> list[JobSummary]: ...
@@ -53,6 +58,10 @@ class QueueTransport(Protocol):
     ) -> JsonObject: ...
 
     async def cancel(self, target: RemoteTarget, run_id: str) -> JobRecord: ...
+
+    async def gpu_hold(
+        self, target: RemoteTarget, request: HoldRequest | ReleaseRequest
+    ) -> JsonObject: ...
 
 
 @dataclass(frozen=True)
@@ -151,6 +160,11 @@ class ControlDashboardProvider:
                 for host in hosts
             ],
         }
+
+    async def get_recap(self, *, since: str, project: str | None) -> JsonObject:
+        return await collect_recap(
+            self.transport, self.targets, since=since, project=project, now=self.clock()
+        )
 
     async def get_history(
         self, *, limit: int = 50, project: str | None = None, cursor: str | None = None
@@ -276,6 +290,22 @@ class ControlDashboardProvider:
         if log_eta is None and cached:
             log_eta = managed_log_estimate(*cached, now)
         return job_estimate(record, now, log_eta)
+
+    async def gpu_hold(self, request: HoldRequest | ReleaseRequest) -> JsonObject:
+        target = self._target(request.server_id)
+        if target is None:
+            raise ProviderConflict("服务器已从列表中移除")
+        try:
+            return await self.transport.gpu_hold(target, request)
+        except RemoteWorkerError as error:
+            if error.code in {"hold_conflict", "invalid_params", "host_mismatch"}:
+                raise ProviderConflict(str(error)) from error
+            raise ProviderUnavailable(_error_text(error)) from error
+        except (OSError, SSHError) as error:
+            raise ProviderUnavailable(_error_text(error)) from error
+        finally:
+            if isinstance(self.snapshot_provider, LiveProvider):
+                await self.snapshot_provider.invalidate()
 
     async def cancel_job(self, job_id: str, *, server: str | None = None) -> JsonObject | None:
         if server is None:
@@ -404,12 +434,15 @@ def _job_detail(
     detail = _queue_item(JobSummary.from_record(record), server_id, eta)
     detail.update(
         {
+            **experiment_fields(record.spec),
+            **record.cancellation_fields(),
             "command": shlex.join(record.spec.command),
             "working_directory": record.spec.working_directory,
             "created_by": record.spec.metadata.get("created_by") or "unknown",
             "progress": None,
             "logs": logs,
             "log_error": log_error,
+            "console_incomplete": record.console_incomplete,
             "detail_error": detail_error,
             "explanation": explanation,
             "failure_reason": record.failure_reason,

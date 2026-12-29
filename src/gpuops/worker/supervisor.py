@@ -282,22 +282,11 @@ class DurableJobSupervisor:
             raise InvalidReceipt("job launch token does not match supervisor result")
 
         paths = self._paths(run_id)
-        intent = records.read_optional_json(paths.intent)
         receipt = self.reconcile(run_id)
         if receipt is None:
             if result is not None:
                 raise InvalidReceipt("completed run has no matching supervisor receipt")
-            if intent is None:
-                completed = self._confirm_no_launch_artifacts(paths)
-                if completed:
-                    self.release_log_reservation(run_id)
-                return completed
-            if (
-                expected_launch_token is not None
-                and intent.get("launch_token") != expected_launch_token
-            ):
-                raise InvalidReceipt("job launch token does not match supervisor intent")
-            return False
+            return self._cancel_before_receipt(paths, expected_launch_token)
         if expected_launch_token is not None and receipt.launch_token != expected_launch_token:
             raise InvalidReceipt("job launch token does not match supervisor receipt")
         if result is not None and result.launch_token != receipt.launch_token:
@@ -457,9 +446,10 @@ class DurableJobSupervisor:
             del self._owned_supervisor_processes[run_id]
         return run_id not in self._owned_supervisor_processes
 
-    @staticmethod
-    def _confirm_no_launch_artifacts(paths: SupervisorPaths) -> bool:
-        """Prove no launch owns the run lock before completing cancellation."""
+    def _cancel_before_receipt(
+        self, paths: SupervisorPaths, expected_launch_token: str | None
+    ) -> bool:
+        """Discard an abandoned intent only when the job has no recorded launch."""
 
         lock_fd = os.open(paths.lock, os.O_RDWR | os.O_CREAT, 0o600)
         os.fchmod(lock_fd, 0o600)
@@ -468,11 +458,23 @@ class DurableJobSupervisor:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
-            return (
-                records.read_optional_json(paths.intent) is None
-                and records.read_optional_json(paths.receipt) is None
-                and records.read_optional_json(paths.result) is None
-            )
+            # The supervisor inherits this lock and must publish its first
+            # receipt before it can start the experiment.
+            if paths.receipt.exists() or paths.result.exists():
+                return False
+            intent = records.read_optional_json(paths.intent)
+            if expected_launch_token is not None:
+                if intent and intent.get("launch_token") != expected_launch_token:
+                    raise InvalidReceipt("job launch token does not match supervisor intent")
+                return False
+            if intent is None:
+                self.release_log_reservation(paths.directory.name)
+            else:
+                token = intent.get("launch_token")
+                if not token or intent.get("run_id") != paths.directory.name:
+                    raise InvalidReceipt("invalid supervisor launch intent")
+                self._discard_unstarted_launch(paths, token)
+            return True
         finally:
             with suppress(OSError):
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

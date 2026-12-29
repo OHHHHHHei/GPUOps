@@ -4,8 +4,9 @@ See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
 ## Follow-up receipts (under review in #25)
 
-Use `followup show --receipt-only` to check delivery without claiming
-an event. Damaged records get a short error that omits their contents.
+Use `followup show --receipt-only` to check receipt status without claiming
+an event. When `followup show` or `followup list` encounters a damaged
+record, the error message omits the record's contents.
 Install the matching CLI and Skill together. The Worker protocol is unchanged.
 
 ## 0.7.4 — Development build

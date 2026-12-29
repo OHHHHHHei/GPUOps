@@ -63,7 +63,9 @@ A different explicit action is a conflict. Check `existing_followup_ids`
 before relying on overlapping registrations. Only an ACK confirms receipt.
 
 Use a document for a named group, per-job delivery, email, extra context
-or an explicit destination.
+or an explicit destination. Use a flat JSON object of string keys and
+string values for `context`. Put instructions in `action`. For a simple
+request the registration shortcuts accept `--action TEXT` directly.
 
 ```sh
 gpuops followup register examples/followup.example.json --json
@@ -175,6 +177,30 @@ appears once. Use `--offset` with `next_offset` for the next page. Use
 `show ID` for the action and outcomes. Reserve `list --full` for exporting
 history outside the model context. Check `first_receipt` even on a short ACK.
 An earlier summary may be abbreviated with `summary_truncated: true`.
+
+### Check a missing receipt
+
+Run `gpuops followup show GROUP_ID --receipt-only --json` to check event
+counts before delivery. A preallocated ID can still be `pending` with no
+event file. Once the event exists, use
+`gpuops followup show EVENT_ID --receipt-only --json` to see whether the
+original chat acknowledged it. `queued` indicates transport acceptance.
+`received` and `completed` indicate a recorded receipt.
+
+Read the complete JSON and exit code of a registration or ACK before
+filtering it. A pipeline can hide a failure or truncate a successful
+first receipt. Checking status never claims an event. If the ACK reply was
+lost, use the event state to decide how to recover.
+
+| State | In the original chat |
+|---|---|
+| `sending`, `queued`, `delivery_unknown` | If the message arrived, retry its ACK. Require `ok` and `first_receipt` before starting work. |
+| `received` | Check the turn's own history against the event ID and receipt time. Only resume an interrupted analysis when you can confirm this turn claimed it and no other handler is active. Otherwise stop. |
+| `completed` | Read the saved summary and reuse it. |
+
+Use `gpuops followup show EVENT_ID --json` to recover the registered task,
+its limits and results or an existing summary. For `per_job`, handle only
+the triggering member. A second ACK cannot recover the first receipt.
 
 ### Check whether jobs already have a follow-up
 

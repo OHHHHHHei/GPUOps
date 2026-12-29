@@ -48,6 +48,91 @@ def job(run_id, status):
     )
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "hint"),
+    [
+        ("context", "compare", "string keys and string values"),
+        ("context", {"private-label": ["secret"]}, "string keys and string values"),
+        ("context", {"x": {"y": 1}}, "string keys and string values"),
+        ("target", {"private-label": "secret"}, "harness, session_id and workspace"),
+    ],
+)
+def test_invalid_registration_options_hide_fields(client, tmp_path, field, value, hint):
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps(
+            {
+                "jobs": [{"run_id": "a", "server_id": "gpu01"}],
+                "action": "Compare.",
+                field: value,
+            }
+        )
+    )
+    failure = client("register", str(request), code=1)
+    assert not failure["ok"] and failure["error_code"] == "invalid_state"
+    assert field in failure["error"] and hint in failure["error"]
+    assert "private-label" not in failure["error"] and "secret" not in failure["error"]
+    assert client("list")["total"] == 0
+    fixed = client("register", "--run-id", "a", "--server", "gpu01", "--action", "Compare.")
+    assert fixed["job_count"] == 1 and client("list")["total"] == 1
+
+
+def test_receipt_lookup_before_delivery_and_on_invalid_data_keeps_private_fields_out(
+    client, tmp_path
+):
+    event_id = "00000000-0000-4000-8000-000000000002"
+    views = [[], ["--receipt-only"], ["--context-only"], ["--full"]]
+    for flags in views:
+        missing = client("show", event_id, *flags, code=1)
+        assert missing["error_code"] == "io_error" and "group" in missing["error"]
+        assert str(tmp_path) not in missing["error"]
+    records = tmp_path / ".local/state/gpuops/followups/records"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / f"{event_id}.json").write_text('{"context":{"private-label":["secret"]}}')
+    for flags in views:
+        invalid = client("show", event_id, *flags, code=1)
+        assert invalid["error_code"] == "invalid_state" and "private-label" not in invalid["error"]
+    for flag in ("--context-only", "--full"):
+        assert client("show", event_id, "--receipt-only", flag, code=2)["ok"] is False
+
+
+def test_group_show_marks_unreadable_event_without_leaking_its_contents(client, tmp_path):
+    group = client("register", "--run-id", "a", "--server", "gpu01")
+    event_id = group["events"][0]["id"]
+    record = tmp_path / ".local/state/gpuops/followups/records" / f"{event_id}.json"
+    record.write_text('{"context":{"private-label":["secret-value"]}}')
+    error = client("show", event_id, code=1)["error"]
+    for flags in ([], ["--full"], ["--receipt-only"], ["--context-only"]):
+        result = client("show", group["id"], *flags)
+        text = json.dumps(result)
+        assert "private-label" not in text and "secret-value" not in text
+        if flags == ["--receipt-only"]:
+            assert result["has_errors"] and result["event_counts"] == {"invalid": 1}
+        elif flags != ["--context-only"]:
+            (event,) = result["events"]
+            assert event["id"] == event_id and event["status"] == "invalid"
+            assert event["error"] == error
+    listing = client("list", "--full")
+    assert listing["invalid_records"] == [{"path": str(record), "error": error}]
+    assert listing["groups"][0]["events"][0]["error"] == error
+
+
+def test_message_can_be_acknowledged_before_the_sender_records_delivery(client, tmp_path):
+    event = Followup(
+        run_id="a",
+        server_id="gpu01",
+        ssh_host="host",
+        thread_id="00000000-0000-4000-8000-000000000001",
+        workspace=str(tmp_path),
+        action="Compare.",
+        status="sending",
+    )
+    FollowupStore(tmp_path / ".local/state/gpuops/followups/records").save(event)
+    assert client("show", event.id, "--receipt-only")["status"] == "sending"
+    assert client("acknowledge", event.id)["first_receipt"] is True
+    assert client("acknowledge", event.id)["first_receipt"] is False
+
+
 @pytest.mark.parametrize("mode", ["all_terminal", "per_job"])
 def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
     client, tmp_path, mode
@@ -78,7 +163,22 @@ def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
     )
     event.message = completion_message(event)
     FollowupStore(tmp_path / ".local/state/gpuops/followups/records").save(event)
+    # A read must never claim the first receipt or replay an analysis action.
+    before = client("show", event.id, "--receipt-only")
+    assert before == {
+        "ok": True,
+        "id": event.id,
+        "status": "queued",
+        "received_at": None,
+        "needs_user": False,
+    }
     first = client("acknowledge", event.id)
+    assert first["first_receipt"] is True
+    assert b'"first_receipt":true' in json.dumps(first, separators=(",", ":")).encode()[:300]
+    received = client("show", event.id, "--receipt-only")
+    assert received["status"] == "received" and received["received_at"]
+    assert len(json.dumps(received)) < 200
+    assert client("acknowledge", event.id)["first_receipt"] is False
     assert first["action"] == event.action
     assert "long context" not in json.dumps(first) and "long context" not in event.message
     assert first["outcomes"][0] == rows[-1]
@@ -89,8 +189,10 @@ def test_receipt_keeps_trigger_and_exceptions_without_replaying_a_large_group(
         assert first["outcomes"][1:] == rows[-3:-1]
     else:
         assert len(first["outcomes"]) == 1 and "omitted_outcomes" not in first
-    assert client("show", event.id)["outcomes"] == rows
-    assert client("show", event.id)["context"] == event.context
+    recovered = client("show", event.id)
+    assert recovered["status"] == "received" and "first_receipt" not in recovered
+    assert recovered["action"] == event.action and recovered["context"] == event.context
+    assert recovered["outcomes"] == rows
 
 
 def test_cross_server_group_through_external_adapter_and_post_analysis_email(
@@ -130,6 +232,9 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     )
     registered = client("register", str(request))
     assert client("register", str(request))["id"] == registered["id"]
+    pending = client("show", registered["id"], "--receipt-only")
+    assert pending["job_count"] == 3 and pending["event_counts"] == {"pending": 1}
+    assert not {"members", "events", "thread_id", "context", "action"} & pending.keys()
     event_id = registered["events"][0]["id"]
     remaining = {
         "a": iter([JobStatus.SUCCEEDED]),
@@ -157,6 +262,7 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     assert not list(tmp_path.glob("*.accepted.json"))
     client("check")
     assert client("show", event_id)["status"] == "delivery_unknown"
+    assert client("show", event_id, "--receipt-only")["has_errors"]
     client("check")
     queued = client("show", event_id)
     assert queued["status"] == "queued" and queued["received_at"] is None
@@ -199,6 +305,12 @@ print(json.dumps({"api_version": "gpuops.delivery/v1", "event_id": event["event_
     client("check")
     failed_mail = client("show", event_id)
     assert failed_mail["status"] == "completed" and failed_mail["email_error"] == "SMTP offline"
+    assert failed_mail["summary"] == "A succeeded; B failed; C cancelled."
+    brief = client("show", event_id, "--receipt-only")
+    assert brief["status"] == "completed" and brief["has_errors"]
+    assert not {"summary", "email_error", "first_receipt"} & brief.keys()
+    complete = client("show", registered["id"], "--receipt-only")
+    assert complete["event_counts"] == {"completed": 1} and complete["has_errors"]
     client("check")
     assert email.call_count == 1  # still inside the retry delay
     retry_at = utc_now() + timedelta(minutes=2)

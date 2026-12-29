@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import (
+    Field,
+    ValidationError,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 
 from gpuops.antigravity_delivery import AntigravityAgentAPI
 from gpuops.followup_delivery import ORCA_CHAT, adapter_session_id
@@ -38,6 +45,21 @@ class FollowupRequest(StrictModel):
     context: dict[str, str] = Field(default_factory=dict)
     resume: bool = True
     notify: Literal["none", "terminal", "analysis_complete"] = "none"
+
+    @field_validator("context", "target", mode="wrap")
+    @classmethod
+    def validate_options(
+        cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> dict[str, str] | FollowupTarget:
+        try:
+            return handler(value)
+        except ValidationError:
+            # Nested validation locations can contain private, user-supplied keys.
+            if info.field_name == "target":
+                raise ValueError(
+                    "use only harness, session_id and workspace with string or null values"
+                ) from None
+            raise ValueError("use an object with string keys and string values") from None
 
     @model_validator(mode="after")
     def require_followup_action(self) -> FollowupRequest:

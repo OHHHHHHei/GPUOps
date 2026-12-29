@@ -1,7 +1,13 @@
 # Changelog
 
-Changes are recorded here by release. See [release validation](docs/VALIDATION.md)
-for tested behavior and limits.
+See [release validation](docs/VALIDATION.md) for tested behavior and limits.
+
+## Follow-up receipts (under review in #25)
+
+Use `followup show --receipt-only` to check receipt status without claiming
+an event. When `followup show` or `followup list` encounters a damaged
+record, the error message omits the record's contents.
+Install the matching CLI and Skill together. The Worker protocol is unchanged.
 
 ## Job observation (under review in #24)
 

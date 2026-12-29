@@ -24,6 +24,9 @@ from gpuops.local_index import invalidate_idle_index
 from gpuops.models import JobRecord, StrictModel, utc_now
 from gpuops.watch import job_outcome
 
+# Validation errors may quote private values from a damaged record.
+UNREADABLE_FOLLOWUP = "Could not read the saved follow-up. Check the local record."
+
 
 class Followup(StrictModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
@@ -109,8 +112,8 @@ class FollowupStore:
         for path in sorted(self.directory.glob("*.json")):
             try:
                 followups.append(Followup.model_validate_json(path.read_bytes()))
-            except (OSError, ValueError) as error:
-                invalid.append({"path": str(path), "error": str(error)})
+            except (OSError, ValueError):
+                invalid.append({"path": str(path), "error": UNREADABLE_FOLLOWUP})
         return followups, invalid
 
     def list(self) -> list[Followup]:

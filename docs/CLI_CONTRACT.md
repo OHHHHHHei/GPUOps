@@ -389,6 +389,21 @@ returns `first_receipt`: true only when this call first marks the event received
 false for an already received/completed event. A delivered duplicate must stop
 when this flag is false. The flag is not persisted in the event schema.
 
+Use `followup show ID --receipt-only --json` for a read-only check. An event
+returns `id`, `status`, `received_at` (nullable) and `needs_user`. A group
+returns `id`, `status`, `job_count`, `event_counts` and `needs_user` across
+its events. Either view can include `has_errors: true`. Inspect the regular
+view for details. The receipt view omits actions, session IDs, context,
+outcomes, summaries, and `first_receipt`. It cannot claim an event or
+authorize analysis. Use only one of `--receipt-only`, `--context-only`
+and `--full`. For a missing or unreadable record, all four `show` views
+return a short error without paths or nested field names. A readable group
+still reports its other events. A damaged event appears as `invalid` with
+its ID and a short error in ordinary and full views. The receipt view counts
+it as invalid and the context view reads only the group. If the event has
+yet to be created, check its group ID. For an interrupted ACK, follow
+the [receipt recovery steps](FOLLOWUPS.md#check-a-missing-receipt).
+
 `list` pages the newest groups and ungrouped events together. `total` counts
 each group once. `groups[]` summarizes member and event counts. `followups[]`
 covers events without a readable parent. `event_counts` covers all events

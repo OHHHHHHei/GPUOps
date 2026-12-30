@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from gpuops.compute import PREFIX as COMPUTE_PREFIX
-from gpuops.compute import job_compute
+from gpuops.compute import job_compute, restore_peaks
 from gpuops.file_io import atomic_write_bytes
 from gpuops.models import JobRecord, JobStatus
 from gpuops.progress import PREFIX, job_progress
@@ -86,15 +86,18 @@ def save_reports(
     except FileNotFoundError:
         return
     data = reports(job, content, names, truncated, job.finished_at, gpu_models)
-    if data:
-        data["started_at"] = job.launch.started_at.isoformat()
-        atomic_write_bytes(
-            runs / job.run_id / "metrics.json",
-            json.dumps(data, separators=(",", ":"), allow_nan=False).encode(),
-        )
+    if not data:
+        data["report_status"] = "none"
+    data["started_at"] = job.launch.started_at.isoformat()
+    atomic_write_bytes(
+        runs / job.run_id / "metrics.json",
+        json.dumps(data, separators=(",", ":"), allow_nan=False).encode(),
+    )
 
 
-def saved_reports(job: JobRecord, runs: Path) -> dict[str, Any] | None:
+def saved_reports(
+    job: JobRecord, runs: Path, gpu_models: Callable[[], dict[str, str]]
+) -> dict[str, Any] | None:
     if not job.status.terminal or not job.launch:
         return None
     try:
@@ -104,13 +107,16 @@ def saved_reports(job: JobRecord, runs: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict) or data.get("started_at") != job.launch.started_at.isoformat():
         return None
     result = {k: data[k] for k in ("progress", "compute") if isinstance(data.get(k), dict)}
-    if data.get("report_status") == "partial":
-        result["report_status"] = "partial"
+    compute = result.get("compute", {})
+    if job.allocation and compute.get("issue") == "gpu_unknown":
+        restore_peaks(compute, list(job.allocation.gpu_uuids.values()), gpu_models())
+    if data.get("report_status") in ("partial", "none"):
+        result["report_status"] = data["report_status"]
     return result or None
 
 
 def batch_metrics(
-    job: JobRecord, runs: Path, now: datetime, live: Callable[[JobRecord], dict[str, Any]]
+    job: JobRecord, runs: Path, now: datetime, report: dict[str, Any]
 ) -> dict[str, Any]:
     """A batch must not rescan every old training log when summaries are absent."""
     if not job.launch or not job.allocation:
@@ -122,8 +128,5 @@ def batch_metrics(
     }
     if peaks := memory_peaks(runs, job, end):
         result["memory_peaks"] = peaks
-    if job.status.terminal:
-        result.update(saved_reports(job, runs) or {"report_status": "not_saved"})
-    else:
-        result.update(live(job))
+    result.update(report)
     return result

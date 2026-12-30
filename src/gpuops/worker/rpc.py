@@ -614,11 +614,15 @@ class WorkerRpc:
         except ValueError as error:
             raise InvalidParams(str(error)) from error
 
-    def _reports(self, record: JobRecord) -> tuple[dict[str, Any], bytes]:
+    def _reports(self, record: JobRecord, *, batch: bool = False) -> tuple[dict[str, Any], bytes]:
         """Prefer a durable summary. Failed jobs also need a raw traceback."""
         if not record.launch:
             return {}, b""
-        saved = saved_reports(record, self.runs_directory)
+        probe = self.resource_probe
+        models = probe.gpu_models if isinstance(probe, CachedGpuProbe) else dict
+        saved = saved_reports(record, self.runs_directory, models)
+        if batch and record.status.terminal:
+            return saved or {"report_status": "not_saved"}, b""
         if saved and record.status != JobStatus.FAILED:
             return saved, b""
         limit = RETAINED_BYTES if record.status.terminal else PROGRESS_TAIL_BYTES
@@ -630,8 +634,9 @@ class WorkerRpc:
             return saved or {"report_status": "unavailable"}, b""
         if saved:
             return saved, tail
-        probe = self.resource_probe
-        models = probe.gpu_models if isinstance(probe, CachedGpuProbe) else dict
+        # Some earlier rotations may have been cleaned up before a fallback read.
+        if record.status.terminal and "console.log.1" in names:
+            truncated = True
         return reports(
             record, tail, names, truncated, record.finished_at or self.clock(), models
         ), tail
@@ -678,8 +683,9 @@ class WorkerRpc:
         if metrics:
             now = self.clock()
             for record in records:
+                report, _ = self._reports(record, batch=True)
                 observations.setdefault(record.run_id, {})["metrics"] = batch_metrics(
-                    record, self.runs_directory, now, lambda job: self._reports(job)[0]
+                    record, self.runs_directory, now, report
                 )
         return {
             "server_id": self.server_id,

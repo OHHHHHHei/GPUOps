@@ -352,6 +352,24 @@ def test_diagnostics_are_actionable_and_do_not_quote_rejected_records(host):
     assert host.compute(line())["issue_detail"] == "unknown_model"
 
 
+@pytest.mark.parametrize("stamp_digits,elapsed_digits", [(6, 3), (1, 1), (0, 0)])
+def test_adjacent_rounded_counters_keep_each_segment_once(host, stamp_digits, elapsed_digits):
+    start = NOW.timestamp() - 1000
+    rows = []
+    for i in range(20):
+        end = start + (i + 1) * 12.3756
+        report = line(
+            timestamp=round(end, stamp_digits),
+            elapsed_seconds=round(12.3756, elapsed_digits),
+            flops=2e13,
+        )
+        rows.extend((report, report))
+    shown = host.compute(*rows)
+    assert "possibly_incomplete" not in shown
+    (phase,) = shown["phases"]
+    assert phase["segments"] == 20 and phase["flops"] == 4e14
+
+
 def test_overlapping_counter_resets_cannot_be_added(host):
     earlier = line(ago=100, elapsed_seconds=400, flops=1e16)
     conflicting = line(elapsed_seconds=300, flops=8e15)
@@ -378,7 +396,8 @@ def test_terminal_snapshot_survives_rotation_cleanup_and_loss_of_device_cache(ho
     query = {"run_id": "run", "explain": True}
     direct = rpc.show(query)["explanation"]["details"]["compute"]
     assert [r["phase"] for r in direct["phases"]] == ["training", "eval"]
-    assert "possibly_incomplete" not in direct
+    # A raw fallback cannot tell whether cleanup has already removed console.log.2.
+    assert direct.pop("possibly_incomplete")
     # Exercise the runtime hook with no sampler, real notifications or GPU access.
     runtime = build_worker_runtime(server_id="gpu01", state_directory=host.root)
     runtime.sampler_factory = runtime.notifier_factory = None
@@ -402,6 +421,43 @@ def test_terminal_snapshot_survives_rotation_cleanup_and_loss_of_device_cache(ho
     (run_dir / "metrics.json").write_text("{")
     fallback = rpc.watch({"run_ids": ["run"], "metrics": True})
     assert fallback["observations"]["run"]["metrics"]["report_status"] == "not_saved"
+
+
+def test_missing_model_at_exit_can_recover_by_uuid_without_logs(host, monkeypatch):
+    from gpuops.worker.metrics import save_reports
+
+    rpc = host.rpc
+    host.details(line(), line(phase="eval", elapsed_seconds=20, flops=2e14))
+    job = rpc.queue.transition("run", JobStatus.SUCCEEDED, now=NOW, exit_code=0)
+    (rpc.runs_directory / "run").mkdir(parents=True)
+    save_reports(job, rpc.runs_directory, rpc.logs_directory, dict)
+    monkeypatch.setattr(rpc, "_read_console", None)
+    query = {"run_id": "run", "explain": True}
+    host.sample({"GPU-1": RTX_3090})
+    assert rpc.show(query)["explanation"]["details"]["compute"]["issue"] == "gpu_unknown"
+    host.sample({"GPU-0": RTX_3090})
+    summary = rpc.show(query)["explanation"]["details"]["compute"]
+    assert "issue" not in summary and summary["mfu_percent"] == pytest.approx(14.08)
+    assert summary["phases"][0]["mfu_percent"] == 50
+    batch = rpc.watch({"run_ids": ["run"], "metrics": True})
+    assert batch["observations"]["run"]["metrics"]["compute"] == summary
+
+
+def test_completed_without_reports_is_distinct_from_no_saved_summary(host, monkeypatch):
+    from gpuops.worker.metrics import save_reports
+
+    rpc = host.rpc
+    host.details("ordinary training logs")
+    job = rpc.queue.transition("run", JobStatus.SUCCEEDED, now=NOW, exit_code=0)
+    (rpc.runs_directory / "run").mkdir(parents=True)
+    save_reports(job, rpc.runs_directory, rpc.logs_directory, dict)
+    monkeypatch.setattr(rpc, "_read_console", None)
+    batch = rpc.watch({"run_ids": ["run"], "metrics": True})
+    assert batch["observations"]["run"]["metrics"]["report_status"] == "none"
+    assert (
+        rpc.show({"run_id": "run", "explain": True})["explanation"]["details"]["report_status"]
+        == "none"
+    )
 
 
 def test_rotation_and_console_gaps_warn_about_an_incomplete_phase_history(host):

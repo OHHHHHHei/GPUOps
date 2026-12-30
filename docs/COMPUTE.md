@@ -116,9 +116,12 @@ echoing raw log content.
 Read `compute.phases[]` to compare repeated training or evaluation intervals.
 For each phase and precision, GPUOps estimates the start as
 `timestamp - elapsed_seconds`. An interval starting at or after the previous
-report ends starts a new segment. Otherwise a growing counter replaces the
-previous reading. Conflicting or out-of-order counters make the totals
-uncertain. A phase row sums only disjoint segments and divides total work by
+report ends starts a new segment. To allow for rounded clocks, the boundary
+tolerates up to one second of overlap, capped at half the shorter interval.
+Otherwise a growing counter replaces the previous reading. A wall-clock jump
+can look like a reset, so emit unrounded timestamps and use a stable clock.
+Conflicting or out-of-order counters make the totals
+uncertain. A phase row sums accepted segments and divides total work by
 total reported time. For three separate training passes of 10 TFLOPs each,
 the row has `segments: 3` and `flops: 3e13`. Different phases can overlap.
 Do not add their durations or MFUs, or add the latest interval again.
@@ -137,9 +140,14 @@ that misses a phase entirely leaves no evidence of that phase.
 - `job` prefers that summary and can reconstruct a missing one from retained
   output. `batch ID --metrics --json` returns phase rows in
   `jobs[].metrics.compute.phases` without rescanning completed runs.
-  `report_status: not_saved` means no saved evidence is available for that row.
-  Use `job` for an individual older run. `partial` or `unavailable` indicates
-  limited log evidence when no compute data can be shown.
+  `report_status: none` confirms that a scan found no usable reports.
+  `not_saved` means the summary is missing. Use `job` for an individual older
+  run. A reconstruction spanning rotated logs is flagged as possibly
+  incomplete. Previously deleted files can be impossible to detect.
+  `partial` or `unavailable` gives the reason for limited log evidence.
+- Compact job and batch output includes up to 32 phase rows per run, ordered
+  by first appearance. If `omitted_phases` is present, use `--full` to include
+  the earlier rows. The stored summary retains every phase.
 - Ordinary batch queries, waits and recaps skip these reports. Use
   `logs RUN_ID --full --json` to inspect the original console tail.
 
@@ -155,7 +163,9 @@ pages 44-45. They are dense rates at the published boost clock. The FP16 and BF1
 values are the FP32-accumulate rows. The whitepaper also lists 142 for FP16 with
 FP16 accumulate and doubled rates for sparse matrices, which are not used here.
 
-The model comes from the allocated card's UUID in the latest GPU sample. Other
+GPUOps looks up the allocated UUIDs in the device cache when saving. If models
+were missing at exit, a later query can recover MFU from the saved throughput
+when the same UUIDs reappear. No additional GPU probe is needed. Other
 models have no MFU until their documented values are added to `PEAK_TFLOPS` in
 `src/gpuops/compute.py`. GPUOps does not guess from similar names.
 

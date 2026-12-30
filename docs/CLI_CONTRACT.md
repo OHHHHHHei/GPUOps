@@ -78,7 +78,9 @@ external delivery envelope and Worker protocols retain their fields.
   Set `--tail-bytes` to change the return limit in either mode.
 - `schema job --json` returns the local manifest schema under `schema`.
   For invalid manifests, use `validation_errors[].loc`, `type`, `msg` and,
-  when supplied, `allowed`. Map locations can stop at the parent field.
+  when supplied, `allowed`. Unknown fields are reported at their parent
+  with the supported field names. Custom map keys and input values stay private.
+  Use positive seconds or strings such as `4h` for `schedule.expected_duration`.
   A valid manifest without a workload label gets the nonblocking
   `warnings: ["workload_unset"]` in `validate --json`.
 
@@ -571,8 +573,11 @@ create local plans. Use `batch list` to recover a lost ID.
   Other fields depend on evidence. Check `memory_peaks`, `progress` and
   `compute.phases`. Use `--full` to also see the latest compute interval.
   Active runs use a bounded log tail. Terminal runs use saved summaries only.
-  `report_status: not_saved` can mean an older run, no reports or a pending or
-  failed summary write. Try `job RUN_ID --json` to inspect retained logs.
+  Compact job and batch JSON keep the last 32 phase rows per job. If
+  `omitted_phases` is positive, use `--full` to read every phase.
+  `report_status: none` indicates a completed scan with no usable reports.
+  `not_saved` can mean an older run or a pending or failed summary write.
+  Try `job RUN_ID --json` to inspect retained logs in that case.
   `partial` and `unavailable` signal incomplete or missing evidence.
 - `batch resume ID` uses the saved plan even if input files have changed.
   It returns accepted receipts from the journal, queries pending entries at

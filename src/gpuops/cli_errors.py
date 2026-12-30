@@ -6,11 +6,27 @@ import shlex
 import sys
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from gpuops.cli_output import print_json
 from gpuops.control import HostSelectionError, SubmissionConflict
-from gpuops.models import JOB_EMAIL_POLICY_KEY, UnsupportedSubmissionOptions
+from gpuops.models import (
+    JOB_EMAIL_POLICY_KEY,
+    JobSpec,
+    OutputDiskRequest,
+    ResourceRequest,
+    RuntimeSpec,
+    ScheduleSpec,
+    UnsupportedSubmissionOptions,
+)
+
+_MANIFEST_SECTIONS: dict[tuple[str | int, ...], type[BaseModel]] = {
+    (): JobSpec,
+    ("resources",): ResourceRequest,
+    ("resources", "output_disk"): OutputDiskRequest,
+    ("runtime",): RuntimeSpec,
+    ("schedule",): ScheduleSpec,
+}
 
 
 class CommandError(ValueError):
@@ -57,10 +73,17 @@ def error_payload(
             code = "operation_failed"
     payload: dict[str, Any] = {"ok": False, "error_code": code}
     if isinstance(error, ValidationError):
-        issues = error.errors(include_input=False, include_url=False, include_context=False)
+        issues: list[dict[str, Any]] = [
+            dict(item)
+            for item in error.errors(include_input=False, include_url=False, include_context=False)
+        ]
         if code == "invalid_manifest":
             for issue in issues:
                 issue["loc"] = _manifest_location(issue["loc"], issue["type"])
+                if issue["type"] == "extra_forbidden":
+                    section = _MANIFEST_SECTIONS.get(issue["loc"])
+                    if section:
+                        issue["allowed"] = list(section.model_fields)
             payload["validation_errors"] = issues
         details = [
             f"{'.'.join(map(str, issue['loc'])) or 'input'}: {issue['msg']}" for issue in issues

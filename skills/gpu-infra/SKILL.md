@@ -125,8 +125,9 @@ does not separate writes to the same absolute path.
   Repeating `submit` adds runs even with the same batch name.
 - For comparisons use `batch ID --metrics --json` once. Check `jobs[].metrics`
   for job GPU hours, peaks, progress and `compute.phases`. Compare matching
-  phases and precisions. Flag `possibly_incomplete`. For `not_saved`, try
-  `job` on that run. Missing evidence never counts as zero.
+  phases and precisions. Flag `possibly_incomplete`. For `omitted_phases`,
+  use `--full`. For `report_status: not_saved`, try `job` on that run.
+  `none` needs no retry. Missing evidence never counts as zero.
 
 `recap --since 7d --project NAME --json` includes jobs without follow-ups.
 Adjust the window to cover the last activity. Investigate [possible

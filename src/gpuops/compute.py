@@ -111,8 +111,10 @@ class _Phase:
         previous = self.last
         if record == previous:
             return True
-        if record.timestamp - record.elapsed_seconds >= previous.timestamp:
-            # Only combine disjoint measurements of the same phase and precision.
+        # Emitters sometimes round both clocks. Allow a rounding gap at a handoff,
+        # but never accept another copy spanning most of either interval.
+        slack = min(1.0, previous.elapsed_seconds / 2, record.elapsed_seconds / 2)
+        if record.timestamp - record.elapsed_seconds >= previous.timestamp - slack:
             if not math.isfinite(self.prior_flops + previous.flops + record.flops):
                 return False
             self.prior_flops += previous.flops
@@ -228,17 +230,35 @@ def _rates(
     }
     if len(models) != gpu_count:
         return {**result, "issue": "gpu_unknown"}
+    return {**result, **_peak(rate, precision, models)}
+
+
+def _peak(rate: float, precision: str, models: list[str]) -> dict[str, Any]:
     cards = [PEAK_TFLOPS.get(model.removeprefix("NVIDIA "), {}) for model in models]
     if not all(precision in card for card in cards):
         reason = "unknown_model" if not all(cards) else "unknown_precision"
-        return {**result, "issue": "peak_unknown", "issue_detail": reason}
+        return {"issue": "peak_unknown", "issue_detail": reason}
     # Idle allocated cards count too. Sharing permission never scales the denominator.
     peak = sum(card[precision] for card in cards)
-    result["peak_tflops"] = _rounded(peak)
+    result: dict[str, Any] = {"peak_tflops": _rounded(peak)}
     result["mfu_percent"] = _rounded(rate / peak * 100)
     if rate > peak:
         result["issue"] = "above_peak"
     return result
+
+
+def restore_peaks(
+    compute: dict[str, Any], gpu_uuids: Sequence[str], gpu_models: Mapping[str, str]
+) -> None:
+    """Complete a saved report when the original devices are visible again."""
+    models = [gpu_models[uuid] for uuid in gpu_uuids if gpu_models.get(uuid)]
+    if len(models) != compute.get("gpu_count"):
+        return
+    compute["gpu_models"] = sorted(set(models))
+    for row in (compute, *compute.get("phases", [])):
+        if row.get("issue") == "gpu_unknown":
+            row.pop("issue")
+            row.update(_peak(row["tflops_per_second"], row["precision"], models))
 
 
 def _rounded(value: float) -> float:

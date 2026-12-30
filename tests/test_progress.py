@@ -320,6 +320,22 @@ def test_failure_requires_strong_evidence_and_prefers_launch_error(rpc):
     plain = b"RuntimeError: CUDA out of memory"
     tail = b"Traceback (most recent call last):\n" + plain
     assert failure_hint(record, plain).category == "unknown"
+    final_compute = "GPUOPS_COMPUTE " + json.dumps(
+        {
+            "phase": "training",
+            "flops": 1e13,
+            "precision": "bf16",
+            "elapsed_seconds": 3000,
+            "timestamp": NOW.timestamp(),
+        }
+    )
+    flush = tail + f"\n{line(1)}\n{final_compute}\n".encode()
+    assert failure_hint(record, flush).category == "cuda_out_of_memory"
+    recovered = flush + f"{line(2)}\n{line(3)}\n".encode()
+    assert failure_hint(record, recovered).category == "unknown"
+    assert failure_hint(record.model_copy(update={"exit_code": -15}), flush).category == "unknown"
+    later = b"Traceback (most recent call last):\nOSError: [Errno 28] full\n"
+    assert failure_hint(record, recovered + later + line(4).encode()).category == "disk_full"
     for fields in ({"exit_code": 137}, {"console_incomplete": True}):
         assert failure_hint(record.model_copy(update=fields), tail).category == "unknown"
     launch = record.model_copy(update={"launch_error": "FileNotFoundError: [Errno 2] secret"})

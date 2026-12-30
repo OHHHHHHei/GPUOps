@@ -169,6 +169,30 @@ def test_log_budget_and_explicit_range(monkeypatch, capsys, flags, size):
     assert ("source" in result) == ("--full" in flags)
 
 
+def test_compact_phase_comparison_limits_large_lists_without_mutating_full_reports():
+    phases = [{"phase": str(i), "flops": i} for i in range(300)]
+    report = {"phases": phases, "gpu_count": 1}
+    job = {
+        "job": fixture_job().model_dump(mode="json"),
+        "explanation": {"details": {"compute": report}},
+    }
+    batch = {"jobs": [{"run_id": "demo", "metrics": {"compute": report}}]}
+    one = control_view(Namespace(command="job"), job)["explanation"]["details"]["compute"]
+    many = control_view(Namespace(command="batch"), batch)["jobs"][0]["metrics"]["compute"]
+    for result in (one, many):
+        assert result["omitted_phases"] == 268
+        assert result["phases"] == phases[-32:]
+    assert (
+        len(
+            control_view(Namespace(command="batch", full=True), batch)["jobs"][0]["metrics"][
+                "compute"
+            ]["phases"]
+        )
+        == 300
+    )
+    assert "omitted_phases" not in report
+
+
 def test_validation_errors_keep_field_paths_without_echoing_inputs(tmp_path, capsys):
     spec = fixture_job().spec.model_dump(mode="json")
     path = tmp_path / "job.json"
@@ -185,6 +209,12 @@ def test_validation_errors_keep_field_paths_without_echoing_inputs(tmp_path, cap
     result = json.loads(raw)
     assert "sensitive" not in raw
     assert "resources.gpus.1" in result["error"]
+    allowed = {
+        tuple(e["loc"]): e["allowed"]
+        for e in result["validation_errors"]
+        if e["type"] == "extra_forbidden"
+    }
+    assert "metadata" in allowed[()] and "gpu_count" in allowed["resources",]
     assert {(tuple(e["loc"]), e["type"]) for e in result["validation_errors"]} == {
         ((), "extra_forbidden"),
         (("resources",), "extra_forbidden"),

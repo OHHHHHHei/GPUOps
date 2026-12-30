@@ -14,6 +14,7 @@ from pydantic import (
     Field,
     PlainSerializer,
     SerializerFunctionWrapHandler,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
@@ -26,7 +27,7 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-_DURATION_RE = re.compile(r"^(?P<value>[0-9]+(?:\.[0-9]+)?)(?P<unit>s|m|h|d)$")
+_DURATION_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([sSmMhHdD])")
 
 
 def parse_duration(value: Any) -> timedelta:
@@ -35,11 +36,11 @@ def parse_duration(value: Any) -> timedelta:
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         duration = timedelta(seconds=float(value))
     elif isinstance(value, str):
-        match = _DURATION_RE.fullmatch(value.strip().lower())
+        match = _DURATION_RE.fullmatch(value.strip())
         if not match:
             raise ValueError("duration must use a suffix such as 30m, 4h, or 2d")
-        number = float(match.group("value"))
-        multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group("unit")]
+        number = float(match[1])
+        multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2].lower()]
         duration = timedelta(seconds=number * multiplier)
     else:
         raise ValueError("duration must be seconds, a timedelta, or a suffixed string")
@@ -51,6 +52,19 @@ def parse_duration(value: Any) -> timedelta:
 Duration = Annotated[
     timedelta,
     BeforeValidator(parse_duration),
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "number", "exclusiveMinimum": 0},
+                {
+                    "type": "string",
+                    "pattern": rf"^\s*(?=[0.]*[1-9]){_DURATION_RE.pattern}\s*$",
+                    "examples": ["30m", "4h"],
+                },
+            ],
+        },
+        mode="validation",
+    ),
     PlainSerializer(lambda value: int(value.total_seconds()), return_type=int),
 ]
 

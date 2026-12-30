@@ -68,7 +68,7 @@ def read_console(
     return content, selected_names, modified_at, total_bytes > len(content)
 
 
-def _valid_report(raw: bytes, started_at: float, now: float) -> bool:
+def valid_report(raw: bytes, started_at: float, now: float) -> bool:
     try:
         line = progress.ANSI.sub("", raw.decode("utf-8"))
     except UnicodeDecodeError:
@@ -90,7 +90,7 @@ def filter_reports(
     hidden = 0
     for index, raw in enumerate(lines):
         # A cut line may have been an ordinary message quoting a report.
-        if (index or not truncated) and b"GPUOPS_" in raw and _valid_report(raw, started_at, now):
+        if (index or not truncated) and b"GPUOPS_" in raw and valid_report(raw, started_at, now):
             hidden += 1
             # The supplied emitters start with a newline to close open progress bars.
             if index and lines[index - 1] in (b"\n", b"\r\n"):

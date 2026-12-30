@@ -219,9 +219,9 @@ run follow `explanation.next_action` and inspect the actual artifacts.
 Compare a batch with `gpuops batch ID --metrics --json`. Each observed
 `jobs[].metrics` can include job GPU hours, memory peaks, progress and
 `compute.phases`. Compare like phases and precisions. Check
-`possibly_incomplete`, sample gaps and report status. For a completed run
-without a saved report, try `job RUN_ID --json` before assuming it emitted
-nothing. Routine status checks can omit `--metrics`.
+`possibly_incomplete`, sample gaps and report status. Use `--full` if phase
+rows were omitted. For `not_saved` try `job RUN_ID --json` on the affected
+run. A `none` result needs no retry. Routine checks can omit `--metrics`.
 
 Missing permissions, counters or reports do not block an authorized submission.
 State the limitation, keep missing metrics unknown and defer instrumentation

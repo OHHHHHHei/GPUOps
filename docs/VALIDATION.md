@@ -6,9 +6,11 @@
   tests/test_worker_rpc.py tests/test_worker_runtime.py tests/test_cli.py`.
   Use the eight-run comparison to check one watch per server and the same
   phase totals as individual queries without rereading terminal logs.
-- Check resets of a repeated phase, duplicate totals, mixed precision, counter
+- Check rounded segment boundaries, duplicate totals, mixed precision, counter
   conflicts, missing peaks and invalid records. Split a record across rotated
   files. Remove logs and device cache after saving the terminal summary.
+  Distinguish a saved empty scan from a missing summary. Restore missing
+  models by UUID and compare compact vs. full output for 300 phases.
   Simulate failed writes and verify normal queue completion.
 - Compare compact and raw logs for report-heavy output, malformed records,
   a traceback followed by telemetry and a byte limit. Check ETA status,

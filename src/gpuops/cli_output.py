@@ -10,6 +10,7 @@ from gpuops.models import WORKLOADS
 
 Row = dict[str, Any]
 PAGE_SIZE = 10
+PHASE_LIMIT = 32
 
 
 def print_json(value: Any, *, pretty: bool = False) -> None:
@@ -148,10 +149,23 @@ def compact_job(record: Row, *, detail: bool) -> Row:
     return job
 
 
+def _compact_compute(compute: Row) -> Row:
+    phases = compute.get("phases", [])
+    if len(phases) <= PHASE_LIMIT:
+        return compute
+    return {
+        **compute,
+        "phases": phases[-PHASE_LIMIT:],
+        "omitted_phases": len(phases) - PHASE_LIMIT,
+    }
+
+
 def explanation_view(explanation: Row, run_id: str) -> Row:
     details = dict(explanation.get("details", {}))
     for field in ("status", "failure_reason"):
         details.pop(field, None)
+    if "compute" in details:
+        details["compute"] = _compact_compute(details["compute"])
     # A running multi-GPU job appears in its own peers once per card.
     if blocked := details.get("blocked_gpus"):
         # Indices and blockers are already grouped by reason above.
@@ -195,8 +209,9 @@ def outcome_view(row: Row) -> Row:
             result["metrics"] = {
                 **metrics,
                 "compute": pick(
-                    compute,
+                    _compact_compute(compute),
                     "gpu_count",
+                    "omitted_phases",
                     "gpu_models",
                     "allows_sharing",
                     "observed_at",

@@ -199,6 +199,27 @@ class GpuResource(StrictModel):
             return None
         return max(0, self.memory_total_mib - self.memory_used_mib)
 
+    def without_holder(self, group: GpuGroupMemory) -> GpuResource | None:
+        """Project release of one verified helper, keeping the physical sample intact."""
+        if (
+            self.error
+            or not self.process_count
+            or self.memory_used_mib is None
+            or group.memory_mib > self.memory_used_mib
+        ):
+            return None
+        used = self.memory_used_mib - group.memory_mib
+        others = self.process_count - 1
+        telemetry = GpuTelemetry(others, self.utilization_percent, used)
+        return self.model_copy(
+            update={
+                "memory_used_mib": used,
+                "process_count": others,
+                "group_memory": [g for g in self.group_memory if g != group],
+                "idle": DEFAULT_RESOURCE_ELIGIBILITY_POLICY.is_allocatable(telemetry),
+            }
+        )
+
     def can_allocate(self, memory_mib: int) -> bool:
         free_mib = self.memory_free_mib
         return (

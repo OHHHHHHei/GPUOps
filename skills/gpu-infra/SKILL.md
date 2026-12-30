@@ -73,6 +73,13 @@ for explicit physical GPU choices. Use `host: "auto"` only when every
 candidate is prepared and authorized. Ask only for missing requirements
 or to exceed authorized resources.
 
+In `gpuops status --json`, `hold.status: holding` belongs to this Worker
+account. Check `hold.available_after_release_mib` per card and, for exclusive
+jobs, `hold.exclusive_after_release`. Missing fields mean unverified capacity.
+Submit the full request normally without manual release or killing helpers.
+At equal queue demand, `auto` prefers verified holds that fit the whole job.
+Any chat on this account can use them. A hold grants no permission to start work.
+
 Jobs are exclusive by default. For sharing set `exclusive: false` with a
 positive per-card peak `memory_mib`, reserved from lease until release.
 Insufficient capacity keeps the job queued.
@@ -216,10 +223,6 @@ memory budget permits. Accepted work continues while the control machine is offl
 Workers need an explicit `fleet start` after a server reboot.
 
 ## Web and ETA
-
-A card with `hold.status: holding` is temporarily reserved through the Web
-console. Submit normally. The Worker will release its holder before starting
-the next job assigned to that card. Do not kill the holder manually.
 
 The loopback Web console (`gpuops web`) shows estimates from progress logs or
 an optional `schedule.expected_duration`, labelled with their source. GPU

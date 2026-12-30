@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.4 is in development. Install this checkout with the Web
+machine. Version 0.7.5 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -240,6 +240,10 @@ memory in GiB per card and a duration of 1–30 minutes (default 30). The timer
 starts when the CUDA helper starts. Allow some headroom for its context.
 Only **占卡中** confirms the allocation. The Worker releases it before starting
 the next job assigned to that card. Release it manually before a direct launch.
+For GPUOps jobs, submit the full memory request. `gpuops status --json`
+shows [verified handoff capacity](docs/CLI_CONTRACT.md#temporary-holds-and-automatic-placement).
+When hosts fit the whole job and have equal queue demand, `auto` favors
+reusing holds. Any chat on this Worker account can use them.
 Use this only where permitted. See [handoff limits](docs/REMOTE_WORKER.md#temporary-gpu-holds).
 
 Running jobs can show a training or phase ETA in the queue before you open

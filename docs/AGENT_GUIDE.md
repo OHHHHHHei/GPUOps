@@ -409,7 +409,15 @@ count at observed usage and occupy no GPUOps slot. GPUOps-managed shared jobs
 reserve at least their requested memory even while loading. Cancellation controls
 only verified GPUOps-managed processes.
 
-The Web console can hold memory for up to 30 minutes per card. A `hold` in
-`status` is separate from the experiment queue. Submit work normally with
-the full memory request. A compatible queued job may take over the held
-card automatically. For a direct launch, release the hold in the console.
+The Web console can hold memory for up to 30 minutes per card. In
+`gpuops status --json`, `hold.status: holding` identifies a hold shared
+by all chats using this Worker account. Check each card's
+`hold.available_after_release_mib` and, for exclusive work,
+`hold.exclusive_after_release`. Missing fields mean the handoff is unverified.
+Do not add the requested hold size to the current free memory.
+
+For two held cards, submit the authorized job with `gpu_count: 2` and its
+full per-card memory requirement. The Worker releases only the assigned
+helpers before launch. A one-card job from another chat may take one first.
+Use a fixed host if only one server is prepared. Direct launches bypass
+the handoff and require manual release.

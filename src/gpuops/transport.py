@@ -100,6 +100,11 @@ class SshWorkerTransport:
         return RemoteHostState(
             snapshot=_resource_snapshot(target.server_id, payload),
             queue=tuple(queue_result),
+            holder_pgids={
+                int(gpu["index"]): gpu["holder_pgid"]
+                for gpu in payload["gpus"]
+                if "holder_pgid" in gpu
+            },
         )
 
     async def submit(self, target: RemoteTarget, run_id: str, spec: JobSpec) -> JobRecord:

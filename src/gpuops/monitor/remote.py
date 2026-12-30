@@ -158,10 +158,28 @@ else:
             holds = json.load(stream)
     except (OSError, ValueError):
         holds = {}
+    now = datetime.datetime.now(datetime.timezone.utc)
     for gpu in data["gpus"]:
+        handoff = gpu.pop("handoff", None)
         hold = holds.get(str(gpu.get("index"))) if isinstance(holds, dict) else None
-        if isinstance(hold, dict) and hold.get("server_id") == snapshot["server_id"]:
-            gpu["hold"] = hold
+        if not isinstance(hold, dict) or hold.get("server_id") != snapshot["server_id"]:
+            continue
+        gpu["hold"] = hold
+        if (
+            not isinstance(handoff, dict) or hold.get("status") != "holding"
+            or hold.get("id") != handoff.get("hold_id")
+            or hold.get("gpu_uuid") != gpu.get("uuid")
+            or gpu.get("error") or gpu.get("error_code")
+        ):
+            continue
+        try:
+            if parse_timestamp(hold.get("expires_at"), "hold.expires_at") <= now:
+                continue
+        except CacheError:
+            continue
+        gpu["holder_pgid"] = handoff["pgid"]
+        hold["available_after_release_mib"] = handoff["available_after_release_mib"]
+        hold["exclusive_after_release"] = handoff["exclusive_after_release"]
     print(json.dumps(data, separators=(",", ":"), ensure_ascii=False), flush=True)
 """
 )

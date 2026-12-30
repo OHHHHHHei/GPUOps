@@ -14,13 +14,7 @@ from datetime import datetime, timedelta
 from gpuops.core.capacity import ALLOCATED_STATUSES, records_on_gpu
 from gpuops.core.holds import GpuHold, HoldStore
 from gpuops.core.queue import JobNotFound, QueueStore
-from gpuops.core.resources import (
-    DEFAULT_RESOURCE_ELIGIBILITY_POLICY,
-    GpuEligibility,
-    GpuResource,
-    GpuTelemetry,
-    ServerResourceSnapshot,
-)
+from gpuops.core.resources import GpuGroupMemory, GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, JobStatus, utc_now
 from gpuops.worker.process_identity import read_process_identity
 from gpuops.worker.sampling import CachedGpuProbe
@@ -35,6 +29,7 @@ class Holder:
     process: subprocess.Popen[bytes]
     identity: ProcessIdentity | None
     uuid: str
+    hold_id: str
     ready: bool = False
 
     @classmethod
@@ -54,7 +49,7 @@ class Holder:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        return cls(process, read_process_identity(process.pid), hold.gpu_uuid)
+        return cls(process, read_process_identity(process.pid), hold.gpu_uuid, hold.id)
 
     def observe(self) -> str | None:
         """Read the one-line startup result without waiting for the GPU driver."""
@@ -84,8 +79,8 @@ class Holder:
             self.process.stdout.close()
         return True
 
-    def reclaimable(self, gpu: GpuResource) -> GpuResource:
-        """Discount only this live holder in the scheduler's private sample."""
+    def verified_group(self, gpu: GpuResource) -> GpuGroupMemory | None:
+        """Match the live child to a process group from this card's sample."""
         identity = self.identity
         if (
             not self.ready
@@ -93,11 +88,9 @@ class Holder:
             or gpu.uuid != self.uuid
             or gpu.error
             or self.process.poll() is not None
-            or not gpu.process_count
-            or gpu.memory_used_mib is None
         ):
-            return gpu
-        group = next(
+            return None
+        return next(
             (
                 g
                 for g in gpu.group_memory
@@ -105,20 +98,6 @@ class Holder:
                 == (identity.pid, identity.start_ticks, identity.boot_id)
             ),
             None,
-        )
-        if group is None or group.memory_mib > gpu.memory_used_mib:
-            return gpu
-        used = gpu.memory_used_mib - group.memory_mib
-        others = gpu.process_count - 1
-        telemetry = GpuTelemetry(others, gpu.utilization_percent, used)
-        return gpu.model_copy(
-            update={
-                "memory_used_mib": used,
-                "process_count": others,
-                "group_memory": [g for g in gpu.group_memory if g != group],
-                "idle": DEFAULT_RESOURCE_ELIGIBILITY_POLICY.classify(telemetry)
-                == GpuEligibility.IDLE,
-            }
         )
 
 
@@ -140,15 +119,19 @@ class HoldManager:
             return pair
         return self._for_scheduler(pair[0]), self._for_scheduler(pair[1])
 
+    def verified_hold(self, gpu: GpuResource) -> tuple[str, GpuGroupMemory] | None:
+        child = self.children.get(gpu.index)
+        if child and (group := child.verified_group(gpu)):
+            return child.hold_id, group
+        return None
+
     def _for_scheduler(self, sample: ServerResourceSnapshot) -> ServerResourceSnapshot:
-        return sample.model_copy(
-            update={
-                "gpus": [
-                    self.children[g.index].reclaimable(g) if g.index in self.children else g
-                    for g in sample.gpus
-                ]
-            }
-        )
+        cards = []
+        for gpu in sample.gpus:
+            hold = self.verified_hold(gpu)
+            projected = gpu.without_holder(hold[1]) if hold else None
+            cards.append(projected or gpu)
+        return sample.model_copy(update={"gpus": cards})
 
     def handoff(self, indices: Iterable[int]) -> bool:
         """Wait for the allocation to be returned before launching a leased job."""

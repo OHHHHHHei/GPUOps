@@ -2,21 +2,22 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
-## Follow-up receipts (under review in #25)
+## 0.7.5 — Development build
 
-Use `followup show --receipt-only` to check receipt status without claiming
-an event. When `followup show` or `followup list` encounters a damaged
-record, the error message omits the record's contents.
-Install the matching CLI and Skill together. The Worker protocol is unchanged.
+- Show estimated capacity after releasing a verified GPU hold in
+  `status --json`. With equivalent immediate fit and queue demand, automatic
+  host selection prefers holds the job can actually use. The Worker account
+  shares them across chats.
+- Update the CLI, Worker and Skill together. Active 0.7.3 and 0.7.4 waits
+  can continue through the read-only `watch` RPC.
 
-## Job observation (under review in #24)
+## 0.7.4
 
-Use `watch` for a snapshot of selected jobs or to wait for a change
-across temporary disconnects. Both `wait` and `watch` mark stale rows
-when a deadline interrupts a query. Check `gpuops watch --help` before
-using the matching Skill on an existing 0.7.4 installation.
-
-## 0.7.4 — Development build
+- Use `followup show --receipt-only` to check status without claiming an
+  event. Errors for damaged records in `followup show` and `followup list`
+  omit the record's contents.
+- Use `watch` to observe selected jobs across temporary disconnects. Both
+  `wait` and `watch` mark stale rows when a deadline interrupts a query.
 
 - Default Agent examples to a single unlimited wait. Register one durable
   follow-up from accepted batch or run IDs and check `armed` on return.

@@ -10,8 +10,8 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.4 server also
-accepts 0.7.3 `watch` to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.5 server also
+accepts 0.7.3 and 0.7.4 `watch` to preserve in-flight waits. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -716,6 +716,26 @@ available budget. Exclusive and shared jobs cannot occupy the same GPU.
   appear in `details.insufficient_total_memory_gpu_indices`. An unknown
   total alone never proves a card is too small. `inspect_gpu_status` asks
   for more evidence, for example when free memory is low on an idle card.
+
+## Temporary holds and automatic placement
+
+In `status --json`, a GPU's `hold` belongs to the Worker account. A fresh
+sample matching the live helper and the current `holding` request exposes
+two estimates under `hold`. `available_after_release_mib` is usable memory
+after removing that process group's measured use and accounting for other
+reservations. It is zero when an exclusive lease or the job limit blocks
+sharing. `exclusive_after_release` indicates whether the card would be idle
+and free of managed allocations. Check the requested MiB separately.
+Missing estimates convey no handoff evidence. Physical memory, process
+count, idle state and current capacity are unchanged.
+
+For multiple candidates, `resources.host: "auto"` ranks hosts by whether
+the entire GPU request fits now, fewer GPUs demanded by queued, leased
+and starting jobs, then more verified holds the job could use. A partial
+fit gets no reuse preference. Ties favor fewer active jobs, more available
+cards and finally server ID. The controller recomputes capacity with the
+queue returned during inspection. The Worker still decides the lease.
+Explicit hosts and GPU indices retain their meaning.
 
 ## Resource and trust boundary
 

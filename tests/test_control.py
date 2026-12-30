@@ -21,7 +21,7 @@ from gpuops.control import (
     SubmissionUncertain,
     generate_run_id,
 )
-from gpuops.core.resources import GpuResource, ServerResourceSnapshot
+from gpuops.core.resources import GpuGroupMemory, GpuResource, ServerResourceSnapshot
 from gpuops.models import Allocation, JobRecord, JobSpec, JobStatus, LaunchInfo
 from gpuops.transport import _resource_snapshot
 
@@ -53,10 +53,21 @@ def gpu(index: int, *, idle: bool = True, free_mib: int = 24000) -> GpuResource:
     )
 
 
+def held_gpu(index: int, *, external_mib: int = 0) -> GpuResource:
+    card = gpu(index, idle=False, free_mib=8192 - external_mib)
+    card.utilization_percent = 0
+    card.process_count = 2 if external_mib else 1
+    card.group_memory = [
+        GpuGroupMemory(pgid=100 + index, leader_start_ticks=10, boot_id="boot", memory_mib=16384)
+    ]
+    return card
+
+
 def host_state(
     server_id: str,
     *gpus: GpuResource,
     queue: tuple[JobRecord, ...] = (),
+    holder_pgids: dict[int, int] | None = None,
 ) -> RemoteHostState:
     return RemoteHostState(
         snapshot=ServerResourceSnapshot(
@@ -65,6 +76,7 @@ def host_state(
             gpus=list(gpus),
         ),
         queue=queue,
+        holder_pgids=holder_pgids or {},
     )
 
 
@@ -267,6 +279,132 @@ def test_auto_uses_live_gpu_and_queue_state_deterministically(tmp_path: Path) ->
     assert journal is not None
     assert journal.state == JournalState.ACCEPTED
     assert journal.frozen_spec.resources.host == "gpu02"
+
+
+@pytest.mark.parametrize(
+    ("second", "verified", "expected"),
+    [
+        (held_gpu(1), {0: 100, 1: 101}, TARGET_02),
+        (gpu(1), {0: 100}, TARGET_02),
+        (gpu(1, idle=False), {0: 100}, TARGET_01),
+        (held_gpu(1), {}, TARGET_01),
+        (held_gpu(1), {0: 100, 1: 999}, TARGET_01),
+        (
+            held_gpu(1).model_copy(update={"sampled_at": NOW - timedelta(hours=1)}),
+            {0: 100, 1: 101},
+            TARGET_01,
+        ),
+    ],
+    ids=["two-holds", "hold-and-idle", "hold-and-busy", "unverified", "wrong-group", "stale"],
+)
+def test_auto_reuses_holds_only_if_the_whole_request_fits(tmp_path, second, verified, expected):
+    spec = manifest()
+    spec.resources.gpu_count = 2
+    transport = FakeTransport(
+        {
+            "gpu01": host_state("gpu01", gpu(0), gpu(1)),
+            "gpu02": host_state("gpu02", held_gpu(0), second, holder_pgids=verified),
+        }
+    )
+    result = asyncio.run(client(tmp_path, transport).submit(spec, run_id="two-cards"))
+    assert result.target == expected
+    assert result.spec.resources.gpus is None
+
+
+@pytest.mark.parametrize(("count", "expected"), [(1, TARGET_01), (2, TARGET_02), (3, TARGET_01)])
+def test_auto_counts_only_holds_that_the_job_can_use_now(tmp_path, count, expected):
+    # The second hold matters for two cards. One card gets no extra credit, three must wait.
+    busy = gpu(2, idle=False)
+    transport = FakeTransport(
+        {
+            "gpu01": host_state("gpu01", held_gpu(0), gpu(1), busy, holder_pgids={0: 100}),
+            "gpu02": host_state(
+                "gpu02", held_gpu(0), held_gpu(1), busy, holder_pgids={0: 100, 1: 101}
+            ),
+        }
+    )
+    spec = manifest()
+    spec.resources.gpu_count = count
+    result = asyncio.run(client(tmp_path, transport).submit(spec, run_id="count"))
+    assert result.target == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(JobStatus.RUNNING, TARGET_02), (JobStatus.QUEUED, TARGET_01), (JobStatus.LEASED, TARGET_01)],
+)
+def test_auto_checks_latest_queue_before_preferring_holds(tmp_path, status, expected):
+    # A different running job is harmless. A new lease on a held card prevents reuse.
+    running = status == JobStatus.RUNNING
+    existing = JobRecord(
+        run_id="existing",
+        spec=manifest(host="gpu02"),
+        status=status,
+        allocation=None
+        if status == JobStatus.QUEUED
+        else Allocation(
+            server_id="gpu02",
+            worker_id="worker",
+            gpu_indices=[2 if running else 0],
+            leased_at=NOW,
+            lease_expires_at=NOW + timedelta(seconds=30),
+            lease_token="lease",
+        ),
+        launch=LaunchInfo(pid=200, started_at=NOW) if running else None,
+    )
+    # Match queue demand for the lease case so only the capacity check can break the tie.
+    other_queue = (
+        (JobRecord(run_id="other", spec=manifest(host="gpu01")),)
+        if status == JobStatus.LEASED
+        else ()
+    )
+    transport = FakeTransport(
+        {
+            "gpu01": host_state("gpu01", gpu(0), gpu(1), queue=other_queue),
+            "gpu02": host_state(
+                "gpu02",
+                held_gpu(0),
+                held_gpu(1),
+                gpu(2, idle=False),
+                queue=(existing,),
+                holder_pgids={0: 100, 1: 101},
+            ),
+        }
+    )
+    spec = manifest()
+    spec.resources.gpu_count = 2
+    result = asyncio.run(client(tmp_path, transport).submit(spec, run_id="two-cards"))
+    assert result.target == expected
+
+
+@pytest.mark.parametrize(
+    ("index", "exclusive", "memory", "expected"),
+    [
+        (1, True, 12000, TARGET_01),
+        (1, False, 20480, TARGET_02),
+        (1, False, 20481, TARGET_01),
+        (0, False, 12000, TARGET_01),
+    ],
+)
+def test_auto_honors_exact_card_and_external_use_after_handoff(
+    tmp_path, index, exclusive, memory, expected
+):
+    spec = manifest()
+    spec.resources.gpus = [index]
+    spec.resources.exclusive = exclusive
+    spec.resources.memory_mib = memory
+    transport = FakeTransport(
+        {
+            "gpu01": host_state("gpu01", gpu(0), gpu(1)),
+            "gpu02": host_state(
+                "gpu02", gpu(0), held_gpu(1, external_mib=4096), holder_pgids={1: 101}
+            ),
+        }
+    )
+    result = asyncio.run(client(tmp_path, transport).submit(spec, run_id="exact-card"))
+    assert result.target == expected
+    assert result.spec.resources.gpus == [index]
+    assert result.spec.resources.memory_mib == memory
 
 
 def test_auto_routes_shared_job_using_server_limit_and_attributed_memory(tmp_path):

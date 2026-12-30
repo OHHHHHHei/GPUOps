@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
+from copy import deepcopy
 from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from gpuops import __version__
+from gpuops import __version__, cli_output
 from gpuops.config import ServerTarget
 from gpuops.control import RemoteTarget
 from gpuops.core.holds import hold_option
@@ -24,6 +26,8 @@ from gpuops.ssh import SSHResult
 from gpuops.transport import SshWorkerTransport
 from gpuops.web import LiveProvider, create_app
 from gpuops.web.control_provider import ControlDashboardProvider
+from gpuops.worker import sampling
+from gpuops.worker.devices import GpuDevice
 from gpuops.worker.holds import Holder, HoldManager
 from gpuops.worker.rpc import RPC_API_VERSION, WorkerRpc
 from gpuops.worker.service import Worker
@@ -77,10 +81,11 @@ def release(rpc, hold):
 
 
 @pytest.fixture
-def rpc(tmp_path):
+def rpc(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     probe = Probe()
     return WorkerRpc(
-        tmp_path,
+        tmp_path / ".local/state/gpuops",
         server_id="lab",
         resource_probe=probe,
         clock=lambda: probe.now,
@@ -95,7 +100,8 @@ def manager(rpc, monkeypatch):
 
     def launch(hold):
         assert manager.store.read()[1].expires_at == hold.expires_at
-        child = Holder(Mock(), ProcessIdentity(125, 125, 32, "boot"), hold.gpu_uuid, True)
+        pid = 124 + hold.gpu_index
+        child = Holder(Mock(), ProcessIdentity(pid, pid, 32, "boot"), hold.gpu_uuid, hold.id, True)
         child.process.poll.return_value = None
         manager.launches.append(child)
         return child
@@ -104,13 +110,15 @@ def manager(rpc, monkeypatch):
     return manager
 
 
-def enqueue(rpc, *, exact=None, run="train", shared=False, memory=18000):
+def enqueue(rpc, *, exact=None, run="train", shared=False, memory=18000, count=1):
     spec = JobSpec(
         id=run,
         project="tests",
         command=["unused"],
         working_directory="/work",
-        resources=dict(host="lab", gpus=exact, exclusive=not shared, memory_mib=memory),
+        resources=dict(
+            host="lab", gpu_count=count, gpus=exact, exclusive=not shared, memory_mib=memory
+        ),
     )
     return rpc.queue.enqueue(spec, now=rpc.clock(), run_id=run)
 
@@ -309,55 +317,131 @@ def test_handoff_waits_for_process_exit_and_honors_explicit_pinning(rpc, manager
     assert 1 in manager.children
 
 
-def test_web_posts_hit_only_selected_worker_and_refresh_the_live_snapshot(
-    rpc, monkeypatch, tmp_path
-):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    # Run the same standard-library cache reader used by the SSH monitor.
-    home = tmp_path / ".local/state/gpuops"
-    home.mkdir(parents=True)
-    local = WorkerRpc(
-        home,
-        server_id="lab",
-        resource_probe=rpc.resource_probe,
-        clock=rpc.clock,
-        readiness_probe=lambda: (True, "ready"),
+def publish(rpc, manager):
+    sampler = sampling.AsyncGpuSampler(
+        rpc.state_root, "lab", clock=rpc.clock, verified_hold=manager.verified_hold
     )
-    gpu = local.resource_probe.snapshot().gpus[0]
-    raw = {
-        "index": gpu.index,
-        "uuid": gpu.uuid,
-        "memory.total": 24576,
-        "memory.used": 256,
-        "utilization.gpu": 0,
-        "processes": [],
-        "sampled_at": gpu.sampled_at.isoformat(),
-        **hold_option(gpu, [], "lab"),
-    }
-    (home / "gpu-sample.json").write_text(
-        json.dumps(
-            {
-                "snapshot": local.resource_probe.snapshot().model_dump(mode="json"),
-                "previous": None,
-                "error_code": None,
-                "data": {"collected_at": local.clock().isoformat(), "gpus": [raw]},
-            }
+    snapshot = rpc.resource_probe.snapshot()
+    for gpu in snapshot.gpus:
+        raw = {
+            "index": gpu.index,
+            "uuid": gpu.uuid,
+            "memory.total": gpu.memory_total_mib,
+            "memory.used": gpu.memory_used_mib,
+            "utilization.gpu": gpu.utilization_percent,
+            "processes": [{}] * gpu.process_count,
+        }
+        single = snapshot.model_copy(update={"gpus": [gpu]})
+        sampler._devices[gpu.uuid] = sampling._DeviceState(
+            device=GpuDevice(gpu.index, gpu.uuid, "pci"),
+            latest={"snapshot": single.model_dump(mode="json"), "data": {"gpus": [raw]}},
         )
-    )
+    sampler._publish()
+    return sampler.cache_path
 
-    class LocalMonitor:
-        async def collect_all(self):
-            data = json.loads(subprocess.check_output([sys.executable, "-c", COLLECTOR_SCRIPT]))
-            return [ServerResult(ServerTarget("lab", "Lab", "example"), True, data=data)]
 
+def collect():
+    # Run the actual standard-library SSH collector against our temporary HOME.
+    return json.loads(subprocess.check_output([sys.executable, "-c", COLLECTOR_SCRIPT]))
+
+
+def local_transport(rpc):
     class LocalRpc:
         async def run_command(self, host, args, *, stdin, timeout_seconds):
             assert host == "example"
-            return SSHResult(host, 0, json.dumps(local.handle_json(stdin)), "", 0)
+            return SSHResult(host, 0, json.dumps(rpc.handle_json(stdin)), "", 0)
+
+        async def run_python(self, host, script, *, timeout_seconds):
+            assert host == "example" and script == COLLECTOR_SCRIPT
+            return SSHResult(host, 0, json.dumps(collect()), "", 0)
+
+    return SshWorkerTransport(ssh=LocalRpc())
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_status_and_inspection_keep_physical_sample_until_worker_hands_off(rpc, manager, count):
+    rpc.resource_probe.cards = [card(0), card(1)]
+    assert request(rpc, SPEC | {"gpu_index": 0, "gpu_uuid": "GPU-0"})["ok"]
+    assert request(rpc)["ok"]
+    w = worker(rpc, manager)
+    w.tick()
+    rpc.resource_probe.cards = [
+        card(
+            i,
+            used=16800,
+            processes=1,
+            group=GpuGroupMemory(
+                pgid=124 + i, leader_start_ticks=32, boot_id="boot", memory_mib=16500
+            ),
+        )
+        for i in (0, 1)
+    ]
+    w.tick()
+    path = publish(rpc, manager)
+    snapshot = ServerResourceSnapshot.model_validate(json.loads(path.read_text())["snapshot"])
+    state = asyncio.run(local_transport(rpc).inspect(RemoteTarget("lab", "example")))
+    assert state.holder_pgids == {0: 124, 1: 125}
+    assert state.snapshot.gpus == snapshot.gpus
+    result = cli_output.monitor([{"server": {"id": "lab"}, "online": True, "data": collect()}])
+    for gpu in result[0]["data"]["gpus"]:
+        assert gpu["memory.used"] == 16800 and not gpu["idle"] and gpu["process_count"] == 1
+        assert gpu["capacity"]["available_memory_mib"] == 7776
+        assert gpu["hold"]["available_after_release_mib"] == 24276
+        assert gpu["hold"]["exclusive_after_release"] is True
+        assert "holder_pgid" not in gpu and "handoff" not in gpu
+    enqueue(rpc, count=count)
+    assert w.tick().started == ["train"]
+    assert rpc.queue.get("train").allocation.gpu_indices == list(range(count))
+    assert set(manager.children) == set(range(count, 2))
+    for gpu in collect()["gpus"]:
+        if gpu["index"] < count:
+            assert "hold" not in gpu and "holder_pgid" not in gpu
+        else:
+            assert gpu["holder_pgid"] == 125
+
+
+def test_unverified_or_stale_handoff_never_overrides_measured_usage(rpc, manager):
+    assert request(rpc)["ok"]
+    manager.advance(set())
+    manager.advance(set())
+    group = GpuGroupMemory(pgid=125, leader_start_ticks=32, boot_id="boot", memory_mib=16500)
+    rpc.resource_probe.cards = [card(used=20000, processes=2, group=group)]
+    path = publish(rpc, manager)
+    hold = collect()["gpus"][0]["hold"]
+    assert hold["available_after_release_mib"] == 21076
+    assert hold["exclusive_after_release"] is False
+    original = json.loads(path.read_text())
+    for change in (
+        {"sampled_at": (rpc.clock() - timedelta(seconds=90)).isoformat()},
+        {"uuid": "GPU-different"},
+        {"handoff": None},
+    ):
+        doc = deepcopy(original)
+        doc["data"]["gpus"][0].update(change)
+        path.write_text(json.dumps(doc))
+        gpu = collect()["gpus"][0]
+        assert "holder_pgid" not in gpu and "available_after_release_mib" not in gpu["hold"]
+    path.write_text(json.dumps(original))
+    current = manager.store.read()[1]
+    for change in ({"status": "releasing"}, {"expires_at": rpc.clock()}, {"id": "replaced"}):
+        with manager.store.edit() as holds:
+            holds[1] = current.model_copy(update=change)
+        gpu = collect()["gpus"][0]
+        assert "holder_pgid" not in gpu and "available_after_release_mib" not in gpu["hold"]
+    rpc.resource_probe.cards[0].group_memory[0].leader_start_ticks += 1
+    assert "handoff" not in json.loads(publish(rpc, manager).read_text())["data"]["gpus"][0]
+
+
+def test_web_posts_hit_only_selected_worker_and_refresh_the_live_snapshot(rpc, manager):
+    publish(rpc, manager)
+
+    class LocalMonitor:
+        async def collect_all(self):
+            return [ServerResult(ServerTarget("lab", "Lab", "example"), True, data=collect())]
 
     provider = ControlDashboardProvider(
         LiveProvider(LocalMonitor()),
-        SshWorkerTransport(ssh=LocalRpc()),
+        local_transport(rpc),
         targets=[RemoteTarget("lab", "example")],
     )
     with TestClient(create_app(provider)) as client:

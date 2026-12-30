@@ -699,19 +699,20 @@ def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
     assert rpc.queue.list() == [existing]
 
 
-def test_previous_wait_can_read_unchanged_jobs_during_074_rollout(tmp_path):
+@pytest.mark.parametrize("release", ["0.7.3", "0.7.4"])
+def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
     assert submit(rpc)["ok"]
     request = envelope("watch", {"run_ids": ["run-001"]})
-    old = rpc.handle({**request, "release": "0.7.3"})
+    old = rpc.handle({**request, "release": release})
     assert old["result"]["jobs"] == rpc.handle(request)["result"]["jobs"]
     assert rpc.handle({**request, "release": "0.7.2"})["error"]["code"] == "version_mismatch"
     cancel = envelope("cancel", {"run_id": "run-001"})
-    assert rpc.handle({**cancel, "release": "0.7.3"})["error"]["code"] == "version_mismatch"
+    assert rpc.handle({**cancel, "release": release})["error"]["code"] == "version_mismatch"
     assert rpc.queue.get("run-001").status == JobStatus.QUEUED
 
 
-@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", None])
+@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", "0.7.4", None])
 def test_rpc_rejects_mismatched_or_unversioned_client_before_dispatch(tmp_path, client_release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", readiness_probe=lambda: (True, "ready"))
     request = envelope("submit", {"run_id": "not-accepted", "job_spec": job_spec()})

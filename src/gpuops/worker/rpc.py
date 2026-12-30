@@ -736,8 +736,10 @@ class WorkerRpc:
         if "release" in request and (not isinstance(release, str) or not release):
             raise InvalidEnvelope("release must be a non-empty string")
         method = request.get("method")
-        # In-flight 0.7.3 waits keep using the unchanged read-only watch schema.
-        compatible_watch = (method, release, __version__) == ("watch", "0.7.3", "0.7.4")
+        # In-flight waits keep using the unchanged read-only watch schema.
+        compatible_watch = (
+            method == "watch" and release in ("0.7.3", "0.7.4") and __version__ == "0.7.5"
+        )
         if release != __version__ and not compatible_watch:
             raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))
         if not isinstance(method, str) or method not in self._METHODS:

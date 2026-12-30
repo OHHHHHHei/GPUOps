@@ -5,7 +5,6 @@ from gpuops.deployment.artifacts import (
     build_source_archive,
     build_wheel,
     copy_artifact,
-    copy_wheel,
 )
 from gpuops.deployment.bootstrap import (
     REMOTE_ABORT_SCRIPT,
@@ -30,7 +29,6 @@ from gpuops.deployment.contracts import (
     DeploymentResult,
     DeploymentStatus,
     ReleaseInfo,
-    WheelArtifact,
 )
 
 __all__ = (
@@ -54,10 +52,8 @@ __all__ = (
     "DeploymentStatus",
     "ReleaseInfo",
     "RemoteDeploymentManager",
-    "WheelArtifact",
     "build_artifact",
     "build_source_archive",
     "build_wheel",
     "copy_artifact",
-    "copy_wheel",
 )

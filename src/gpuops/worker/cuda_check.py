@@ -17,7 +17,8 @@ def _call(function: object, name: str, *args: object) -> None:
         raise RuntimeError(f"{name} failed with CUDA error {result}")
 
 
-def verify_cuda_device(expected_uuid: str) -> str:
+def open_cuda_device(expected_uuid: str) -> tuple[ctypes.CDLL, int]:
+    """Return the initialized driver and the sole verified CUDA device."""
     if os.environ.get("CUDA_VISIBLE_DEVICES") != expected_uuid:
         raise RuntimeError("CUDA_VISIBLE_DEVICES does not match the requested GPU")
     library = ctypes.CDLL("libcuda.so.1")
@@ -49,6 +50,11 @@ def verify_cuda_device(expected_uuid: str) -> str:
     )
     if observed_uuid.casefold() != expected_uuid.casefold():
         raise RuntimeError(f"CUDA device UUID {observed_uuid} did not match {expected_uuid}")
+    return library, device.value
+
+
+def verify_cuda_device(expected_uuid: str) -> str:
+    open_cuda_device(expected_uuid)
     return expected_uuid
 
 

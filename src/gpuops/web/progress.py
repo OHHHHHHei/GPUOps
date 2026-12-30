@@ -8,9 +8,9 @@ import statistics
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from gpuops.progress import ANSI
 from gpuops.web.structured_progress import estimate as estimate_structured
 
-ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 TIMESTAMP = re.compile(
     r"^(\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}|"
     r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?)"

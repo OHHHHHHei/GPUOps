@@ -47,6 +47,48 @@ def read_procfs_record(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProcessStat:
+    """Fields used to follow a job's processes and their CPU time."""
+
+    state: str
+    ppid: int
+    session: int
+    cpu_ticks: int
+    start_ticks: int
+
+
+def scan_processes(proc_root: str | Path = "/proc") -> dict[int, ProcessStat] | None:
+    """Read every visible process once, or return None without procfs."""
+
+    try:
+        names = [name for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        return None
+    processes = {}
+    for name in names:
+        try:
+            stat = Path(proc_root, name, "stat").read_text(encoding="utf-8", errors="replace")
+            fields = _proc_stat_fields(stat)
+            processes[int(name)] = ProcessStat(
+                state=fields[0],
+                ppid=int(fields[1]),
+                session=int(fields[3]),
+                cpu_ticks=int(fields[11]) + int(fields[12]),
+                start_ticks=parse_proc_start_ticks(fields),
+            )
+        except (OSError, ValueError, IndexError):
+            continue
+    return processes
+
+
+def read_boot_id(proc_root: str | Path = "/proc") -> str | None:
+    try:
+        return Path(proc_root, "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
 def _proc_stat_fields(stat: str) -> list[str]:
     """Return proc stat fields beginning with the process state."""
 

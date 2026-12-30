@@ -36,9 +36,9 @@ local browser check or a screenshot when useful to review the result.
 
 The CLI and `--json` output are the public integration surface. Read
 [CLI contract](docs/CLI_CONTRACT.md) before changing result fields, exit codes,
-manifest semantics, or default host selection. Maintain compatibility with
-persisted queue records, supervisor receipts, submission journals, and retained
-releases. Keep examples and the optional Codex skill consistent with the CLI.
+manifest semantics, or default host selection. Target a single current release across the controller and Workers.
+Preserve existing queues, receipts, submission journals and experiment history
+during upgrades. Document any required conversion or rollback limits. Keep examples and the optional Codex skill consistent with the CLI.
 
 Experiment code, environments, data, metrics, and checkpoints belong in the
 experiment project. Keep job submission, allocation, logs, recovery, and

@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from gpuops.deployment.contracts import (
     REMOTE_TOTAL_BUDGET_BYTES,
     CommandRunner,
     DeployError,
+    DeploymentArtifact,
     DeploymentResult,
     DeploymentStatus,
     ReleaseInfo,
@@ -53,23 +54,26 @@ class RemoteDeploymentManager:
         self.command_runner = command_runner or _default_command_runner
         self.remote_timeout_seconds = remote_timeout_seconds
 
+    @contextmanager
+    def package(self, project_root: str | Path | None) -> Iterator[DeploymentArtifact]:
+        with tempfile.TemporaryDirectory(prefix="gpuops-deploy-") as directory:
+            yield build_artifact(
+                directory, project_root=project_root, command_runner=self.command_runner
+            )
+
     async def deploy(
         self,
         host: str,
         project_root: str | Path | None = None,
         *,
         server_id: str | None = None,
+        package: DeploymentArtifact | None = None,
         start_after_install: bool = True,
     ) -> DeploymentResult:
         validate_host(host)
         if server_id is not None:
             validate_server_id(server_id)
-        with tempfile.TemporaryDirectory(prefix="gpuops-deploy-") as temporary_directory:
-            artifact = build_artifact(
-                temporary_directory,
-                project_root=project_root,
-                command_runner=self.command_runner,
-            )
+        with nullcontext(package) if package else self.package(project_root) as artifact:
             deployment_id = uuid.uuid4().hex
             prepared = await self._run(
                 host,

@@ -6,12 +6,11 @@ import sqlite3
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gpuops.core.storage import StorageBudget, StorageQuotaExceeded
-from gpuops.file_io import fsync_directory
+from gpuops.file_io import DirectorySignature, fsync_directory
 from gpuops.models import PRIORITY_ORDER, JobRecord, JobStatus, JobSummary
 
 INDEX_SCHEMA_VERSION = 2
@@ -22,30 +21,6 @@ _TERMINAL_STATUSES = (
     JobStatus.CANCELLED.value,
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
-@dataclass(frozen=True)
-class DirectorySignature:
-    device: int
-    inode: int
-    size: int
-    modified_ns: int
-
-    @classmethod
-    def read(cls, directory: Path) -> DirectorySignature:
-        metadata = directory.stat()
-        return cls(
-            device=metadata.st_dev,
-            inode=metadata.st_ino,
-            size=metadata.st_size,
-            modified_ns=metadata.st_mtime_ns,
-        )
-
-    def encode(self) -> str:
-        return json.dumps(
-            [self.device, self.inode, self.size, self.modified_ns],
-            separators=(",", ":"),
-        )
 
 
 class QueueIndex:

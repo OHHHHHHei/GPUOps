@@ -3,7 +3,12 @@
 GPUOps can email you when a managed job succeeds, fails, or is cancelled. Email
 is off by default and configured once per server. You do not need to change your
 job JSON. The Worker sends email from the GPU server, so it works while your Mac
-or other control machine is offline.
+or other control machine is offline. When space or quota runs out during
+console capture, the completion email warns about possible gaps in output.
+The job's reported outcome still reflects its process exit.
+When recorded, cancellation emails include the first request time and up
+to 180 characters from the first line of the reason. Choose a reason safe
+to share. Job detail and Follow-up outcomes retain the full supplied text.
 
 Use a GPUOps build that includes `gpuops notify` on the controller and each
 server. To upgrade an older registered server from that controller, run
@@ -113,6 +118,23 @@ Once a minute, the poller queries all registered Workers over SSH. A confirmed
 a recovery alert. Failed queries (`unknown`) and other non-ready states do not
 produce stop alerts. A stopped Worker does not mean its already-started
 experiments have stopped. No Worker is automatically restarted by these alerts.
+
+The same query measures space available on the filesystem holding GPUOps
+state. Below 512 MiB the poller sends one low-space warning per enabled
+channel. A measurement at or above 1 GiB resets that warning. An unknown
+reading leaves it unchanged. Worker readiness and experiment status are
+independent of the threshold. No files are removed by the alert.
+
+For [declared output directories](CHECKPOINTS.md), the poller also reads the
+Worker's measurements for running jobs. A temporary checkpoint can briefly
+use the space needed for the next save. The Mac waits for five consecutive
+low readings (about five minutes) before warning. An unavailable directory
+triggers a warning at the first observation. A missing sample preserves the
+last known state. Warnings include the affected run IDs and directories.
+Each channel suppresses repeats for a job until the reason changes, the job
+ends or the filesystem has at least 512 MiB more than the combined requirement.
+Quota exhaustion may
+only appear in the training logs.
 
 Desktop and email delivery each keep their own per-server state. Successful
 delivery suppresses repeats of the same stop/recovery event; a failed channel

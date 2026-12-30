@@ -6,8 +6,31 @@ import base64
 import binascii
 import json
 from datetime import datetime, timezone
+from typing import Any
+
+from pydantic import Field
+
+from gpuops.models import JobSummary, StrictModel
 
 HistoryKey = tuple[datetime, str, str]
+
+
+class RecapItem(StrictModel):
+    """The selected fields for one run, without its executable or environment."""
+
+    summary: JobSummary
+    details: dict[str, str] = Field(default_factory=dict)
+    queue_wait: dict[str, Any] | None = None
+    exit_code: int | None = None
+    console_incomplete: bool = False
+    observation: dict[str, Any] | None = None
+    observation_error: str | None = None
+
+
+class RecapPage(StrictModel):
+    jobs: list[RecapItem]
+    errors: list[dict[str, str]]
+    next_cursor: str | None
 
 
 def encode_cursor(key: HistoryKey) -> str:

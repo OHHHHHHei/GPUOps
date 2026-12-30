@@ -8,7 +8,7 @@ and checkpoints remain in the experiment project. The
 
 ## Release Status
 
-The development branch targets 0.5.0. The [installation guide](../README.md#install)
+The development branch targets 0.7.4. The [installation guide](../README.md#install)
 uses the source checkout until a wheel is published. Find released builds on
 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and check the
 [change log](../CHANGELOG.md) for upgrade constraints.
@@ -17,6 +17,18 @@ uses the source checkout until a wheel is published. Find released builds on
 controlled real-server execution. Each new server needs its own acceptance check.
 
 ## Existing Capabilities
+
+- Wait for completion without estimating duration, or hand off once by
+  batch or run ID. Review a submitted code revision, bounded failure clues,
+  and per-card memory samples when available.
+
+- Durable experiment batches with resumable submission and one owner for
+  waiting. A project review combines recent history with current jobs, file
+  checks, conclusions and decisions even across chats.
+- Per-job queue delay estimates by observed blocker, retained after launch.
+  Job details include the last valid structured progress report when available.
+- [Job health](JOB_HEALTH.md) uses per-job activity to report possible
+  stalls without changing job state or sending alerts.
 
 - Shared GPU observations, independent per-device sampling and retries, device
   UUID binding, PCI checks, and CUDA initialization checks before leasing.
@@ -28,6 +40,8 @@ controlled real-server execution. Each new server needs its own acceptance check
 - A loopback Web console with independent refresh of GPU, queue, health, and
   optional log-based progress estimates. Running queue rows reuse verified
   managed log samples even when nobody has opened the job details.
+- Opt-in, per-card [temporary GPU holds](REMOTE_WORKER.md#temporary-gpu-holds)
+  for up to 30 minutes between runs, with handoff to the next eligible job.
 - Optional server-side email for succeeded, failed, and cancelled jobs, with
   one-time SMTP configuration and persistent retry progress. The submission
   interface is unchanged; see [notification setup](NOTIFICATIONS.md).
@@ -39,6 +53,11 @@ Device retries cannot repair an NVIDIA driver or isolate its shared kernel
 locks. ETA remains a planning aid and does not reserve resources.
 
 ## Follow-up Work
+
+- Review recorded health transitions against representative runs before
+  considering alerts. Check quiet evaluation, shared jobs and waiting for disk.
+- Compare project GPU hours with known shared intervals on the next controlled
+  server rollout.
 
 - Validate SMTP connectivity and inbox delivery for each deployment after its
   owner configures the mail service. Local tests use simulated SMTP delivery.

@@ -50,6 +50,31 @@ def forbidden(*args, **kwargs):
     pytest.fail("watch must not scan storage, queues or GPU state")
 
 
+@pytest.mark.parametrize("age", [0, 3600])
+@pytest.mark.parametrize("health", ["running", "degraded"])
+def test_watch_uses_only_a_fresh_heartbeat_for_output_disks(tmp_path, age, health, monkeypatch):
+    inspection = status(age=age)
+    inspection.heartbeat["status"] = health
+    outputs = {
+        "train": {
+            "directory": "/data",
+            "min_free_mib": 10,
+            "status": "low",
+            "free_bytes": 0,
+            "required_mib": 10,
+            "error": None,
+        }
+    }
+    inspection.heartbeat["output_disks"] = outputs
+    rpc = WorkerRpc(
+        tmp_path, server_id="gpu01", worker_inspector=lambda _: inspection, clock=lambda: NOW
+    )
+    monkeypatch.setattr(rpc.queue, "list", forbidden)
+    worker = rpc.watch({"run_ids": []})["worker"]
+    assert worker["output_disks"] == (outputs if age == 0 else None)
+    assert worker["ready"] == (health == "running" and age == 0)
+
+
 def test_watch_batches_complete_records_and_isolates_item_errors(tmp_path, monkeypatch):
     rpc = WorkerRpc(
         tmp_path, server_id="gpu01", worker_inspector=lambda _: status(), clock=lambda: NOW
@@ -144,3 +169,11 @@ def test_empty_watch_only_observes_worker(tmp_path, monkeypatch):
     assert response["ok"] is True
     assert response["result"]["jobs"] == {}
     assert response["result"]["worker"]["ready"] is True
+    assert response["result"]["worker"]["disk_free_bytes"] >= 0
+
+    def unavailable(_path):
+        raise OSError("disk statistics unavailable")
+
+    monkeypatch.setattr("gpuops.worker.rpc.shutil.disk_usage", unavailable)
+    worker = rpc.handle(request([]))["result"]["worker"]
+    assert worker["ready"] is True and worker["disk_free_bytes"] is None

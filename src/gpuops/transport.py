@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from gpuops import __version__
 from gpuops.config import DEFAULT_MAX_JOBS_PER_GPU, MONITOR_TIMEOUT_SECONDS
 from gpuops.control import DefinitiveRemoteSubmissionError, RemoteHostState, RemoteTarget
+from gpuops.core.holds import HoldRequest, ReleaseRequest
 from gpuops.core.resources import (
     DEFAULT_RESOURCE_ELIGIBILITY_POLICY,
     GpuResource,
@@ -22,6 +23,7 @@ from gpuops.core.resources import (
     telemetry_from_mapping,
 )
 from gpuops.execution import HostClient
+from gpuops.history import RecapPage
 from gpuops.models import (
     ACTIVE_JOB_STATUSES,
     JobRecord,
@@ -32,7 +34,6 @@ from gpuops.models import (
 )
 from gpuops.monitor.collector import RemoteCollector
 from gpuops.ssh import SSHClient
-from gpuops.version import release_mismatch_message
 from gpuops.worker.rpc import RPC_API_VERSION
 
 
@@ -170,6 +171,12 @@ class SshWorkerTransport:
         )
         return [JobSummary.model_validate(value) for value in result["jobs"]]
 
+    async def recap_page(
+        self, target: RemoteTarget, *, since: datetime, project: str | None, cursor: str | None
+    ) -> RecapPage:
+        params = {"since": since.isoformat(), "project": project, "cursor": cursor}
+        return RecapPage.model_validate(await self._rpc(target, "recap", params))
+
     async def history(
         self,
         target: RemoteTarget,
@@ -219,6 +226,12 @@ class SshWorkerTransport:
         """Fetch one host's Worker status and selected jobs in one request."""
 
         return await self._rpc(target, "watch", {"run_ids": run_ids})
+
+    async def gpu_hold(
+        self, target: RemoteTarget, request: HoldRequest | ReleaseRequest
+    ) -> dict[str, Any]:
+        method = "release_gpu_hold" if isinstance(request, ReleaseRequest) else "gpu_hold"
+        return await self._rpc(target, method, request.model_dump(mode="json", exclude_none=True))
 
     async def health(self, target: RemoteTarget) -> dict[str, Any]:
         return await self._rpc(target, "health", {})
@@ -285,20 +298,13 @@ class SshWorkerTransport:
         )
         if result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip() or "remote command failed"
-            raise RemoteWorkerError("transport_error", detail)
+            # OpenSSH uses 255 for transport errors. A missing or broken
+            # remote executable should end a wait instead of polling forever.
+            code = "transport_error" if result.returncode == 255 else "remote_command_failed"
+            raise RemoteWorkerError(code, detail)
         response = _single_json(result.stdout)
         if response.get("api_version") != RPC_API_VERSION:
             raise RemoteWorkerError("protocol_error", "unexpected worker RPC version")
-        # The 0.3 Worker rejects unknown envelope fields before reading the request ID.
-        if (
-            "request_id" not in response
-            and response.get("ok") is False
-            and response.get("error")
-            == {"code": "invalid_envelope", "message": "unexpected envelope fields: release"}
-        ):
-            raise RemoteWorkerError(
-                "version_mismatch", release_mismatch_message(__version__, None, target.server_id)
-            )
         if response.get("request_id") != request["request_id"]:
             raise RemoteWorkerError("protocol_error", "worker response request_id mismatch")
         if response.get("ok") is not True:

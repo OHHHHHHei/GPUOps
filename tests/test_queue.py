@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import stat
 from datetime import datetime, timedelta, timezone
 
@@ -279,12 +280,35 @@ def test_cancel_queued_job_is_atomic_and_idempotent(tmp_path) -> None:
     queued = store.enqueue(spec("cancel-queued"), now=NOW, run_id="cancel-queued")
 
     cancelled = store.request_cancel(queued.run_id, reason="no longer needed", now=NOW)
-    repeated = store.request_cancel(queued.run_id, reason="ignored retry", now=NOW)
+    repeated = QueueStore(tmp_path).request_cancel(
+        queued.run_id, reason="ignored retry", now=NOW + timedelta(seconds=10)
+    )
 
     assert cancelled.status == JobStatus.CANCELLED
     assert cancelled.finished_at == NOW
+    assert cancelled.cancel_requested_at == NOW
+    assert cancelled.cancel_reason == "no longer needed"
+    assert cancelled.failure_reason is None
     assert repeated == cancelled
     assert repeated.revision == 1
+
+
+def test_missing_cancel_reason_is_not_backfilled_or_written_as_null(tmp_path):
+    store = QueueStore(tmp_path)
+    store.enqueue(spec("job"), now=NOW, run_id="job")
+    path = store.jobs_directory / "job.json"
+    old = json.loads(path.read_text())
+    assert "cancel_requested_at" not in old and "cancel_reason" not in old
+    assert store.get("job").cancellation_fields() == {}
+    first = store.request_cancel("job", now=NOW)
+    assert first.cancel_requested_at == NOW
+    assert "cancel_reason" not in json.loads(path.read_text())
+    assert store.request_cancel("job", reason="too late") == first
+    # Cancellations recorded before request times were stored stay unattributed.
+    legacy = json.loads(path.read_text())
+    del legacy["cancel_requested_at"]
+    path.write_text(json.dumps(legacy))
+    assert store.request_cancel("job", reason="too late").cancellation_fields() == {}
 
 
 def test_cancel_lease_wins_before_stale_launcher_can_start(tmp_path) -> None:
@@ -348,10 +372,16 @@ def test_cancel_starting_and_running_jobs_becomes_pending(tmp_path) -> None:
         now=NOW,
     )
 
-    pending = store.request_cancel(running.run_id, now=NOW)
+    pending = store.request_cancel(running.run_id, now=NOW, reason="更换配置")
 
     assert pending.status == JobStatus.CANCEL_REQUESTED
     assert pending.launch == running.launch
+    assert pending.cancel_reason == "更换配置"
+    assert store.request_cancel(running.run_id, reason="duplicate") == pending
+    later = NOW + timedelta(seconds=10)
+    stopped = store.transition(running.run_id, JobStatus.CANCELLED, now=later)
+    assert stopped.finished_at == later and stopped.cancel_requested_at == NOW
+    assert QueueStore(tmp_path).get(running.run_id).cancel_reason == "更换配置"
 
 
 @pytest.mark.parametrize("terminal", [JobStatus.SUCCEEDED, JobStatus.FAILED])

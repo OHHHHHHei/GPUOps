@@ -2,7 +2,7 @@
 
 from gpuops import __version__
 
-CLI_API_VERSION = "gpuops.cli/v1"
+CLI_API_VERSION = "gpuops.cli/v2"
 
 
 def release_mismatch_message(
@@ -12,7 +12,8 @@ def release_mismatch_message(
     worker = worker_release or "unknown"
     return (
         f"GPUOps versions must match (client: {client}, worker: {worker}). "
-        f"Run `gpuops deploy install --server {server_id}`."
+        "Update the older side. Only deploy from an up-to-date client with approval "
+        f"using `gpuops deploy install --server {server_id}`."
     )
 
 

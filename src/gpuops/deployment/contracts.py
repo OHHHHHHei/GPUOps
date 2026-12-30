@@ -41,10 +41,6 @@ class DeploymentArtifact:
         return self.path.name
 
 
-# Kept for callers that construct or inspect the original wheel-only artifact.
-WheelArtifact = DeploymentArtifact
-
-
 @dataclass(frozen=True, slots=True)
 class ReleaseInfo:
     release_id: str

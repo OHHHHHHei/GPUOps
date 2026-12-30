@@ -19,11 +19,14 @@ def test_bundled_agent_files_resolve_the_skill_references() -> None:
         "docs/AGENT_GUIDE.md",
         "docs/CLI_CONTRACT.md",
         "docs/PROGRESS.md",
+        "docs/CHECKPOINTS.md",
+        "docs/JOB_HEALTH.md",
         "docs/NOTIFICATIONS.md",
         "docs/FOLLOWUPS.md",
         "examples/job.example.json",
         "examples/followup.example.json",
         "examples/progress.example.py",
+        "examples/checkpoint.example.py",
     } <= bundled.keys()
     assert all(content.strip() for content in bundled.values())
     assert 'version = "' + __version__ + '"' in project_files()["pyproject.toml"]
@@ -40,12 +43,16 @@ def test_source_archive_restores_build_sources_without_installed_caches(tmp_path
             "README.md",
             "LICENSE",
             "src/gpuops/worker/runtime.py",
+            "src/gpuops/worker/path_probe.py",
             "src/gpuops/deployment/_bootstrap/manage.py",
             "src/gpuops/bundled.py",
             "src/gpuops/web/static/app.js",
             "skills/gpu-infra/SKILL.md",
             "docs/CLI_CONTRACT.md",
             "examples/progress.example.py",
+            "docs/CHECKPOINTS.md",
+            "docs/JOB_HEALTH.md",
+            "examples/checkpoint.example.py",
         } <= names
         assert not any("__pycache__" in name or "/_bundled/" in name for name in names)
         assert all(item.isfile() for item in archive.getmembers())

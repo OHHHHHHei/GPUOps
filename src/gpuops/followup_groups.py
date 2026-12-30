@@ -13,19 +13,20 @@ from pydantic import Field, model_validator
 from gpuops.contracts import RunId
 from gpuops.control import RemoteTarget
 from gpuops.file_io import atomic_write_bytes
+from gpuops.followup_delivery import adapter_session_id
 from gpuops.followups import (
+    UNREADABLE_FOLLOWUP,
     Followup,
     FollowupStore,
-    JobKey,
-    JobObservations,
     completion_message,
-    job_key,
-    job_outcome,
 )
+from gpuops.local_index import invalidate_idle_index
 from gpuops.models import JobRecord, StrictModel, utc_now
+from gpuops.watch import JobKey, JobObservations, flag_reused_results, job_key, job_outcome
 
 GroupMode = Literal["per_job", "all_terminal"]
 NotifyMode = Literal["none", "terminal", "analysis_complete"]
+DEFAULT_ACTION = "Review results or failures and report here within the agreed scope."
 
 
 class RemoteJob(StrictModel):
@@ -35,6 +36,7 @@ class RemoteJob(StrictModel):
     server_id: str
     ssh_host: str
     job: JobRecord | None = None
+    observation: dict[str, Any] | None = None
     error: str | None = None
     event_id: str | None = None
 
@@ -118,14 +120,15 @@ class GroupStore:
         for path in sorted(self.directory.glob("*.json")):
             try:
                 groups.append(GroupRecord.model_validate_json(path.read_bytes()))
-            except (OSError, ValueError) as error:
-                invalid.append({"path": str(path), "error": str(error)})
+            except (OSError, ValueError):
+                invalid.append({"path": str(path), "error": UNREADABLE_FOLLOWUP})
         return groups, invalid
 
     def list(self) -> list[GroupRecord]:
         return self.scan()[0]
 
     def save(self, group: GroupRecord) -> None:
+        invalidate_idle_index(self.directory)
         atomic_write_bytes(self._path(group.id), group.model_dump_json(indent=2).encode())
 
 
@@ -140,10 +143,14 @@ def _member_set(group: GroupRecord) -> frozenset[tuple[str, str, str]]:
 def _same_registration_target(
     existing: GroupRecord,
     candidate: GroupRecord,
+    shortcut: bool,
 ) -> bool:
-    target = (existing.harness, existing.thread_id, existing.workspace)
-    if target != (candidate.harness, candidate.thread_id, candidate.workspace):
+    if existing.harness != candidate.harness or existing.workspace != candidate.workspace:
         return False
+    if adapter_session_id(existing.harness, existing.thread_id) != candidate.thread_id:
+        return False
+    if shortcut:
+        return _member_set(existing) == _member_set(candidate)
     if candidate.name is not None:
         return existing.name == candidate.name
     return existing.name is None and _member_set(existing) == _member_set(candidate)
@@ -176,6 +183,7 @@ def create_group(
     resume: bool = True,
     context: dict[str, str] | None = None,
     name: str | None = None,
+    shortcut: bool = False,
     on_registered: Callable[[], None] | None = None,
 ) -> GroupRecord:
     """Register a durable group and preallocate stable event IDs."""
@@ -203,14 +211,24 @@ def create_group(
     )
     # Group and event mutations share one lock, avoiding a second lock order.
     with event_store.lock():
-        for existing in store.list():
-            if not _same_registration_target(existing, candidate):
+        groups = store.list()
+        if shortcut:
+            # A newer named group can supersede a stopped registration.
+            groups.sort(key=lambda group: group.stopped)
+        for existing in groups:
+            if not _same_registration_target(existing, candidate, shortcut):
                 continue
             if existing.stopped:
                 raise ValueError(
                     "this follow-up group is stopped; use a new group name to register another"
                 )
             differences = _registration_differences(existing, candidate)
+            if shortcut:
+                # An abbreviated retry must not overwrite richer registration settings.
+                required = {"resume", "mode"}
+                if action != DEFAULT_ACTION:
+                    required.add("action")
+                differences = [key for key in differences if key in required]
             if differences:
                 raise ValueError(
                     "this follow-up group already exists with different settings: "
@@ -260,10 +278,17 @@ def _create_event(
         group_id=group.id,
         mode=group.mode,
         context=dict(group.context),
-        outcomes=[job_outcome(item.server_id, item.run_id, item.job) for item in group.members],
+        outcomes=[
+            {
+                **job_outcome(item.server_id, item.run_id, item.job),
+                **({"observation": item.observation} if item.observation else {}),
+            }
+            for item in group.members
+        ],
         resume=group.resume,
         notify=group.notify,
     )
+    flag_reused_results(event.outcomes)
     if group.resume:
         event.message = completion_message(event)
     events.save(event)
@@ -308,7 +333,10 @@ def pending_group_events(records: list[GroupRecord], events: FollowupStore) -> i
 
 
 def apply_group_observations(
-    groups: GroupStore, events: FollowupStore, observations: JobObservations
+    groups: GroupStore,
+    events: FollowupStore,
+    observations: JobObservations,
+    details: dict[JobKey, dict[str, Any]] | None = None,
 ) -> None:
     """Apply observations to current group records and create eligible events under the lock."""
     for group in groups.list():
@@ -317,7 +345,8 @@ def apply_group_observations(
         changed = False
         newly_terminal = []
         for member in _pending_members(group, events):
-            result = observations.get(job_key(member.server_id, member.ssh_host, member.run_id))
+            key = job_key(member.server_id, member.ssh_host, member.run_id)
+            result = observations.get(key)
             if result is None:
                 continue
             changed = True
@@ -327,6 +356,7 @@ def apply_group_observations(
                 member.job = result
                 member.error = None
                 if result.status.terminal:
+                    member.observation = details.get(key) if details else None
                     newly_terminal.append(member)
         if changed:
             groups.save(group)
@@ -361,9 +391,9 @@ def summarize_group(record: GroupRecord, events: FollowupStore) -> dict[str, Any
             continue
         try:
             event = events.get(event_id)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             event_rows.append(
-                {"id": event_id, "status": "invalid", "exists": True, "error": str(error)}
+                {"id": event_id, "status": "invalid", "exists": True, "error": UNREADABLE_FOLLOWUP}
             )
             event_models.append(None)
             continue
@@ -444,7 +474,7 @@ def stop_group(
             if not _event_exists(events, event_id):
                 continue
             event = events.get(event_id)
-            if event.status in {"waiting", "ready"} or (
+            if event.status == "ready" or (
                 event.status == "observed" and event.email_sent_at is None
             ):
                 event.status = "stopped"

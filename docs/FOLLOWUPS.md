@@ -20,17 +20,52 @@ test chats, recalled earlier context, read saved fixture metrics, and displayed
 analysis in those same desktop conversations. See the desktop boundaries below
 for the exact tested scope; these integrations remain experimental.
 
+## Choose one way to resume the chat
+
+`submit` starts no follow-up. A turn that stays active or an Agent background
+task or trigger that will resume this chat already covers completion. Skip
+registration in that case. Otherwise register a single group, save its ID,
+and let the checker wait. An initial check for launch failures is compatible
+with either approach.
+
+Use one `all_terminal` group for a comparison. It waits for every member,
+including a slow or queued one. Use `per_job` when each individual result
+needs a separate action. Ten jobs in this mode can queue ten messages.
+
+When switching to a native wait, stop the pending group first. When switching
+to GPUOps, stop the native wait first. Stopping a group cannot recall queued
+messages. If a message arrives after analysis, acknowledge it in the original
+chat and use the existing analysis for completion. Skip duplicate deliveries
+when `first_receipt` is false.
+
 ## Register work
 
-The original single-job command remains available:
+After the intended submissions are accepted, choose one of the following
+commands from the original supported chat on macOS.
 
 ```sh
-gpuops followup add RUN_ID \
-  --action 'Read metrics.json, compare the saved baseline, update the research record and report here.' \
-  --json
+gpuops followup register --batch BATCH_ID --json
+gpuops followup register --run-id A --run-id B --action "Compare validation scores" --json
 ```
 
-For groups, prepare a strict `gpuops.followup/v1` JSON document and register it:
+Both commands return immediately after registration. Omit `--action` to
+review the results or failures in the agreed scope. With run IDs, an optional
+`--server ID` applies to every member. Each shortcut requests one event
+when all members finish, including failures and cancellations. Later batch
+submissions are excluded. Check `skipped_indices` for invalid manifests.
+
+When `armed` is true the checker is loaded and has pending work. End the
+turn and leave waiting to GPUOps. A false value can mean the event has
+already progressed. Check status first. If `background_error` is present,
+retry the same command. Repeating a registration with the same members in
+the same chat and workspace preserves the original action by default.
+A different explicit action is a conflict. Check `existing_followup_ids`
+before relying on overlapping registrations. Only an ACK confirms receipt.
+
+Use a document for a named group, per-job delivery, email, extra context
+or an explicit destination. Use a flat JSON object of string keys and
+string values for `context`. Put instructions in `action`. For a simple
+request the registration shortcuts accept `--action TEXT` directly.
 
 ```sh
 gpuops followup register examples/followup.example.json --json
@@ -56,23 +91,37 @@ gpuops followup register examples/followup.example.json --json
 }
 ```
 
+You can replace the entire `jobs` field with `"batch_id": "my-comparison"`.
+Registration snapshots accepted entries on this controller. It rejects
+unconfirmed submissions and reports invalid manifests as `skipped_indices`.
+Appending jobs later does not change an existing group. A saved event carries
+the result check observed when each job reached its terminal state.
+Refresh these snapshots before analysis using `batch ID` or `job RUN_ID`.
+When multiple members use the same output path on one server,
+`result_path_reused` warns that the latest file may belong to a later run.
+
+Add `--needs-user` to `followup complete EVENT_ID --summary TEXT --json` to
+highlight a decision in the project recap. Use `followup resolve EVENT_ID --json`
+to clear that flag without changing the conclusion or sending another message.
+
 Each `jobs` entry requires a `run_id`. `server_id` may be omitted when this
 client's submission journal records the original destination; otherwise it is
 required. A supplied server cannot conflict with the journal. Members may span
 different registered SSH servers.
 
-`target` can be omitted when registering from the original desktop chat:
+Omit `target` when registering from a supported chat.
 
 | Harness | Session source |
 | --- | --- |
+| `orca-chat` | `ORCA_AGENT_SESSION_ID` when `ORCA_STRUCTURED_SESSION=1` and the Mac has an `orca-chat` adapter |
 | `codex-desktop` | `CODEX_THREAD_ID` |
 | `claude-desktop` | `CLAUDE_CODE_SESSION_ID`, with `CLAUDE_CODE_ENTRYPOINT=claude-desktop` |
 | `antigravity` | `ANTIGRAVITY_CONVERSATION_ID` |
 
 An ambiguous or missing origin requires explicit `target.harness` and
 `target.session_id`; GPUOps never guesses from the project directory. Explicit
-values cannot contradict that Harness's current session. External adapters use
-an explicit target. `resume: false` needs no session discovery.
+values cannot contradict that Harness's current session. Other external
+adapters require an explicit target. `resume: false` needs no session discovery.
 
 `target.workspace` defaults to the current directory for Codex and Claude. For
 Antigravity it defaults to the original conversation's project directory from
@@ -100,8 +149,8 @@ Both modes treat `succeeded`, `failed`, and `cancelled` as terminal evidence:
 - `all_terminal` preallocates one stable event ID and waits until every member
   is terminal. It then emits one event containing every observed outcome.
 - `per_job` preallocates one stable event ID per member and emits that member's
-  event as soon as it becomes terminal. The event also contains the group's
-  latest observations, including members that are still nonterminal.
+  event as soon as it becomes terminal. Only that member counts in the chat
+  notification and first ACK. The event and adapter retain the group snapshot.
 
 An unavailable server, a missing job, or a nonterminal status is not completion.
 The error is retained on the member and checked again later. Existing terminal
@@ -120,6 +169,67 @@ gpuops followup check --json
 scheduled checker. It skips Worker alerts and exits if another round is already
 running. Use `gpuops background status --json` for the last round's elapsed time,
 SSH calls, queried servers and jobs, pending work, and errors.
+The separate `unacknowledged` count covers queued events still awaiting
+receipt. These do not cause retries or keep the checker running.
+
+CLI v2 lists ten recent groups or ungrouped events per page. Each group
+appears once. Use `--offset` with `next_offset` for the next page. Use
+`show ID` for the action and outcomes. Reserve `list --full` for exporting
+history outside the model context. Check `first_receipt` even on a short ACK.
+An earlier summary may be abbreviated with `summary_truncated: true`.
+
+### Check a missing receipt
+
+Run `gpuops followup show GROUP_ID --receipt-only --json` to check event
+counts before delivery. A preallocated ID can still be `pending` with no
+event file. Once the event exists, use
+`gpuops followup show EVENT_ID --receipt-only --json` to see whether the
+original chat acknowledged it. `queued` indicates transport acceptance.
+`received` and `completed` indicate a recorded receipt.
+
+Read the complete JSON and exit code of a registration or ACK before
+filtering it. A pipeline can hide a failure or truncate a successful
+first receipt. Checking status never claims an event. If the ACK reply was
+lost, use the event state to decide how to recover.
+
+| State | In the original chat |
+|---|---|
+| `sending`, `queued`, `delivery_unknown` | If the message arrived, retry its ACK. Require `ok` and `first_receipt` before starting work. |
+| `received` | Check the turn's own history against the event ID and receipt time. Only resume an interrupted analysis when you can confirm this turn claimed it and no other handler is active. Otherwise stop. |
+| `completed` | Read the saved summary and reuse it. |
+
+Use `gpuops followup show EVENT_ID --json` to recover the registered task,
+its limits and results or an existing summary. For `per_job`, handle only
+the triggering member. A second ACK cannot recover the first receipt.
+
+### Check whether jobs already have a follow-up
+
+Before registering or starting another wait, look up the jobs in the local
+records. Repeat `--run-id` for a batch.
+
+```sh
+gpuops followup list --run-id baseline-01 --run-id candidate-01 --json
+```
+
+The result contains only matching registrations and leaves out actions,
+context, analysis summaries and SSH hosts. Use `show ID --full` for the full record.
+It contacts no server, so job states are those last seen by the checker.
+
+- `groups` lists each group covering a requested job. `jobs` holds the
+  matching members and `events` their events. An event that does not exist yet
+  is `pending`. If `job_count` exceeds the number of listed `jobs`, stopping
+  the group also affects other experiments.
+- `followups` lists matching events without a readable group, including old
+  single-job registrations.
+- `active: true` means an event is still to come, is being delivered, or is
+  queued without a receipt. With `resume: false` it never reaches a chat.
+  Received, completed, observed and stopped events are inactive. While
+  follow-ups are paused, active work stays put until they are enabled again.
+- Compare `harness` and `thread_id` with the current session to tell whether
+  the registration returns to this chat.
+- `unmatched_run_ids` have no readable registration. `invalid_records` names
+  each unreadable file by ID. `mentioned_run_ids` lists the requested jobs found
+  in its text, and an empty list does not rule out a match in a damaged file.
 
 `show` and `stop` accept either a group ID or an event ID. `retry`,
 `acknowledge`, and `complete` operate on event IDs. Stopping a group prevents
@@ -128,7 +238,7 @@ cannot recall a message already accepted by a Harness adapter. An explicit
 `stop GROUP_ID` reports group status `stopped`. Stopping an individual event
 instead derives `delivery_stopped` when all planned events are stopped, or
 `partially_stopped` when other group events remain active. Group summaries omit
-the saved job/message bodies; use `show EVENT_ID` for the full event.
+the saved job/message bodies; use `show EVENT_ID --full` for the full event.
 
 ## Session continuation and human notification are independent
 
@@ -149,11 +259,6 @@ block terminal email. A failed email is retried after 1 minute, then 2, 4, and
 so on up to once an hour, so a wrong password does not trigger repeated SMTP
 logins every check; `email_error`, `email_attempts`, and `email_next_attempt_at`
 show the retry state. SMTP acceptance does not prove inbox delivery.
-
-The Harness message for a `per_job` event names its triggering job's
-`server_id`, `run_id`, `status`, and `exit_code`. An `all_terminal` message omits
-these single-job fields and lists every outcome in `jobs`, so the last job to
-finish is not mistaken for the group's result.
 
 Configure the client-side follow-up account once:
 
@@ -186,7 +291,6 @@ Delivery acceptance and completed analysis are separate states:
 
 | Event state | Evidence |
 | --- | --- |
-| `waiting` | Registered single-job event; no terminal result observed. |
 | `ready` | Completion event saved; delivery pending or retrying. |
 | `sending` | Adapter invocation in progress. |
 | `queued` | Transport accepted the message; for Claude this means the socket write completed, not model receipt. |
@@ -196,7 +300,10 @@ Delivery acceptance and completed analysis are separate states:
 | `observed` | `resume: false`; the terminal observation was recorded without Harness delivery. |
 | `stopped` | Future/pending delivery was stopped; the experiment itself is unchanged. |
 
-The delivered message asks the target Agent to record both milestones:
+The two-line chat message carries status counts and the ACK command.
+Only the first successful ACK returns the registered action in the default
+view. Keep the task and limits in `action`, with optional background in
+`context`. The Agent records receipt and completion separately.
 
 ```sh
 gpuops followup acknowledge EVENT_ID --json
@@ -205,9 +312,18 @@ gpuops followup acknowledge EVENT_ID --json
 gpuops followup complete EVENT_ID --summary 'Brief findings and record location.' --json
 ```
 
-Built-in desktop routes infer the current session for ACK, completion, and
-retry. A conflicting current session is rejected. For an external adapter,
-provide the exact registered session ID:
+For up to ten jobs the ACK identifies each run and flags exceptions. Larger
+groups return counts, up to ten exceptions and `omitted_outcomes`. For a large
+group run `details_command` to read the original members before comparison.
+For a smaller group with saved context the command uses
+`show EVENT_ID --context-only --json` to fetch just that context. The same
+flag accepts a group ID. Check current results against the original members.
+A batch may have grown since registration. Use `complete_command` with your
+own summary.
+
+Built-in desktop routes and structured Orca chats infer the current session
+for ACK, completion and retry. A conflicting current session is rejected.
+Other external adapters need the exact registered session ID.
 
 ```sh
 gpuops followup acknowledge EVENT_ID --session SESSION_ID --json
@@ -291,6 +407,29 @@ delivery. They are not idempotent transports. App upgrades may change their
 internal discovery formats. There is no fallback that starts a separate CLI
 conversation and reports it as the original desktop chat.
 
+## Orca chats
+
+Register from the original structured Orca chat with the same document used
+for other clients. GPUOps uses the outer Orca UUID ahead of nested Codex or
+Claude IDs. It does not infer an Orca chat from a terminal, a folder or a
+provider thread ID alone. Missing or invalid Orca IDs block automatic
+registration in a structured chat. If the tool environment supplies no ID,
+provide the known original `target.harness` and `target.session_id` explicitly
+and use `--session` for receipts. An explicit harness selects its own route. For an explicit Orca ID, a raw UUID or `orca_session_id:UUID`
+is accepted and must agree with the current Orca chat.
+
+Session discovery is built into the controller. Delivery uses a configured
+[external adapter](#external-harness-adapter-protocol) named `orca-chat`.
+In the original chat, run `gpuops followup capabilities --json`. Look for
+`detected_harness: orca-chat` and check for `origin_error`. Missing adapter
+configuration blocks registration. The capability check does not send a
+message. Only a receipt from the original chat proves that the message arrived.
+
+Existing registrations keep their saved routes. In an Orca chat, `wait` can
+also warn about an overlapping registration bound to the nested provider.
+No re-registration is needed. The original chat can acknowledge and complete
+without `--session`. Old messages that supply the matching ID remain valid.
+
 ## Codex Desktop boundary
 
 The built-in `codex-desktop` route calls `codex queue --thread ... --message ...`.
@@ -362,7 +501,7 @@ stdin, and waits up to 30 seconds. The request is:
       "remote_workspace": "/srv/project"
     }
   ],
-  "message": "Full follow-up message for the target Agent"
+  "message": "Short notification and ACK command for the target Agent"
 }
 ```
 
@@ -418,6 +557,14 @@ Private controller state is stored under
 `~/.local/state/gpuops/followups/`; adapter and follow-up mail configuration is
 under `~/.config/gpuops/`. It is not copied to Workers or committed with the
 research project.
+
+After a clean check with nothing to deliver or monitor, the checker saves
+`.gpuops-idle.json` with run-to-record lookups and the unacknowledged count. The next
+round can skip unchanged history while still checking enabled Worker
+alerts. Registration, acknowledgement and status updates invalidate this
+index before atomically replacing records. Missing or unreadable indexes
+fall back to the stored records. Adapter-dependent retries always check
+the current configuration.
 
 `gpuops followup disable` pauses new follow-up deliveries and retains all
 records. A send already in progress can finish. Use `gpuops followup enable`

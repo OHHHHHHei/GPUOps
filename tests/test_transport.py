@@ -76,6 +76,22 @@ def job_payload(run_id: str, *, status: str = "queued") -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"), [(255, "transport_error"), (127, "remote_command_failed")]
+)
+def test_wait_can_distinguish_a_disconnection_from_a_missing_command(code, expected):
+    import asyncio
+
+    class FailedSsh:
+        async def run_command(self, host, *args, **kwargs):
+            return SSHResult(host, code, "", "offline or missing", 0.0)
+
+    transport = SshWorkerTransport(ssh=FailedSsh())
+    with pytest.raises(RemoteWorkerError) as caught:
+        asyncio.run(transport.watch(RemoteTarget("gpu01", "lab-gpu01"), ["a"]))
+    assert caught.value.code == expected
+
+
 def test_submit_uses_fixed_remote_command_and_validates_record() -> None:
     job_spec = spec()
 
@@ -166,8 +182,9 @@ def test_start_checks_installed_release_without_requiring_a_running_worker(match
             return response(request, {"status": "unavailable", "worker": {"ready": False}})
         return {
             "api_version": RPC_API_VERSION,
+            "request_id": request["request_id"],
             "ok": False,
-            "error": {"code": "invalid_envelope", "message": "unexpected envelope fields: release"},
+            "error": {"code": "version_mismatch", "message": "upgrade the server CLI"},
         }
 
     ssh = FakeSsh(factory)
@@ -245,25 +262,17 @@ def test_submit_preserves_definitive_remote_rejection_code() -> None:
     assert isinstance(captured.value, RemoteWorkerError)
 
 
-@pytest.mark.parametrize("source", ["older_envelope", "installed_cli", "running_worker"])
-def test_submit_classifies_release_mismatch_as_definitive(source) -> None:
+def test_submit_classifies_release_mismatch_as_definitive() -> None:
     import asyncio
 
     def factory(request):
         assert request["release"] == __version__
-        error = "GPUOps versions must match; run gpuops deploy install --server gpu01"
-        if source in {"installed_cli", "running_worker"}:
-            # The remote submit reports both an old CLI and an old running Worker.
-            return {
-                "api_version": RPC_API_VERSION,
-                "request_id": request["request_id"],
-                "ok": False,
-                "error": {"code": "version_mismatch", "message": error},
-            }
+        error = "GPUOps versions must match. Run gpuops deploy install --server gpu01"
         return {
             "api_version": RPC_API_VERSION,
+            "request_id": request["request_id"],
             "ok": False,
-            "error": {"code": "invalid_envelope", "message": "unexpected envelope fields: release"},
+            "error": {"code": "version_mismatch", "message": error},
         }
 
     ssh = FakeSsh(factory)

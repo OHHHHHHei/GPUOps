@@ -1,0 +1,321 @@
+"""Read-only project handoff and windowed resource accounting."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from gpuops.batches import scan_batches
+from gpuops.cli_errors import error_payload
+from gpuops.control import RemoteTarget
+from gpuops.followups import FollowupStore
+from gpuops.history import RecapItem, RecapPage
+from gpuops.models import JobStatus, parse_duration, utc_now
+from gpuops.watch import flag_reused_results
+
+Row = dict[str, Any]
+
+
+class RecapTransport(Protocol):
+    async def recap_page(
+        self, target: RemoteTarget, *, since: datetime, project: str | None, cursor: str | None
+    ) -> RecapPage: ...
+
+
+async def _recent(
+    transport: RecapTransport,
+    target: RemoteTarget,
+    since: datetime,
+    project: str | None,
+    now: datetime,
+) -> tuple[list[Row], list[Row]]:
+    # Keep earlier pages if a host disconnects. A job may finish during paging.
+    jobs: dict[str, Row] = {}
+    errors: list[Row] = []
+    cursor = None
+    try:
+        while True:
+            page = await transport.recap_page(target, since=since, project=project, cursor=cursor)
+            errors.extend(dict(e, server_id=target.server_id) for e in page.errors)
+            for item in page.jobs:
+                jobs[item.summary.run_id] = _job_row(target, item, since, now)
+            if not page.next_cursor:
+                break
+            cursor = page.next_cursor
+    except Exception as error:
+        detail = error_payload(error)
+        errors.append(
+            {
+                "server_id": target.server_id,
+                "scope": "recap",
+                "error": detail["error"],
+                "error_code": detail["error_code"],
+            }
+        )
+    return list(jobs.values()), errors
+
+
+def _job_row(target: RemoteTarget, item: RecapItem, since: datetime, now: datetime) -> Row:
+    summary = item.summary
+    row: Row = {
+        "server_id": target.server_id,
+        "run_id": summary.run_id,
+        **item.details,
+        "exit_code": item.exit_code,
+        "console_incomplete": item.console_incomplete,
+    }
+    if item.observation is not None:
+        row["observation"] = item.observation
+    if item.observation_error:
+        row["observation_error"] = item.observation_error
+    # Lifetime cause totals cannot be divided at an arbitrary window boundary.
+    if item.queue_wait and summary.created_at >= since:
+        row["queue_wait"] = item.queue_wait
+    started = summary.started_at
+    end = min(summary.finished_at or now, now)
+    seconds = max(0.0, (end - max(started, since)).total_seconds()) if started else 0.0
+    wait = max(0.0, (min(started or end, now) - max(summary.created_at, since)).total_seconds())
+    row.update(
+        name=summary.name,
+        project=summary.project,
+        status=summary.status.value,
+        started_at=started.isoformat() if started else None,
+        finished_at=summary.finished_at.isoformat() if summary.finished_at else None,
+        created_at=summary.created_at.isoformat(),
+        allows_sharing=not summary.exclusive,
+        _cards=[summary.gpu_uuids.get(index, str(index)) for index in summary.allocated_gpus],
+        _span=(max(started, since), end) if started and seconds else None,
+        allocated_gpus=summary.allocated_gpus,
+        gpu_seconds=seconds * len(summary.allocated_gpus),
+        wait_seconds=wait,
+    )
+    issues = []
+    if summary.status == JobStatus.FAILED:
+        issues.append("failed")
+    if row.get("console_incomplete"):
+        issues.append("console_incomplete")
+    if row.get("observation_error"):
+        issues.append("unobserved")
+    observation = row.get("observation", {})
+    if (health := observation.get("health", {}).get("status")) in {
+        "possibly_stalled",
+        "possibly_not_exiting",
+        "waiting_for_space",
+    }:
+        issues.append(health)
+    if (result := observation.get("result", {}).get("status")) in {
+        "stale",
+        "changed_after_finish",
+        "missing",
+        "unavailable",
+    }:
+        issues.append(f"result_{result}")
+    row["issues"] = issues
+    return row
+
+
+def _card_hours(rows: list[Row]) -> float:
+    """Union job intervals per device so simultaneous shared runs only count once."""
+    spans: dict[tuple[str, str], list[tuple[datetime, datetime]]] = defaultdict(list)
+    for row in rows:
+        if row["_span"]:
+            for card in row["_cards"]:
+                spans[row["server_id"], card].append(row["_span"])
+    seconds = 0.0
+    for intervals in spans.values():
+        until = None
+        for start, end in sorted(intervals):
+            if until is None or end > until:
+                seconds += (end - (max(start, until) if until else start)).total_seconds()
+                until = end
+    return round(seconds / 3600, 4)
+
+
+def _account(rows: list[Row]) -> Row:
+    by_status: Counter[str] = Counter()
+    by_server: Counter[str] = Counter()
+    blockers: Counter[str] = Counter()
+    observed = 0
+    measured_wait = 0.0
+    for row in rows:
+        by_status[row["status"]] += row["gpu_seconds"]
+        by_server[row["server_id"]] += row["gpu_seconds"]
+        if wait := row.get("queue_wait"):
+            blockers.update(wait["blocker_seconds"])
+            observed += 1
+            measured_wait += wait["wait_seconds"]
+    result: Row = {
+        "count": len(rows),
+        "counts": dict(Counter(row["status"] for row in rows)),
+        "issues": sum(bool(row["issues"]) for row in rows),
+        "card_hours": _card_hours(rows),
+        "job_gpu_hours": round(sum(by_status.values()) / 3600, 4),
+        "sharing_allowed_gpu_hours": round(
+            sum(row["gpu_seconds"] for row in rows if row["allows_sharing"]) / 3600, 4
+        ),
+        "gpu_hours_by_status": {name: round(value / 3600, 4) for name, value in by_status.items()},
+        "gpu_hours_by_server": {name: round(value / 3600, 4) for name, value in by_server.items()},
+        "wait_hours": round(sum(row["wait_seconds"] for row in rows) / 3600, 4),
+    }
+    if observed:
+        result["queue_wait"] = {
+            "jobs": observed,
+            "wait_seconds": round(measured_wait, 3),
+            "blocker_seconds": {k: round(v, 3) for k, v in blockers.most_common()},
+        }
+    return result
+
+
+def _notes(
+    rows: list[Row], root: Path, *, include_open: bool = True
+) -> tuple[dict[str, list[Row]], int]:
+    """Keep a group conclusion once per project. A per-job event belongs to its own job only."""
+    notes: dict[str, list[Row]] = defaultdict(list)
+    index = {(row["server_id"], row["run_id"]): row["project"] for row in rows}
+    invalid_count = 0
+    records = root / "followups/records"
+    if records.is_dir():
+        events, invalid = FollowupStore(records).scan()
+        invalid_count = len(invalid)
+        for event in events:
+            if event.status != "completed" or not event.summary:
+                continue
+            keys = {(event.server_id, event.run_id)}
+            if event.mode == "all_terminal":
+                keys.update(
+                    (item["server_id"], item["run_id"])
+                    for item in event.outcomes
+                    if isinstance(item.get("server_id"), str)
+                    and isinstance(item.get("run_id"), str)
+                )
+            projects = {index[key] for key in keys if key in index}
+            if include_open and event.needs_user and event.job:
+                projects.add(event.job.spec.project)
+            for project in projects:
+                notes[project].append(
+                    {
+                        "source": "followup",
+                        "id": event.id,
+                        "summary": event.summary,
+                        "needs_user": event.needs_user,
+                        "at": (event.completed_at or event.created_at).isoformat(),
+                    }
+                )
+    batches, unreadable = scan_batches(root / "control-journal/batches")
+    invalid_count += len(unreadable)
+    visible = {(row.get("batch_id"), row["run_id"]) for row in rows}
+    for batch in batches:
+        if not batch.note:
+            continue
+        projects = {
+            item.spec.project
+            for item in batch.items
+            if item.spec
+            and ((include_open and batch.needs_user) or (batch.batch_id, item.run_id) in visible)
+        }
+        for project in projects:
+            notes[project].append(
+                {
+                    "source": "batch",
+                    "id": batch.batch_id,
+                    "summary": batch.note,
+                    "needs_user": batch.needs_user,
+                    "at": (batch.note_at or batch.updated_at).isoformat(),
+                }
+            )
+    return notes, invalid_count
+
+
+def window_start(now: datetime, since: str) -> datetime:
+    try:
+        return now - parse_duration(since)
+    except OverflowError as error:
+        raise ValueError("recap window is too large") from error
+
+
+async def collect_recap(
+    transport: RecapTransport,
+    targets: Sequence[RemoteTarget],
+    *,
+    since: str = "24h",
+    project: str | None = None,
+    now: datetime | None = None,
+    state_root: Path | None = None,
+    include_open: bool = True,
+) -> Row:
+    now = now or utc_now()
+    start = window_start(now, since)
+    if project == "":
+        raise ValueError("project cannot be empty")
+    rows: list[Row] = []
+    errors: list[Row] = []
+    for recent, failures in await asyncio.gather(
+        *(_recent(transport, target, start, project, now) for target in targets)
+    ):
+        rows.extend(recent)
+        errors.extend(failures)
+    flag_reused_results(rows)
+    for row in rows:
+        if row.get("result_path_reused"):
+            row["issues"].append("result_path_reused")
+    notes, invalid = _notes(
+        rows, state_root or Path.home() / ".local/state/gpuops", include_open=include_open
+    )
+    if project:
+        notes = {name: values for name, values in notes.items() if name == project}
+    return project_view(rows, start, now, errors, notes, invalid)
+
+
+def project_view(
+    rows: list[Row],
+    start: datetime,
+    now: datetime,
+    errors: list[Row],
+    notes: dict[str, list[Row]],
+    invalid: int,
+) -> Row:
+    grouped: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        grouped[row["project"]].append(row)
+    for name in notes:
+        grouped.setdefault(name, [])
+    projects = []
+    for name, members in grouped.items():
+        members.sort(
+            key=lambda row: (
+                bool(row["issues"]),
+                row["finished_at"] or row["created_at"],
+                row["run_id"],
+            ),
+            reverse=True,
+        )
+        findings = sorted(
+            notes.get(name, []), key=lambda note: (note["needs_user"], note["at"]), reverse=True
+        )
+        projects.append(
+            {
+                "project": name,
+                **_account(members),
+                "jobs": members,
+                "notes": findings,
+                "needs_user": sum(note["needs_user"] for note in findings),
+            }
+        )
+    projects.sort(key=lambda item: (-item["needs_user"], -item["issues"], item["project"]))
+    totals = _account(rows)
+    for row in rows:
+        row.pop("_span")
+        row.pop("_cards")
+    return {
+        "from": start.isoformat(),
+        "to": now.isoformat(),
+        "partial": bool(errors or invalid),
+        "errors": errors,
+        "invalid_local_records": invalid,
+        "totals": totals,
+        "projects": projects,
+    }

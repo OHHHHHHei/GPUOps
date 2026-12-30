@@ -26,6 +26,7 @@ from gpuops.models import (
     JobStatus,
     JobSummary,
     LaunchInfo,
+    OutputDiskStatus,
     utc_now,
 )
 
@@ -112,7 +113,15 @@ class QueueStore:
 
     def _write_unlocked(self, record: JobRecord) -> None:
         target = self._path(record.run_id)
-        payload = (record.model_dump_json(indent=2) + "\n").encode("utf-8")
+        # Ordinary records stay readable after a failed upgrade restores the prior Worker.
+        exclude: dict[str, Any] = {}
+        if not record.console_incomplete:
+            exclude["console_incomplete"] = True
+        if record.output_disk_at_submission is None:
+            exclude["output_disk_at_submission"] = True
+        if record.spec.resources.output_disk is None:
+            exclude["spec"] = {"resources": {"output_disk"}}
+        payload = (record.model_dump_json(indent=2, exclude=exclude) + "\n").encode("utf-8")
         with self.storage.queue_write(len(payload)) as ensure_index_capacity:
             previous_signature = self.index.signature()
             atomic_write_bytes(target, payload, prefix=f".{record.run_id}.")
@@ -129,6 +138,7 @@ class QueueStore:
         now: datetime | None = None,
         *,
         run_id: str | None = None,
+        output_disk_at_submission: OutputDiskStatus | None = None,
     ) -> JobRecord:
         timestamp = now or utc_now()
         stable_run_id = run_id or (
@@ -146,6 +156,7 @@ class QueueStore:
             record = JobRecord(
                 run_id=stable_run_id,
                 spec=spec,
+                output_disk_at_submission=output_disk_at_submission,
                 created_at=timestamp,
                 updated_at=timestamp,
             )
@@ -294,6 +305,7 @@ class QueueStore:
         failure_reason: str | None | object = _UNSET,
         exit_code: int | None | object = _UNSET,
         launch_error: str | None | object = _UNSET,
+        console_incomplete: bool = False,
         now: datetime | None = None,
     ) -> JobRecord:
         timestamp = now or utc_now()
@@ -314,6 +326,7 @@ class QueueStore:
                 failure_reason=failure_reason,
                 exit_code=exit_code,
                 launch_error=launch_error,
+                console_incomplete=console_incomplete,
             )
 
     def request_cancel(
@@ -332,6 +345,11 @@ class QueueStore:
             record = self._read_unlocked(run_id)
             if record.status.terminal or record.status == JobStatus.CANCEL_REQUESTED:
                 return record
+            # The request and the state transition share one durable write. The
+            # Worker may confirm process exit much later than this first request.
+            record = record.model_copy(
+                update={"cancel_requested_at": timestamp, "cancel_reason": reason}
+            )
             target = (
                 JobStatus.CANCELLED
                 if record.status in {JobStatus.QUEUED, JobStatus.LEASED}
@@ -350,6 +368,7 @@ class QueueStore:
         failure_reason: str | None | object = _UNSET,
         exit_code: int | None | object = _UNSET,
         launch_error: str | None | object = _UNSET,
+        console_incomplete: bool = False,
     ) -> JobRecord:
         ensure_transition(record.status, target)
         updates: dict[str, Any] = {
@@ -367,6 +386,8 @@ class QueueStore:
             updates["exit_code"] = exit_code
         if launch_error is not _UNSET:
             updates["launch_error"] = launch_error
+        if console_incomplete:
+            updates["console_incomplete"] = True
         if target.terminal:
             updates["finished_at"] = timestamp
         updated = JobRecord.model_validate(record.model_copy(update=updates).model_dump())

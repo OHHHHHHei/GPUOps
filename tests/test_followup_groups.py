@@ -1,4 +1,3 @@
-import json
 from unittest.mock import Mock
 
 import pytest
@@ -11,8 +10,9 @@ from gpuops.followup_groups import (
     stop_group,
     summarize_group,
 )
-from gpuops.followups import FollowupStore, job_key
+from gpuops.followups import FollowupStore, completion_message
 from gpuops.models import JobRecord, JobSpec, JobStatus, utc_now
+from gpuops.watch import job_key
 
 
 def job(
@@ -42,16 +42,13 @@ def stores(tmp_path):
     return GroupStore(tmp_path / "root/groups"), FollowupStore(tmp_path / "root/events")
 
 
-def register(groups, events, members, **kwargs):
-    return create_group(
-        groups,
-        events,
-        members,
-        thread_id="chat-1",
-        workspace="/local/project",
-        action="Analyze the saved outcomes.",
-        **kwargs,
-    )
+def register(groups, events, members, **options):
+    defaults = {
+        "thread_id": "chat-1",
+        "workspace": "/local/project",
+        "action": "Analyze the saved outcomes.",
+    }
+    return create_group(groups, events, members, **{**defaults, **options})
 
 
 def observe(groups, events, *jobs):
@@ -66,6 +63,22 @@ def observe(groups, events, *jobs):
         apply_group_observations(groups, events, observations)
 
 
+def test_cancel_details_survive_group_delivery_without_becoming_a_failure(tmp_path):
+    groups, events = stores(tmp_path)
+    register(groups, events, [RemoteJob(run_id="a", server_id="gpu-a", ssh_host="host-a")])
+    at = utc_now()
+    record = job("a", JobStatus.CANCELLED).model_copy(
+        update={"cancel_requested_at": at, "cancel_reason": "对照配置已更新"}
+    )
+    observe(groups, events, record)
+    (event,) = events.list()
+    assert event.outcomes[0]["cancel_reason"] == "对照配置已更新"
+    assert event.outcomes[0]["cancel_requested_at"] == at.isoformat().replace("+00:00", "Z")
+    message = completion_message(event)
+    assert "1 cancelled" in message and "对照配置已更新" not in message
+    assert not event.trigger_outcomes()[0]["failure_reason"]
+
+
 def test_registration_is_idempotent_but_conflicts_and_stopped_names_are_explicit(tmp_path):
     groups, events = stores(tmp_path)
     members = [RemoteJob(run_id="a", server_id="gpu-a", ssh_host="host-a")]
@@ -76,15 +89,7 @@ def test_registration_is_idempotent_but_conflicts_and_stopped_names_are_explicit
     assert again == first
     assert again.event_id == first.event_id
     with pytest.raises(ValueError, match="different settings: action"):
-        create_group(
-            groups,
-            events,
-            members,
-            thread_id="chat-1",
-            workspace="/local/project",
-            action="Do something different.",
-            name="round-1",
-        )
+        register(groups, events, members, name="round-1", action="Do something different.")
     stop_group(groups, events, first.id)
     with pytest.raises(ValueError, match="stopped"):
         register(groups, events, members, name="round-1")
@@ -137,10 +142,6 @@ def test_all_terminal_cross_host_waits_for_every_success_failure_and_cancel(tmp_
     assert complete["completed"] is True and complete["status"] == "analysis_complete"
 
 
-def message_details(message: str) -> dict:
-    return json.loads(message[message.index("\n{") + 1 : message.index("\n}\n") + 2])
-
-
 @pytest.mark.parametrize("mode", ["all_terminal", "per_job"])
 def test_message_reports_one_job_status_only_for_per_job_events(tmp_path, mode):
     groups, events = stores(tmp_path)
@@ -164,16 +165,16 @@ def test_message_reports_one_job_status_only_for_per_job_events(tmp_path, mode):
         [record.event_id] if mode == "all_terminal" else [m.event_id for m in record.members]
     )
     for event_id in event_ids:
-        details = message_details(events.get(event_id).message)
-        assert [(row["run_id"], row["status"]) for row in details["jobs"]] == [
-            ("failed-first", "failed"),
-            ("succeeded-last", "succeeded"),
-        ]
+        event = events.get(event_id)
+        jobs = [(row["run_id"], row["status"]) for row in event.trigger_outcomes()]
         if mode == "all_terminal":
+            assert jobs == [("failed-first", "failed"), ("succeeded-last", "succeeded")]
             # The last member to finish succeeded; that must not read as the group result.
-            assert not {"run_id", "status", "exit_code"} & details.keys()
+            assert "1 failed, 1 succeeded" in event.message
         else:
-            assert details["status"] == events.get(event_id).job.status.value
+            assert f"1 {event.job.status.value}." in event.message
+            assert jobs == [(event.run_id, event.job.status.value)]
+            assert len(event.outcomes) == 2
 
 
 def test_per_job_creates_each_event_without_waiting_and_never_duplicates(tmp_path):
@@ -233,12 +234,11 @@ def test_offline_observation_is_retained_and_restart_creates_event_once(tmp_path
 
 def test_resume_false_records_observation_without_model_message(tmp_path):
     groups, events = stores(tmp_path)
-    record = create_group(
+    record = register(
         groups,
         events,
         [RemoteJob(run_id="run", server_id="gpu-a", ssh_host="host-a")],
         thread_id="",
-        workspace="/local/project",
         action="",
         harness="email-only",
         resume=False,
@@ -311,3 +311,4 @@ def test_bad_group_record_is_isolated(tmp_path):
 
     assert records == [valid]
     assert invalid[0]["path"] == str(bad)
+    assert "unexpected" not in invalid[0]["error"]

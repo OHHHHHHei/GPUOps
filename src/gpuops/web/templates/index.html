@@ -26,6 +26,8 @@
             aria-controls="view-overview" aria-selected="true">GPU 总览</button>
           <button class="tab-button" type="button" role="tab" data-view="queue"
             aria-controls="view-queue" aria-selected="false">作业队列<span class="count-badge" id="queue-count">0</span></button>
+          <button class="tab-button" type="button" role="tab" data-view="recap"
+            aria-controls="view-recap" aria-selected="false">项目回顾</button>
         </div>
       </nav>
 
@@ -138,6 +140,48 @@
           </aside>
         </div>
       </section>
+      <section class="view" id="view-recap" role="tabpanel" aria-labelledby="recap-heading" hidden>
+        <div class="queue-toolbar recap-toolbar">
+          <h2 id="recap-heading">项目回顾</h2>
+          <div class="history-controls">
+            <select id="recap-since" aria-label="回顾时段">
+              <option value="6h">近 6 小时</option>
+              <option value="24h" selected>近 24 小时</option>
+              <option value="7d">近 7 天</option>
+              <option value="30d">近 30 天</option>
+            </select>
+            <select id="recap-project" aria-label="筛选回顾项目"><option value="">全部项目</option></select>
+          </div>
+        </div>
+        <div id="recap-overview" aria-live="polite"></div>
+        <div id="recap-projects"></div>
+      </section>
     </main>
+
+    <dialog id="hold-dialog" aria-labelledby="hold-title" aria-describedby="hold-target hold-description">
+      <form id="hold-form">
+        <p id="hold-target"></p>
+        <h2 id="hold-title"></h2>
+        <p id="hold-description"></p>
+        <fieldset id="hold-fields">
+          <label>下一轮需要的显存
+            <span><input id="hold-memory" type="number" inputmode="decimal" required
+              min="0.0009765625" step="any" placeholder="例如 12.5" autofocus>GiB</span>
+          </label>
+          <label>占卡时长
+            <span><input id="hold-minutes" type="number" inputmode="numeric" required
+              min="1" max="30" step="1" value="30">分钟</span>
+          </label>
+          <p id="hold-size"></p>
+          <p>服务器将启动进程占用显存，最长 30 分钟。CUDA 还需少量额外空间，显存不足时占卡会失败。</p>
+          <p>这台服务器上的 GPUOps 作业选中此卡时会自动释放，也可手动提前释放。</p>
+        </fieldset>
+        <p id="hold-error" role="alert"></p>
+        <div class="hold-actions">
+          <button id="hold-back" type="button">返回</button>
+          <button id="hold-submit" type="submit">确认占卡</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

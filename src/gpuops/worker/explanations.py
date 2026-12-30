@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from gpuops.core.capacity import ALLOCATED_STATUSES, GpuJob, records_on_gpu
+from gpuops.core.output_disk import OutputDisks, output_warning
 from gpuops.core.queue import QueueStore
 from gpuops.core.resources import ResourceProbe
 from gpuops.core.scheduling import (
@@ -15,6 +16,7 @@ from gpuops.core.scheduling import (
     assess_gpu_wait,
     assess_schedule_window,
 )
+from gpuops.file_io import LOW_DISK_BYTES
 from gpuops.models import JobRecord, JobStatus
 
 
@@ -27,12 +29,21 @@ def explain_job(
     readiness_probe: Callable[[], tuple[bool, str]],
     clock: Callable[[], datetime],
     max_snapshot_age_seconds: float,
+    disk_free_bytes: int | None,
 ) -> dict[str, Any]:
     """Describe known blockers without changing queue or worker state."""
 
     now = clock()
+    low_disk = disk_free_bytes is not None and disk_free_bytes < LOW_DISK_BYTES
     if record.status != JobStatus.QUEUED:
-        return _explain_nonqueued(record, now, queue)
+        explanation = _explain_nonqueued(record, now, queue)
+        if low_disk and record.status in {JobStatus.LEASED, JobStatus.STARTING}:
+            explanation["message"] += (
+                " Server disk space is low. If a launch write fails, the Worker will retry."
+            )
+            explanation["details"]["disk_free_bytes"] = disk_free_bytes
+            explanation["next_action"] = "free_disk_space"
+        return explanation
 
     window = assess_schedule_window(record, server_id=server_id, now=now)
     if window.blocker == ScheduleBlocker.NOT_BEFORE:
@@ -80,6 +91,20 @@ def explain_job(
         return _unknown_explanation(now, error)
     if not ready:
         bounded_reason = _error_text(reason)
+        if low_disk:
+            # Restarting now would stop a worker that recovers by itself and
+            # could leave the replacement unable to write its state.
+            return _explanation(
+                waiting=True,
+                code="worker_unavailable",
+                message=(
+                    f"Background worker is unavailable: {bounded_reason}. "
+                    "Server disk space is low; free space first, then check again."
+                ),
+                observed_at=now,
+                details={"worker_reason": bounded_reason, "disk_free_bytes": disk_free_bytes},
+                next_action="free_disk_space",
+            )
         return _explanation(
             waiting=True,
             code="worker_unavailable",
@@ -90,6 +115,22 @@ def explain_job(
         )
 
     try:
+        active = queue.list(set(ALLOCATED_STATUSES))
+    except Exception as error:
+        return _unknown_explanation(now, error)
+    disk = record.spec.resources.output_disk
+    check = OutputDisks(active).check(disk) if disk is not None else None
+    if check is not None and check.status != "ready":
+        unavailable = check.status == "unavailable"
+        return _explanation(
+            waiting=True,
+            code="output_disk_unavailable" if unavailable else "insufficient_output_space",
+            message=output_warning(check),
+            observed_at=now,
+            details={"output_disk": check.model_dump(mode="json")},
+            next_action="check_output_directory" if unavailable else "free_disk_space",
+        )
+    try:
         snapshot = resource_probe.snapshot()
     except Exception as error:
         return _unknown_explanation(now, error)
@@ -98,10 +139,6 @@ def explain_job(
         snapshot_error = snapshot.error or "GPU snapshot is stale or does not match this worker"
         return _unknown_explanation(snapshot_now, snapshot_error)
 
-    try:
-        active = queue.list(set(ALLOCATED_STATUSES))
-    except Exception as error:
-        return _unknown_explanation(snapshot_now, error)
     assessment = assess_gpu_wait(
         record.spec.resources,
         snapshot.with_fresh_gpus(snapshot_now, max_snapshot_age_seconds),
@@ -109,6 +146,8 @@ def explain_job(
         now=snapshot_now,
     )
     details = assessment.details
+    if check is not None:
+        details["output_disk"] = check.model_dump(mode="json")
     if assessment.blocker is None:
         details["confirmation_required"] = True
         return _explanation(
@@ -122,7 +161,13 @@ def explain_job(
             details=details,
             next_action="wait",
         )
-    if assessment.blocker == GpuWaitBlocker.OCCUPIED:
+    if assessment.exceeds_total_memory:
+        message = (
+            "Too few candidate GPUs have enough total memory for this request. "
+            "Waiting cannot satisfy it."
+        )
+        next_action = "adjust_resources"
+    elif assessment.blocker == GpuWaitBlocker.OCCUPIED:
         message = (
             "An exclusive job requires an idle GPU with no managed allocations."
             if record.spec.resources.exclusive
@@ -131,9 +176,17 @@ def explain_job(
         next_action = "wait"
     elif assessment.blocker == GpuWaitBlocker.INSUFFICIENT_MEMORY:
         message = "The available per-GPU memory budget is below the requested amount."
-        next_action = "adjust_resources"
+        if assessment.may_clear:
+            message += " It fits the cards' total memory once running work releases enough."
+            next_action = "wait"
+        else:
+            message += " No running work was seen that would release enough."
+            next_action = "inspect_gpu_status"
     elif assessment.blocker == GpuWaitBlocker.JOB_LIMIT:
         message = "The shared GPUs have reached their managed job limit."
+        next_action = "wait"
+    elif assessment.may_clear:
+        message = "GPUs are blocked for different reasons, but enough of them can become available."
         next_action = "wait"
     else:
         message = "The current GPU evidence does not identify one definite wait reason."
@@ -199,6 +252,17 @@ def _explain_nonqueued(record: JobRecord, now: datetime, queue: QueueStore) -> d
                     }
                 )
             details["gpus"] = cards
+            disk = record.spec.resources.output_disk
+            if disk is not None and status != JobStatus.CANCEL_REQUESTED:
+                check = OutputDisks(active).check(disk, allocated=True)
+                details["output_disk"] = check.model_dump(mode="json")
+                if check.status != "ready":
+                    message += " " + output_warning(check)
+                    next_action = (
+                        "check_output_directory"
+                        if check.status == "unavailable"
+                        else "free_disk_space"
+                    )
     return _explanation(
         waiting=waiting,
         code=status.value,

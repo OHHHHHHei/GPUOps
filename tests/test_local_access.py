@@ -12,7 +12,7 @@ from conftest import TEST_TARGETS
 from gpuops import __version__
 from gpuops.cli import main
 from gpuops.config import ServerTarget, local_target, select_client_targets
-from gpuops.control import RemoteTarget, SubmissionJournal
+from gpuops.control import RemoteTarget, SubmissionJournal, journal_directory
 from gpuops.execution import HostClient
 from gpuops.models import JobRecord, JobSpec, utc_now
 from gpuops.monitor.collector import RemoteCollector
@@ -189,6 +189,57 @@ def test_peer_host_still_routes_through_ssh(tmp_path, monkeypatch) -> None:
     asyncio.run(run())
 
 
+def test_saved_route_needs_one_call_and_never_falls_back_to_another_host(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = SubmissionJournal(journal_directory())
+    spec = _spec("gpu02")
+    job = JobRecord(run_id="saved", spec=spec)
+    journal.create_pending(
+        run_id="saved",
+        target=RemoteTarget("gpu02", "lab-gpu02"),
+        request_spec=spec,
+        frozen_spec=spec,
+        now=utc_now(),
+    )
+    calls = []
+
+    class Transport:
+        async def get_job_detail(self, target, run_id):
+            calls.append(("job", target.server_id))
+            return JobDetail(job, {"waiting": False})
+
+        async def get_logs(self, target, run_id, *, tail_bytes):
+            calls.append(("logs", target.server_id))
+            raise OSError("target offline")
+
+        async def cancel(self, target, run_id, *, reason=None):
+            calls.append(("cancel", target.server_id))
+            return job
+
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    assert main(["cancel", "saved", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error_code"] == "submission_unconfirmed"
+    journal.mark_accepted("saved", job, now=utc_now())
+    assert main(["logs", "saved", "--json"]) == 1
+    assert "target offline" in json.loads(capsys.readouterr().out)["error"]
+    assert main(["job", "saved", "--json"]) == main(["cancel", "saved", "--json"]) == 0
+    assert main(["job", "saved", "--server", "gpu01", "--json"]) == 0
+    assert calls == [("logs", "gpu02"), ("job", "gpu02"), ("cancel", "gpu02"), ("job", "gpu01")]
+    capsys.readouterr()
+    monkeypatch.setattr("gpuops.cli.select_client_targets", lambda _: TEST_TARGETS[:1])
+    assert main(["cancel", "saved", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error_code"] == "destination_changed"
+    assert len(calls) == 4
+    (journal.directory / "saved.json").write_text("{")
+    assert main(["job", "saved", "--json"]) == 1
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_code"] == "invalid_state" and "--server" in error["error"]
+    assert main(["job", "saved", "--server", "gpu01", "--json"]) == 0
+    assert calls[4:] == [("job", "gpu01")]
+
+
 def test_default_transports_use_host_client(tmp_path, monkeypatch) -> None:
     install_context(monkeypatch, tmp_path / "home")
     transport = SshWorkerTransport()
@@ -229,10 +280,6 @@ def test_unqualified_control_commands_only_contact_local_server(
             calls.append(("history", target.server_id))
             return JobHistory([], [])
 
-        async def get_job(self, target, run_id):
-            calls.append(("get_job", target.server_id))
-            return JobRecord(run_id=run_id, spec=spec)
-
         async def get_logs(self, target, run_id, *, tail_bytes):
             calls.append(("get_logs", target.server_id))
             return {"content": ""}
@@ -249,8 +296,7 @@ def test_unqualified_control_commands_only_contact_local_server(
     monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
     assert main(arguments) == 0
     json.loads(capsys.readouterr().out)
-    assert (method, "gpu01") in calls
-    assert {server_id for _called, server_id in calls} == {"gpu01"}
+    assert calls == [(method, "gpu01")]
 
 
 @pytest.mark.parametrize("command", ["status", "doctor"])

@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from gpuops.config import SchedulerSettings
+from gpuops.core import output_disk
 from gpuops.core.queue import QueueStore
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.core.scheduler import Scheduler
 from gpuops.core.scheduling import ScheduleBlocker, assess_schedule_window
-from gpuops.models import JobSpec, JobStatus, LaunchInfo
+from gpuops.models import JobSpec, JobStatus, LaunchInfo, OutputDiskRequest
 from gpuops.worker import Worker
 from gpuops.worker.supervisor import LaunchInProgress
 
@@ -591,10 +593,17 @@ def test_scheduler_candidate_filter_uses_shared_schedule_window_assessment(tmp_p
     assert assessments["deadline-shared"].blocker == ScheduleBlocker.DEADLINE
     assert assessments["other-shared"].blocker == ScheduleBlocker.HOST_MISMATCH
     assert assessments["eligible-shared"].eligible is True
+    reasons = {}
     assert {
-        record.run_id: candidate_filter._is_candidate(record, NOW)
+        record.run_id: candidate_filter._is_candidate(record, NOW, reasons)
         for record in (future, deadline, other_host, eligible)
     } == {run_id: assessment.eligible for run_id, assessment in assessments.items()}
+    assert reasons == {
+        "future": "not_before",
+        "deadline-shared": "deadline",
+        "other-shared": "host_mismatch",
+        "eligible-shared": "gpu_status_unavailable",
+    }
 
 
 class FakeLauncher:
@@ -629,6 +638,83 @@ class RecordingLauncher(FakeLauncher):
     def poll(self, record):
         self.polled.append(record.run_id)
         return super().poll(record)
+
+
+def output_job(name, path, mib=10):
+    spec = job(name)
+    spec.resources.output_disk = OutputDiskRequest(directory=str(path), min_free_mib=mib)
+    return spec
+
+
+def test_low_or_missing_output_directory_waits_without_leasing_a_gpu(tmp_path, monkeypatch):
+    store = QueueStore(tmp_path / "state")
+    directory = tmp_path / "data"
+    store.enqueue(output_job("waiting", directory), run_id="first", now=NOW)
+    store.enqueue(job("unguarded"), run_id="later", now=NOW)
+    idle = snapshot(gpu(0), gpu(1))
+    available = SimpleNamespace(free=10 * output_disk.MIB - 1)
+    monkeypatch.setattr(output_disk, "shutil", SimpleNamespace(disk_usage=lambda _: available))
+
+    assert [d.run_id for d in scheduler(store, Probe(idle, idle)).tick()] == ["later"]
+    directory.mkdir()
+    assert scheduler(store, Probe(idle, idle)).tick() == []
+    assert store.get("first").status == JobStatus.QUEUED
+    assert store.get("first").allocation is None
+    available.free += 1
+    assert [d.run_id for d in scheduler(store, Probe(idle, idle)).tick()] == ["first"]
+
+
+def test_shared_filesystem_budget_covers_new_leases_and_running_jobs(tmp_path, monkeypatch):
+    store = QueueStore(tmp_path / "state")
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        store.enqueue(output_job(name, tmp_path / name), run_id=name, now=NOW)
+    idle = snapshot(gpu(0), gpu(1))
+    available = SimpleNamespace(free=19 * output_disk.MIB)
+    monkeypatch.setattr(output_disk, "shutil", SimpleNamespace(disk_usage=lambda _: available))
+    launcher = FakeLauncher()
+
+    def tick():
+        return Worker(store, scheduler(store, Probe(idle, idle)), launcher).tick()
+
+    assert tick().leased == ["one"]
+    assert tick().leased == []
+    available.free = 20 * output_disk.MIB
+    assert tick().leased == ["two"]
+    available.free = 15 * output_disk.MIB
+    low = tick()
+    assert set(low.output_disks) == {"one", "two"}
+    for item in low.output_disks.values():
+        assert item.status == "low" and item.required_mib == 20
+    assert launcher.cancelled == [] and low.errors == {}
+    assert store.get("two").status == JobStatus.RUNNING
+    del launcher.exit_codes["one"]  # A failed poll is not proof that the job exited.
+    degraded = tick()
+    assert "one" in degraded.errors
+    assert degraded.output_disks == low.output_disks
+    launcher.exit_codes["one"] = 0
+    recovered = tick()
+    assert recovered.completed == ["one"]
+    assert set(recovered.output_disks) == {"two"}
+    assert recovered.output_disks["two"].status == "ready"
+    assert recovered.output_disks["two"].required_mib == 10
+    (tmp_path / "two").rmdir()
+    assert tick().output_disks["two"].status == "unavailable"
+    assert store.get("two").status == JobStatus.RUNNING
+
+
+def test_output_budgets_are_independent_between_devices(tmp_path, monkeypatch):
+    store = QueueStore(tmp_path)
+    for name in ("one", "two"):
+        store.enqueue(output_job(name, tmp_path / name), run_id=name, now=NOW)
+    monkeypatch.setattr(
+        output_disk.OutputDisks, "_device", lambda _, path: 1 if path.endswith("one") else 2
+    )
+    monkeypatch.setattr(output_disk, "os", SimpleNamespace(access=lambda *_: True, W_OK=2, X_OK=1))
+    available = SimpleNamespace(free=10 * output_disk.MIB)
+    monkeypatch.setattr(output_disk, "shutil", SimpleNamespace(disk_usage=lambda _: available))
+    idle = snapshot(gpu(0), gpu(1))
+    assert [d.run_id for d in scheduler(store, Probe(idle, idle)).tick()] == ["one", "two"]
 
 
 def test_worker_tick_uses_injected_launcher_and_reconciles(tmp_path) -> None:

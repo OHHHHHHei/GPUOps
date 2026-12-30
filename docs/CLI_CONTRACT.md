@@ -10,31 +10,77 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. A rejected submission is
-not accepted. Upgrade through `gpuops deploy install --server ID --json`.
+`version_mismatch` without retrying an older interface. The 0.7.4 server also
+accepts 0.7.3 `watch` to preserve in-flight waits. This exception is limited
+to the unchanged read-only request. A rejected submission is
+not accepted. Check which side is older. Update an older client first.
+For an authorized server upgrade, run `gpuops deploy install --server ID --json`
+from the updated controller. An older client could reinstall an older server release.
 
 Deployment, Worker stopping, and read-only diagnostics remain available to repair
 an installation. `server list` only reads the local registry; deployment and Worker
-status report the installed and running versions. The fixed interface identifiers
-remain `gpuops.cli/v1`, `gpuops/v1`, and `gpuops.worker.rpc/v1`; they name the
-interfaces, while the published release determines the supported contract.
+status report the installed and running versions. The compact terminal
+interface is `gpuops.cli/v2`. Job manifests and Worker RPCs retain `gpuops/v1` and `gpuops.worker.rpc/v1`.
 
 JSON shapes remain command-specific. Unknown manifest fields are rejected.
 Version 0.4.0 removed `queue --all` and hidden `--host` arguments. Use `queue`
-for active summaries, `history` for completed tasks, and `job` for one full record.
+for active summaries, `history` for completed tasks, and `job` for execution details.
 Use `--server ID` for registered targets, including a submission override;
 `deploy --ssh-alias ALIAS` addresses an unregistered SSH host for maintenance.
 Web binding uses `--bind`.
 
+For `job`, `logs` and `cancel` an explicit `--server` takes precedence.
+Otherwise the saved submission routes directly to its configured server.
+GPUOps reports `destination_changed` if the server or SSH target changed.
+It does not search for a copy on another host after a connection failure.
+With no submission record the controller searches the configured fleet.
+For `ambiguous_job` select a matching server explicitly. A search without
+a match reports `job_not_found` only if all servers answered. Otherwise
+check `job_lookup_incomplete` or `version_mismatch` before taking action.
+A pending local entry permits inspection. An implicit cancellation returns
+`submission_unconfirmed` until acceptance is known. Verify the job before
+using `cancel --server` in this situation.
+
 ## Output and exit status
 
-With `--json`, stdout contains one JSON document, possibly formatted over several
-lines. Human-facing output without `--json` is not the automation contract.
+With `--json`, stdout contains one JSON document on one line. Human formatting
+without `--json` is outside the automation contract.
+
+### Compact output
+
+CLI v2 defaults to decision-relevant summaries. For callers that need the
+former detail level, check `cli_api_version` and add `--full` on supported
+commands. This changes presentation only. Stored records, Web data, the
+external delivery envelope and Worker protocols retain their fields.
+
+- `status` shows process counts. Use `status --server ID --full` for process
+  owners, command lines, device IDs, raw timing and power data. `fleet` keeps
+  Worker readiness, errors, version and heartbeat diagnostics.
+- `validate` shows identity and resource requests. `submit`, `reconcile` and
+  `cancel` return short receipts. `job` keeps identity, workspace, resources,
+  timing, observed outcomes, explanation code, next action and any blocker
+  message. `job RUN_ID --full` also returns the command, environment, arbitrary
+  metadata, internal launch and lease fields. Keep those details private.
+- `history` returns 10 jobs by default (50 with `--full`). An explicit
+  `--limit` takes precedence. Pass `next_cursor` to `--cursor` with the same
+  filters. Check offline servers even when the cursor is null.
+- `recap`, `batch list` and unfiltered `followup list` support `--limit N`
+  (default 10) and `--offset N` (default 0). Pass a non-null `next_offset`
+  to the next call with the same filters. Offsets address the current list,
+  which may change between calls. Use `--full` instead of paging to export
+  all details. Long note previews carry `note_truncated` or `summary_truncated`.
+- `logs --json` defaults to the last 4096 bytes. Text and `--full` default
+  to 65536 bytes. An explicit `--tail-bytes` overrides either default.
+  Increase the bound if `truncated` is true and the first error is missing.
+
+### Exit codes
 
 - Exit **0** means the requested operation succeeded. `job` can return 0 for a
   successfully queried job whose status is `failed`; inspect the job itself.
 - Exit **1** means an operation failed, or a fleet query returned partial results.
   Parse the available JSON before deciding what to do next.
+- Exit **124** means `wait` or `watch` reached its time limit. Check the
+  returned rows. `wait` also includes `pending_run_ids`.
 - Exit **2** indicates command-line parsing/selection errors. Some validation
   failures detected during execution use exit 1; `error_code`, not the numeric
   exit status alone, classifies the failure.
@@ -72,9 +118,18 @@ printed as human-readable text on stderr.
 | `server list` | `ok`, `servers[]` with `id`, `label`, `ssh_host` | Local controller registry. |
 | `server add SSH_ALIAS` | `ok`, `server`, `installed`, `ready` | Registers only after Worker readiness; `installed: false` means a deployment was reused. |
 | `submit JOB_FILE` | `ok`, `run_id`, `server_id`, `submission_state`, `durable`, `reconciled`, `job` | Keep the Run ID. Acceptance means durably queued, not necessarily running. |
+| `submit FILE FILE ...` | `ok`, `batch_id`, `outcome`, `submissions[]` | Ordered per-file receipts or errors. Check every entry. |
+| `batch list [--project NAME]` | `batches[]`, `invalid_records[]` | Find plans on this controller, newest changes first. |
+| `batch ID` | `jobs[]`, `incomplete_indices`, `unavailable_indices`, `resume_command` | Inspect saved membership and current remote state. |
+| `batch resume ID` | `batch_id`, `submissions[]` | Reconcile unresolved receipts and submit unattempted jobs. |
+| `batch note ID --summary TEXT [--needs-user]` | `batch_id`, `note_at`, `needs_user` | Replace the local conclusion and decision flag. |
+| `wait --batch ID` | `batch_id`, `jobs[]`, `skipped_indices`, `pending_run_ids` | Wait for the accepted members. |
+| `recap [--since 24h] [--project NAME] [--server ID]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions and GPU hours. |
+| `wait RUN_ID ...` | `ok`, `all_terminal`, `pending_run_ids`, `jobs[]` | Wait in this process for the requested jobs. |
+| `watch RUN_ID ...` or `watch --batch ID` | `ok`, `all_terminal`, `jobs[]` | Read selected states and allocations. Add `--until-change` for the next status change. |
 | `queue` | `ok`, `outcome`, `view: "active"`, `servers[]` with `server_id`, `online`, `jobs` | Active summaries only; a failed server carries its error rather than proving an empty queue. |
-| `history` | `ok`, `outcome`, `jobs`, `projects`, `servers`, `next_cursor` | Recent terminal summaries. Continue using the same filters. |
-| `job RUN_ID` | `ok`, `server_id`, `job`, `explanation` | Full task state, execution result when available, and current waiting/failure explanation. |
+| `history` | `ok`, `outcome`, `jobs`, `servers`, `next_cursor` | Recent terminal summaries. Continue using the same filters. |
+| `job RUN_ID` | `ok`, `server_id`, `job`, `explanation` | Current state, observed execution result and next action. |
 | `logs RUN_ID` | `ok`, `server_id`, `content` and log metadata | Bounded retained output; not a promise of the entire original log. |
 | `cancel RUN_ID` | `ok`, `server_id`, `durable`, `job` | A durable cancellation request. Query until terminal. |
 | `reconcile RUN_ID` | Same accepted result as submit, or a submission error | Reuses the saved request and original destination. |
@@ -103,6 +158,17 @@ both channels and retains email settings.
 
 Alert results include `email_configured`, `email_recipient` (nullable), and
 `email_error` (nullable, for configuration errors or test delivery failure).
+Server observations include `disk_free_bytes` for the Worker state filesystem,
+or null when unavailable. Below 512 MiB, the Mac warns once per channel until
+a new measurement shows at least 1 GiB free. The `disk_notified` and
+`email_disk_notified` flags track these warnings independently of Worker status.
+
+For jobs using `resources.output_disk`, `output_disks` maps running job IDs to
+measurements. A null value means no current sample. An empty map clears prior
+job alerts. The Mac tracks consecutive low readings per job in
+`output_low_samples`. The `output_notified` and `email_output_notified` maps
+track the last reported reason per job and channel. See [notifications](NOTIFICATIONS.md).
+
 Server observations retain `stop_notified` for desktop delivery and add
 `email_stop_notified`, plus optional `notification_error` and `email_error` for
 the latest delivery attempt. Delivery is independently deduplicated per channel.
@@ -132,28 +198,149 @@ mail. `default` removes the override and uses the Worker's configured policy.
 All eligible Workers must run the controller's release; no capability probe or
 per-host downgrade is performed.
 
+## Observe selected jobs
+
+Use `gpuops queue --json` for all active jobs. Use
+`gpuops watch RUN_ID ... [--server ID] --json` for a snapshot of selected
+jobs, including finished members.
+`gpuops watch --batch ID --json` selects the accepted members when invoked
+and includes `batch_id` and `skipped_indices`. Both forms use the same saved
+destinations, ordering, deduplication and per-server reads as `wait`.
+
+`--until-change` uses each job's first successful read as its baseline.
+It returns immediately if all members are terminal. Otherwise it checks
+unfinished jobs every 30 seconds until a status changes.
+Only changed rows include `previous_status`. A previously finished sibling
+will not trigger another return. Transitions before the first read or between
+samples can be missed. Each invocation starts fresh. Before waiting again,
+compare a snapshot with the previous response to catch changes during
+analysis. There is still a gap before the new baseline. Progress and log
+updates alone do not cause a return. Use `wait` for final outcomes and
+`wait --fail-fast` for the first failure.
+
+Each row includes `server_id`, `run_id`, `status` (null if unknown) and
+`allocated_gpus` when recorded. Terminal rows include `exit_code`, possibly
+null. The compact view keeps failures and observation warnings. Use `--full`
+for the outcome fields available to `wait`, or `job` for detailed diagnostics.
+Exit 0 means the query succeeded, even if a job failed. A snapshot reports
+connection errors immediately. While waiting for a change, transport errors
+are retried every 30 seconds with the existing baseline, indefinitely unless
+bounded by `--timeout SECONDS`. If another host reports a change in the
+same round, return that change and the connection error together. Partial
+reads and permanent errors exit 1. An expired deadline exits 124 and can
+still include rows with `previous_status`. Inspect all returned rows even
+on error. Treat `observation_error` as stale or unknown. Neither mode
+registers a follow-up.
+
+## Wait for jobs in the current process
+
+`gpuops wait RUN_ID ... [--server ID] [--timeout SECONDS] [--fail-fast] --json`
+observes accepted jobs without registering a follow-up, sending messages or
+changing jobs. Exiting this process ends the wait. The host client decides
+whether a background command can resume the original conversation.
+
+Run IDs retain their first input position. The local journal supplies the
+original destination for each ID, so one invocation can span servers.
+Use `--server` for jobs without a local journal entry. It must agree with any
+saved destination. The initial query is immediate. Subsequent rounds wait
+30 seconds and query unfinished jobs, up to 500 per request per server.
+After all jobs finish, one final check refreshes declared results of earlier
+finishers within the remaining timeout. A failed refresh reports `unavailable`
+and preserves `previous_status` without changing a known job exit. Compare
+only independently attributable outputs. `result_path_reused` flags paths
+shared by multiple jobs on one server within the current view.
+Each request has a 10-second timeout. Set `--timeout` to a positive integer
+in seconds to bound the entire wait, including retries. SSH connection and
+authentication errors can both return exit 255. Without `--timeout` the
+command keeps retrying these errors indefinitely. Stopping the wait with
+SIGINT or SIGTERM also stops the current query and leaves training alone.
+
+Read every `jobs[]` entry, including on a nonzero exit. Each has `run_id`,
+`server_id` and last observed `status` (null if unknown). Terminal entries
+include `exit_code`, null when unavailable. Look for `failure_reason` and
+`console_incomplete: true` when present.
+
+When `all_terminal` is false, the compact `wait` response omits routine
+metadata, active health and pending or updated result paths. It keeps
+failure and cancellation details, health warnings, result problems, reused
+paths, observation errors and the original `pending_run_ids`. Use `job`
+for one member or `wait --full` for all observed details. The normal result
+view returns once all jobs are terminal.
+
+In completed waits, batch inspections and
+Follow-up summaries, common `remote_workspace`, `purpose` and `batch_id`
+appear once on the parent. Otherwise read each row. Prefer
+`observation.result.path` and fall back to `result_path`. The compact view
+uses `health_history_count` for earlier warnings. See `job` for their details.
+`observation_error` means the last query failed. A previous status can be stale.
+
+- All jobs succeeded. Exit 0 with `ok: true`.
+- A job failed or was cancelled. Exit 1 with `job_unsuccessful` after the
+  batch ends, or after the first round containing such an outcome with
+  `--fail-fast`.
+- The time limit expired. Exit 124 with `wait_timeout`. Keep the outcomes
+  already returned. If a host was still being queried, its unanswered rows
+  carry `observation_error` alongside the last status, if any.
+  Continue with the original set, or just the remaining
+  `pending_run_ids` if you will refresh the original set before reporting.
+- A permanent lookup error such as `job_not_found`, `remote_command_failed`
+  or an RPC `version_mismatch` ends the wait with exit 1. A compatible
+  endpoint can return job states even while the Worker itself is upgrading.
+
+`--fail-fast` checks every requested job, including failures reported by a
+prior invocation. After an early failure, wait on the original IDs without
+that flag for a complete result. To watch for further failures early, apply
+the flag only to pending IDs. A later successful subset says nothing about
+the earlier failures. Check the original IDs together before reporting.
+Omit `--timeout` unless an explicit deadline applies. A native
+task may wake its Agent on every command exit, including 124. After a
+version mismatch, resume the original wait once versions match without
+submitting the experiments again.
+
+If the current chat can be identified and has active follow-ups for these
+jobs, the CLI warns on stderr and includes `existing_followup_ids` in the
+result. It leaves the registrations alone.
+
 ## Experimental completion groups and session follow-ups
 
-`followup add RUN_ID --action TEXT --json` registers one job for the current
-Codex Desktop chat and enables a local macOS checker. Routing is persisted on
-this client. `--thread UUID`, `--workspace DIR`, and `--server ID` provide
-explicit context when it cannot be inferred.
+Choose one way to resume analysis. If an Agent is already staying for the
+result or has scheduled a native trigger for this chat, skip registration.
+Otherwise register one group per comparison and let the checker wait.
+Submitting a job does not register a follow-up.
+
+`followup list --run-id ID --json` reports matching local groups and events.
+Repeat `--run-id` for a batch. See the [lookup fields](FOLLOWUPS.md#check-whether-jobs-already-have-a-follow-up)
+before changing a registration that covers several jobs.
+
+Use `followup register --batch ID [--action TEXT] --json` or
+`followup register --run-id ID [--run-id ID ...] [--server ID] [--action TEXT] --json`
+for one group notification. The command returns after registration. It
+automatically selects the current supported chat and snapshots the accepted
+members. A short retry in the same chat and workspace preserves an existing
+group's custom action when no new action is supplied. A conflicting action
+is rejected. Check `existing_followup_ids` for overlapping groups in the chat.
+For resumable groups, `armed` means a pending event and a loaded macOS
+checker. It does not confirm chat delivery. A saved registration can return
+`armed: false` on a background error or when events have already been sent.
+Inspect the event state before retrying.
 
 `followup register FILE --json` accepts one strict `gpuops.followup/v1` JSON
-document (or `-` for stdin). It contains `jobs[]` (`run_id` and optional
+document (or `-` for stdin). It contains either `batch_id` or `jobs[]` (`run_id` and optional
 `server_id`), an optional `target` (optional `harness`, `session_id`,
 `workspace`), `mode`, `action`, string-valued `context`, `resume`, `notify`, and
 optional `name`. `mode` is `per_job` or `all_terminal`. Success, failure, and
 cancellation all satisfy a member's terminal boundary. Members may resolve to
 different servers.
 
-When `resume` is true, omitted target values come from the original desktop
-environment: `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` with the desktop entry
-point, or `ANTIGRAVITY_CONVERSATION_ID`. Ambiguous/missing identity requires an
-explicit target; same-Harness session conflicts are rejected. Antigravity
+When `resume` is true, `ORCA_STRUCTURED_SESSION=1` selects `orca-chat`
+before any nested provider. The Mac needs a configured `orca-chat` adapter.
+Automatic targeting requires a valid `ORCA_AGENT_SESSION_ID`. Elsewhere the
+session comes from `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID` with the
+desktop entry point, or `ANTIGRAVITY_CONVERSATION_ID`. An explicit harness
+selects its own route. Conflicting same-harness session IDs are rejected. Antigravity
 defaults to the conversation's project root and permits an explicit project
 subdirectory. Other workspaces default to the current directory. `resume: false`
-does not require or discover a session. `add` remains the Codex-only shortcut.
+does not require or discover a session.
 
 `resume` independently controls Harness delivery. `notify` is `none`,
 `terminal`, or `analysis_complete`; the last requires session continuation and
@@ -172,8 +359,11 @@ returns `round_in_progress` if the shared nonblocking round lock is held.
 Registration still requires macOS. `followup capabilities --json` returns the
 registration/event API versions, modes, notification phases, adapter
 capabilities, email configuration state, `background_platform`, and
-`codex_unloaded_session_wakeup: false`. `followup schema --json` returns the
-registration JSON Schema.
+`codex_unloaded_session_wakeup: false`. `detected_harness` identifies the
+automatic route when one is detected. `origin_error` explains a missing
+adapter or an invalid or ambiguous origin. This check exposes no session
+ID and sends no message. `followup schema --json` returns the registration
+JSON Schema.
 
 `followup adapter NAME FILE --json` installs an external adapter definition
 with `command[]` and `idempotent`. The adapter receives one
@@ -188,27 +378,51 @@ adapter does not establish original-session support; custom continuity is
 reported as `unverified`. `codex-desktop`, `claude-desktop`, and `antigravity`
 are reserved built-in names. Their tested boundaries are documented separately.
 
-`add`, `register`, `show ID`, `acknowledge ID`,
+`register`, `show ID`, `acknowledge ID`,
 `complete ID --summary TEXT`, `stop ID`, and `retry ID` return `ok` plus the
 result. `show` and `stop` accept group or event IDs; ACK, completion, and retry
-use event IDs. For an external Harness, ACK/completion/retry accept `--session`
-and require it to equal the registered session. `--session` validates routing;
-it does not establish a connection.
-
-Built-in desktop routes infer the session for ACK/completion/retry and reject
-conflicts with the current same-Harness session. `acknowledge` additionally
+use event IDs. Built-in routes and Orca chats infer the session for ACK,
+completion and retry. Other external adapters require `--session`. Supplied
+IDs must match both the saved target and any detected current session for
+that harness. `--session` only validates routing. `acknowledge` additionally
 returns `first_receipt`: true only when this call first marks the event received,
 false for an already received/completed event. A delivered duplicate must stop
 when this flag is false. The flag is not persisted in the event schema.
 
-`list` returns `ok`, `followups[]` (without saved job/message bodies),
-`groups[]`, and `invalid_records[]` (`path` and `error`; other records still
-run). Event records add group, mode, context, outcomes, resume/notify, email
-(`email_sent_at`, `email_error`, `email_attempts`, `email_next_attempt_at`),
-receipt, and summary fields. Group summaries and their event rows omit saved
-job/message bodies; `show EVENT_ID` returns the full event. Group summaries
-expose members, planned/created events, `all_terminal`, `completed`,
-`completion_kind`, and aggregate status. Explicitly stopping the group yields
+Use `followup show ID --receipt-only --json` for a read-only check. An event
+returns `id`, `status`, `received_at` (nullable) and `needs_user`. A group
+returns `id`, `status`, `job_count`, `event_counts` and `needs_user` across
+its events. Either view can include `has_errors: true`. Inspect the regular
+view for details. The receipt view omits actions, session IDs, context,
+outcomes, summaries, and `first_receipt`. It cannot claim an event or
+authorize analysis. Use only one of `--receipt-only`, `--context-only`
+and `--full`. For a missing or unreadable record, all four `show` views
+return a short error without paths or nested field names. A readable group
+still reports its other events. A damaged event appears as `invalid` with
+its ID and a short error in ordinary and full views. The receipt view counts
+it as invalid and the context view reads only the group. If the event has
+yet to be created, check its group ID. For an interrupted ACK, follow
+the [receipt recovery steps](FOLLOWUPS.md#check-a-missing-receipt).
+
+`list` pages the newest groups and ungrouped events together. `total` counts
+each group once. `groups[]` summarizes member and event counts. `followups[]`
+covers events without a readable parent. `event_counts` covers all events
+regardless of page. `invalid_records[]` lists unreadable filenames.
+Use `list --run-id RUN_ID` for exact matches or `list --full` for the
+previous export, including detailed errors and grouped event snapshots.
+
+`register` returns group ID, status, mode, job count and delivery settings.
+`show GROUP_ID` includes members, events and completion state. `show EVENT_ID`
+includes outcomes and the requested action. With either ID, `show --context-only`
+returns just `ok` and the saved `context` map. Add `--full` instead for the saved
+message, job, adapter receipt and detailed mail state. The first compact ACK
+includes `workspace`, `action`, `mode`, compact `outcomes` and `complete_command`.
+It includes a shared `batch_id` when available for the whole group.
+For groups over ten jobs, `counts` covers all members and `outcomes` contains
+at most ten exceptions. Use `details_command` for optional context and whenever
+`omitted_outcomes` appears. Duplicate ACKs omit the action and can include a
+summary preview. Completion, stop and retry return concise receipts.
+Explicitly stopping the group yields
 `stopped`; stopping only events derives `delivery_stopped` when all are stopped
 or `partially_stopped` while another planned event remains active.
 `queued` means only transport acceptance (Claude: completed socket write);
@@ -227,9 +441,23 @@ acceptance and unverified restart scenarios are listed in [FOLLOWUPS.md](FOLLOWU
 
 Active states are `queued`, `leased`, `starting`, `running`, and
 `cancel_requested`. Terminal states are `succeeded`, `failed`, and `cancelled`.
-`job.status` is authoritative; a progress record or ETA is not completion.
+`job.status` determines completion. `job RUN_ID --json` can also include the
+last reported step in `explanation.details.progress`, even on failure.
+See [job progress](PROGRESS.md#job-query) for freshness and phase ETA.
 
-Full records returned by `job` include nullable `exit_code` and `launch_error`:
+`cancel RUN_ID --reason TEXT` saves `cancel_requested_at` and the optional
+`cancel_reason` in the same queue write as the first accepted cancellation.
+The timestamp is independent of `finished_at`. Repeating the request leaves
+the first values unchanged, even if it originally had no reason. Calls on
+already terminal jobs have no effect. Older records have no request details.
+Any supplied reason must contain non-whitespace text and be at most 500
+characters. Keep it safe to display in follow-up receipts.
+
+`cancel`, `job`, `batch`, `wait`, `recap` and Follow-up outcomes include
+these fields when present. `failure_reason` remains separate. Queue and history
+summaries stay small. Read `job RUN_ID --json` for the request details.
+
+Full records returned by `job --full` include nullable `exit_code` and `launch_error`:
 
 - `exit_code: 0` is an observed successful process exit.
 - Positive exit codes identify process failure; a negative POSIX return code
@@ -252,7 +480,188 @@ need not carry execution-result fields; query `job RUN_ID` for details.
 RPC responses and stored job records contain nullable `exit_code` and
 `launch_error` directly in `job`. There is no separate `execution_result` field.
 Deployment rollback still checks whether the target can read current records.
-The one-time 0.4.0 cutover uses its original data backup for failure recovery.
+A terminal `job.console_incomplete: true` reports a gap in console capture
+under disk pressure. Use the experiment's own metrics and checkpoints for
+analysis. A false value gives no guarantee about rotation or older jobs.
+
+Successful `logs --json` responses include the same `console_incomplete` flag.
+It is independent of `truncated`, which only compares the requested tail with
+the retained files. Plain `logs` prints the warning on stderr and leaves
+the output stream available for analysis.
+
+## Output disk checks
+
+The optional `resources.output_disk` object contains an absolute POSIX
+`directory` on the selected server and a positive integer `min_free_mib`.
+Omitting the object skips these checks. The Worker measures the filesystem
+when it accepts a new request and again before allocating GPUs. Host selection
+precedes the first measurement. Local `validate` checks only the schema.
+
+`job.output_disk_at_submission` contains the first measurement. A batch returns
+it under `submissions[].output_disk_at_submission` for jobs with a request.
+Recovery returns the original sample. Each measurement contains the request,
+`status` (`ready`, `low` or `unavailable`), `required_mib` including other jobs
+on this device, `free_bytes` (nullable) and `error` (nullable).
+
+`low` and `unavailable` leave an accepted job in the queue. A current
+`job RUN_ID --json` explanation can report `insufficient_output_space` with
+`free_disk_space`, or `output_disk_unavailable` with `check_output_directory`.
+The live measurement is under `explanation.details.output_disk` when assessed.
+Running jobs keep their lifecycle status. See [checkpoint protection](CHECKPOINTS.md)
+for sizing and training code.
+
+## Batch submission
+
+`gpuops submit baseline.json candidate.json --json` processes manifests
+independently in argument order. It continues after an item fails. A single
+file returns the submission receipt above. A batch returns one `submissions[]` entry
+per file with `file`, `ok`, `submission_state` and the run and server IDs when
+available. Accepted entries are durable and include `reconciled` when true.
+Use `--full` for explicit flags on every accepted entry. Failures use the normal submission error fields. Preserve
+`journal_warning` and `recovery_command` when present.
+
+Each finished item prints its position and state to stderr. Failed items,
+text mode and `--full` include the filename and run ID. Stdout remains one JSON document.
+`outcome` is `success`, `partial` or `failed`. Only complete success exits 0.
+Recover uncertain entries with their original IDs. Repeating the entire
+batch creates new runs. `--email` and `--server` apply to every file.
+Use `-` at most once. `--run-id` applies to a single file outside a batch.
+
+## Experiment batches and project review
+
+For multiple files or explicit `submit --batch ID`, the controller first saves
+the full plan, including a new run ID per input, the parsed manifests, overrides
+and any input errors. It prints the ID on stderr before contacting a server.
+The plan lives under `~/.local/state/gpuops/control-journal/batches/`.
+Other Agents on that controller can read it. Remote-only submissions do not
+create local plans. Use `batch list` to recover a lost ID.
+
+- `submit extra.json --batch ID` creates a named batch or appends new runs.
+  For a staged comparison, choose a fresh name on the first submission and
+  reuse it for new members on the same controller, even across servers.
+  Its `count` covers the expanded plan and `submissions[]` covers the new
+  entries. `gpuops.batch_id` and `gpuops.batch_index` are controller-owned
+  metadata. A new submission discards these keys from copied manifests.
+- `batch ID` uses one watch request per server for up to 500 jobs. Each row has
+  a one-based `index`, `submission_state` (including `not_submitted`), and a
+  separate execution `status`. Inspect `incomplete_indices` even on exit 0.
+  A remote status with an unknown local receipt still needs reconciliation.
+  Observation errors appear in `unavailable_indices` and cause exit 1.
+- `batch resume ID` uses the saved plan even if input files have changed.
+  It returns accepted receipts from the journal, queries pending entries at
+  their saved destinations before any retry, and submits unsent entries in
+  order. Jobs already accepted, including failed or cancelled jobs, stay
+  untouched. Host selection for an unattempted automatic job happens on
+  first attempt. Invalid inputs retain their errors. Correct them and append
+  new manifests explicitly.
+- `wait --batch ID` and registration by `batch_id` snapshot the current plan.
+  Both reject valid entries without confirmed receipts (`batch_incomplete`).
+  Invalid inputs have no jobs and are listed in `skipped_indices`. With no valid
+  inputs the command fails. Later additions require their own wait.
+- Use `metadata` strings `purpose`, `variant`, `seed` and `result_path` to
+  describe the experiment. Read `observation` on batch, wait and `recap --full` job rows,
+  or `explanation.details.observation` on `job`. Read [job health and result
+  checks](JOB_HEALTH.md) before interpreting them. A file changed after a
+  job ended is flagged as `changed_after_finish`. Time and size cannot prove
+  that a particular experiment wrote valid results.
+
+`recap --since 24h` includes active jobs and those finishing within the
+window, once per server and run ID. Durations accept s, m, h or d. The
+controller requests each server in parallel. Its first response includes
+the active queue and up to 100 recent terminal jobs, with observations.
+Older pages are fetched independently per server. Offline servers, unavailable job details
+or unreadable local records produce a partial response and exit 1. The Web
+console uses `GET /api/v1/recap?since=24h` on demand.
+
+All project counts and totals cover the whole window. The CLI pages jobs
+across projects, active first, then issues first within active and finished
+work. Notes have the same page size and offset, with open decisions first.
+Each project exposes `count` and `note_count`. A non-null `next_offset`
+indicates more jobs or notes. The page returns at most ten jobs and ten
+notes by default across all projects, grouped by project in the response. Job rows include `health` and `result` statuses
+when available. A common `purpose` is shared at project level. Long purpose
+previews carry `purpose_truncated`. Use `recap --project NAME --full` for
+all observations, notes and per-project usage breakdowns.
+Times are clipped to the window. `job_gpu_hours` adds elapsed running time multiplied by allocated
+cards. `card_hours` counts simultaneous runs on the same server and card only
+once, using its UUID or the allocated index when absent. Each project applies
+this union independently, so adding projects can overcount fleet occupancy.
+`sharing_allowed_gpu_hours` counts jobs submitted with sharing enabled.
+Status and server breakdowns count per-job GPU hours. These are managed
+allocations, independent of utilization or power. `wait_hours` sums time from
+submission to start or, if never started, the end of the observed interval.
+The Worker records `finished_at` when it observes completion. If it was
+offline, card hours can include time until it recovered.
+
+`batch note ID --summary TEXT --needs-user` and `followup complete EVENT_ID
+--summary TEXT --needs-user` flag a decision. Replace the batch note without
+the flag, or use `followup resolve EVENT_ID` after the decision. A recap
+includes unresolved decisions even for older jobs. With an explicit server
+filter it includes only notes linked to the selected job rows. The original
+chat's prompt, command and other metadata are omitted from this view.
+
+## Job diagnostics
+
+`job RUN_ID --json` and the Web detail page expose the following optional
+observations. They do not affect scheduling or the recorded exit status.
+
+- For failed jobs, `explanation.details.failure` contains a fixed `category`
+  and `evidence` code. `explanation.next_action` gives the suggested check.
+  The Worker prefers launch and supervisor errors, then inspects the final
+  64 KiB of the progress log tail for a terminating Python traceback. It can
+  identify CUDA OOM, disk or quota exhaustion, missing files, permissions and
+  missing modules. For a recognized Python exception with no more specific
+  cause, `python_exception` reports only the built-in class as evidence.
+  Inconclusive evidence yields `unknown`. Check `logs` for
+  the actual error. No console text is copied into the hint or notifications.
+- `explanation.details.memory_peaks[]` lists `gpu_index`, `observed_peak_mib`,
+  `samples` and `max_gap_seconds`. The gap includes time from launch to the
+  first sample and from the last sample to the query or finish. A null peak
+  means no valid sample. Without a recorded observation the array is absent.
+  The Worker reuses normal GPU samples (about five seconds apart), matching
+  the assigned device and process group leader identity. For separate
+  groups it follows the leader's parent chain to the verified launch process.
+  Short spikes and groups with no verifiable ancestry may be missed. Treat each peak as a lower
+  bound. No historical data is reconstructed.
+- A manifest's optional `metadata.revision` string appears as `code_revision`
+  on job, batch and recap summaries. Identical batch values may appear once
+  at the top level. The queue's integer `revision` counts record updates.
+  GPUOps does not verify the submitted string against a checkout.
+
+## Queue wait observations
+
+`job RUN_ID --json` can include `explanation.details.queue_wait`. For the
+current blocker and recommended action, use `explanation.code` and
+`next_action`. The historical counters come from the scheduler's existing
+samples and checks.
+
+- `wait_seconds` spans submission to lease or cancellation before a lease.
+  For a queued job it ends at the saved sample time `as_of`. Starting a
+  process after leasing takes additional time.
+- `blocker_seconds` assigns each observed interval to its preceding sample.
+  A key such as `external_process+gpu_occupied` counts the interval once
+  when different cards had different blockers. Do not split it across keys.
+- `unobserved_seconds`, when present, includes time before the first sample,
+  across Worker restarts or gaps over 75 seconds, and other uncovered time.
+  Counters are saved when a duration first accrues, on changes or departure,
+  and about once per minute while the same blocker persists. A job leased
+  immediately or lacking recorded intervals has no `queue_wait`.
+
+| Observed blocker | Evidence |
+| --- | --- |
+| `not_before`, `deadline`, `host_mismatch` | The scheduling window or server did not match. |
+| `output_disk_unavailable`, `insufficient_output_space` | The output directory could not be checked or lacked free space. |
+| `gpu_status_unavailable`, `gpu_not_found` | Samples were missing, invalid or stale, or a requested card was absent. |
+| `awaiting_confirmation` | Two suitable GPU samples were not yet available for the lease. |
+| `gpu_occupied`, `external_process`, `gpu_not_idle` | Managed allocations, observed processes without managed allocations, or other signs of GPU activity prevented a lease. |
+| `insufficient_free_memory`, `insufficient_total_memory`, `gpu_job_limit_reached` | Free memory, physical capacity or remaining job slots were insufficient. |
+| `insufficient_gpu_count`, `cuda_unavailable`, `lease_conflict` | Too few devices were present, CUDA checks failed or the lease could not be acquired. |
+
+`recap` groups **jobs created within the window with saved observations**
+in `totals.queue_wait` with `jobs`, `wait_seconds` and `blocker_seconds`.
+Use `--full` for per-project and per-job counters. The existing `wait_hours`
+includes other jobs, clips time to the window and counts through process start.
+Use the matching `queue_wait.wait_seconds` when computing observed shares.
 
 ## Submission identity and recovery
 
@@ -260,8 +669,9 @@ The one-time 0.4.0 cutover uses its original data backup for failure recovery.
 
 - `accepted`: the remote queue confirmed durability. Keep this Run ID even if a
   `journal_warning` says local bookkeeping needs repair.
-- `not_accepted`: this attempt was definitively rejected. Inspect its error;
-  permanent input errors need a corrected request, not blind retries.
+- `not_accepted`: the attempt was never sent or was definitively rejected.
+  If saving the pending journal fails, the client returns `io_error` with
+  the chosen run and server IDs. Fix local storage and retry with the same ID.
 - `unknown`: acceptance was not established. Reconcile the existing Run ID;
   creating another submission can run the experiment twice.
 
@@ -284,24 +694,28 @@ for a shared request. Each managed job reserves at least its requested memory
 until release. Excess observed usage and external GPU processes reduce the
 available budget. Exclusive and shared jobs cannot occupy the same GPU.
 
-- `status --json` includes `data.gpus[].capacity` with `jobs`,
-  `max_jobs_per_gpu`, and `available_memory_mib` (nullable when sample evidence
-  is insufficient). Each job has a `run_id`, `exclusive`, and per-card
+- `status --json` reports `data.max_jobs_per_gpu` once per host and
+  `data.gpus[].capacity` with `jobs` when occupied and `available_memory_mib`
+  (nullable when sample evidence is insufficient). Each job has a `run_id`, `exclusive`, and per-card
   `memory_mib`. The card's existing `memory.used` remains physical usage.
   Plain `status` shows telemetry for all GPUs. Its allocation table lists only
   cards holding GPUOps jobs and appears when at least one card has a job.
-- `queue --json` includes `exclusive`, `memory_mib`, `requested_gpus` (null for
-  automatic selection), `allocated_gpus` (empty while queued), and
-  `gpu_uuids` mapping allocated indices to physical UUIDs. Multiple rows may
-  refer to the same physical device.
-- On a job holding GPUs, `job RUN_ID --json` lists its cards under
-  `explanation.details.gpus[]` with `allocated_index`, `uuid`, and current
-  `jobs` (run ID, exclusivity, per-card request). Finished jobs retain their own
-  recorded allocation.
-- A queued `job RUN_ID --json` can report `gpu_job_limit_reached`,
-  `insufficient_free_memory`, `gpu_occupied`, or `unknown`.
-  `explanation.details.blocked_gpus` identifies observed per-card blockers,
-  jobs, budgets, and slot limits when available.
+- `queue --json` includes `exclusive`, `memory_mib`, unstarted jobs' explicit
+  `requested_gpus` and any `allocated_gpus`. Use `--full` for physical UUIDs.
+- `job RUN_ID --json` shows allocated indices in `job.allocation.gpu_indices`
+  and other jobs sharing a card in `explanation.details.gpus[]`.
+  `--full` includes UUIDs and the job itself on each card.
+- A queued job can report `gpu_job_limit_reached`, `insufficient_free_memory`,
+  `gpu_occupied` or `unknown`. Read the blocker index lists and
+  `explanation.details.blocked_gpus` for card budgets and slot limits.
+  Use `--full` for each card's blockers and jobs.
+- A blocker is a current observation. Follow `explanation.next_action`.
+  For memory pressure, `wait` means running work or reservations can free
+  suitable capacity. `adjust_resources` means too few eligible cards can
+  meet the per-card request even at total capacity. Known undersized GPUs
+  appear in `details.insufficient_total_memory_gpu_indices`. An unknown
+  total alone never proves a card is too small. `inspect_gpu_status` asks
+  for more evidence, for example when free memory is low on an idle card.
 
 ## Resource and trust boundary
 
@@ -318,17 +732,23 @@ user has authorized. No additional per-GPU authorization step is required.
 
 ## Background observation RPC
 
-The internal `watch` method is the read-only batch interface used by the Mac
+The internal `watch` method is the read-only batch interface used by `wait` and the Mac
 background checker. It returns Worker readiness and full records for at most
 500 requested run IDs in one SSH call. An empty list is allowed for Worker-only
-checks. Missing records are null; unreadable records carry an item-level error.
+checks. The optional `observations[run_id]` map holds `health`, up to eight
+`health_history` transitions, and `result` as available. Missing records are
+null and unreadable records carry an item-level error.
 Malformed run IDs reject the request. Worker readiness is reported separately
 from saved task state, so a stopped Worker does not hide completed tasks.
+The `worker.output_disks` map comes from a fresh, validated running or
+degraded heartbeat. A missing or stale sample yields null.
 
 `gpuops background status --json` only reads local state and launchd status.
 It reports independent alert/follow-up switches, whether the checker is loaded,
 and the last round's time, duration, SSH calls, server/job counts, pending work
-and errors. `io.gpuops.background` runs every 60 seconds while alerts are enabled
+and errors. The live `unacknowledged` count tracks events in `queued`.
+These messages await a receipt and stay out of the checker's pending work.
+`io.gpuops.background` runs every 60 seconds while alerts are enabled
 or enabled follow-ups have work to do. With alerts disabled and no follow-up
 work, it unloads itself. Pending delivery or mail alone does not query servers.
 Each round deduplicates jobs and shares one `watch` request per server (up to

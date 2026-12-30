@@ -67,8 +67,10 @@ def fleet(tmp_path, monkeypatch, settings):
     monkeypatch.setattr(alerts, "_notify", lambda title, text: desktop.append((title, text)))
     monkeypatch.setattr(alerts, "send_mail", lambda _settings, message: emails.append(message))
 
-    def poll(status):
+    def poll(status, free=None, outputs=None):
         row.update(
+            disk_free_bytes=free,
+            output_disks=outputs,
             process="running" if status in {"ready", "not_ready"} else status,
             ready=status == "ready",
             heartbeat_at="2026-11-09T00:00:00Z",
@@ -78,6 +80,103 @@ def fleet(tmp_path, monkeypatch, settings):
         return alerts._read_state(bg.alert_state)
 
     return poll, desktop, emails
+
+
+def output_sample(free_mib):
+    return {
+        "directory": "/data/models",
+        "min_free_mib": 1000,
+        "required_mib": 2000,
+        "free_bytes": None if free_mib is None else free_mib * 1024**2,
+        "status": "unavailable" if free_mib is None else "low" if free_mib < 2000 else "ready",
+        "error": "not mounted" if free_mib is None else None,
+    }
+
+
+def test_running_output_alerts_are_grouped_and_rearmed_after_confirmed_recovery(fleet):
+    poll, desktop, emails = fleet
+    low = {"first": output_sample(1000), "second": output_sample(1000)}
+    for _ in range(4):
+        poll("ready", outputs=low)
+        poll("ready", outputs={"first": output_sample(3000), "second": output_sample(3000)})
+    for _ in range(alerts.OUTPUT_LOW_SAMPLES - 1):
+        poll("ready", outputs=low)
+    poll("unknown")
+    poll("ready", outputs=None)
+    assert not desktop and not emails
+    poll("not_ready", outputs=low)
+    poll("ready", outputs={"first": output_sample(2511), "second": output_sample(2000)})
+    for _ in range(alerts.OUTPUT_LOW_SAMPLES):
+        poll("ready", outputs=low)
+    assert len(desktop) == len(emails) == 1
+    for message in [desktop[0][1], emails[0].get_content()]:
+        assert "first" in message and "second" in message
+        assert "/data/models" in message and "2000 MiB" in message
+    assert "Job output disk warning" in emails[0]["Subject"]
+
+    poll("ready", outputs={"first": output_sample(2512), "second": output_sample(2000)})
+    for _ in range(alerts.OUTPUT_LOW_SAMPLES):
+        poll("ready", outputs=low)
+    assert len(desktop) == len(emails) == 2
+    assert "first" in desktop[1][1] and "second" not in desktop[1][1]
+    cleared = poll("ready", outputs={})["servers"][0]
+    assert cleared["output_notified"] == cleared["email_output_notified"] == {}
+
+
+def test_output_directory_failure_and_low_space_need_different_actions(fleet):
+    poll, desktop, emails = fleet
+    poll("ready", outputs={"train": output_sample(None)})
+    for _ in range(alerts.OUTPUT_LOW_SAMPLES + 1):
+        poll("ready", outputs={"train": output_sample(1000)})
+    for _ in range(2):
+        state = poll("ready", outputs={"train": output_sample(None)})
+    assert len(desktop) == len(emails) == 3
+    assert "not mounted" in desktop[0][1] and "1000 MiB free" in desktop[1][1]
+    assert "not mounted" in desktop[2][1]
+    assert state["servers"][0]["email_output_notified"] == {"train": "unavailable"}
+
+
+def test_unavailable_output_retries_only_the_failed_channel(fleet, monkeypatch):
+    poll, desktop, emails = fleet
+    outputs = {"run-a": output_sample(None)}
+
+    def fail(*args):
+        raise MailDeliveryError("SMTP delivery timed out")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(alerts, "send_mail", fail)
+        first = poll("ready", outputs=outputs)["servers"][0]
+    assert first["email_output_notified"] == {}
+    assert first["output_notified"] == {"run-a": "unavailable"}
+    assert "not mounted" in desktop[0][1]
+    poll("ready", outputs=outputs)
+    poll("ready", outputs=outputs)
+    assert len(desktop) == len(emails) == 1
+    assert "Low disk space" not in emails[0]["Subject"]
+    assert "not mounted" in emails[0].get_content()
+
+
+def test_disk_warning_is_independent_of_worker_readiness_and_survives_lost_contact(fleet):
+    poll, desktop, emails = fleet
+    low = 346 * 1024 * 1024
+    for status in ("ready", "unknown", "ready", "ready"):
+        state = poll(status, low)
+    assert state["servers"][0]["status"] == "ready"
+    assert state["servers"][0]["disk_free_bytes"] == low
+    assert len(desktop) == len(emails) == 1
+    assert "346 MiB free" in desktop[0][1] and "346 MiB free" in emails[0].get_content()
+    assert "Low disk space" in emails[0]["Subject"]
+    assert "Worker stopped" not in desktop[0][1]
+    for free in (512, 511, 513, 511, 1023, 0, 1024):
+        poll("ready", free * 1024 * 1024)
+    assert len(desktop) == len(emails) == 1
+    poll("stopped", low)
+    poll("stopped", low)
+    assert len(desktop) == len(emails) == 2
+    assert "Worker stopped" in desktop[1][1] and "346 MiB free" in desktop[1][1]
+    poll("ready", low)
+    assert len(desktop) == len(emails) == 3
+    assert "recovered" in desktop[2][1] and "346 MiB" not in desktop[2][1]
 
 
 @pytest.mark.parametrize(

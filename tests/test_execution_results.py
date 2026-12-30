@@ -54,7 +54,15 @@ def idle_scheduler():
     return SimpleNamespace(server_id="gpu01", worker_id="worker", tick=lambda: [])
 
 
-def finished_supervisor(tmp_path, record, exit_code, launch_error=None):
+def test_active_queue_record_omits_default_console_flag(tmp_path):
+    store = QueueStore(tmp_path / "queue")
+    record = starting_record(store)
+    saved = json.loads((store.jobs_directory / f"{record.run_id}.json").read_text())
+    assert "console_incomplete" not in saved
+    assert store.get(record.run_id).console_incomplete is False
+
+
+def finished_supervisor(tmp_path, record, exit_code, launch_error=None, console_incomplete=False):
     paths = SupervisorPaths.create(tmp_path / "runs", record.run_id)
     receipt = SupervisorReceipt(
         run_id=record.run_id,
@@ -75,6 +83,7 @@ def finished_supervisor(tmp_path, record, exit_code, launch_error=None):
             started_at=NOW.isoformat(),
             finished_at=(NOW + timedelta(seconds=1)).isoformat(),
             launch_error=launch_error,
+            console_incomplete=console_incomplete,
         )
         atomic_write_json(paths.result, result.as_json_dict())
     else:
@@ -114,8 +123,10 @@ def test_worker_persists_observed_results_after_recovery_and_cancellation(
             launch=LaunchInfo(pid=43211, started_at=NOW, external_id="token"),
         )
     if status == JobStatus.CANCEL_REQUESTED:
-        record = store.request_cancel(record.run_id, now=NOW)
-    supervisor = finished_supervisor(tmp_path, record, exit_code, launch_error)
+        record = store.request_cancel(record.run_id, reason="superseded", now=NOW)
+    supervisor = finished_supervisor(
+        tmp_path, record, exit_code, launch_error, console_incomplete=exit_code == 0
+    )
     worker = Worker(store, idle_scheduler(), DurableSupervisorLauncher(supervisor))
 
     tick = worker.tick()
@@ -125,6 +136,15 @@ def test_worker_persists_observed_results_after_recovery_and_cancellation(
     assert persisted.status == expected
     assert persisted.exit_code == exit_code
     assert persisted.launch_error == launch_error
+    assert persisted.console_incomplete == (exit_code == 0)
+    saved = json.loads((store.jobs_directory / f"{record.run_id}.json").read_text())
+    assert ("console_incomplete" in saved) is persisted.console_incomplete
+    if status == JobStatus.CANCEL_REQUESTED:
+        assert persisted.cancel_requested_at == NOW
+        assert persisted.cancel_reason == "superseded"
+        assert persisted.failure_reason is None
+    else:
+        assert "cancel_requested_at" not in saved and "cancel_reason" not in saved
     assert store.request_cancel(record.run_id) == persisted
     if status == JobStatus.STARTING:
         assert tick.started == [record.run_id]
@@ -285,6 +305,30 @@ def test_rpc_returns_complete_job_records(tmp_path) -> None:
     assert ssh.requests[1]["params"] == {"run_id": record.run_id}
     assert asyncio.run(transport.submit(target, record.run_id, spec())) == failed
     assert asyncio.run(transport.cancel(target, record.run_id)) == failed
+
+
+def test_logs_distinguish_lost_output_from_a_bounded_tail(tmp_path, monkeypatch, capsys):
+    from gpuops.cli import main
+    from gpuops.worker.rpc import WorkerRpc
+
+    rpc = WorkerRpc(tmp_path, server_id="gpu01")
+    record = starting_record(rpc.queue)
+    rpc.queue.transition(
+        record.run_id, JobStatus.RUNNING, launch=LaunchInfo(pid=43211, started_at=NOW), now=NOW
+    )
+    rpc.queue.transition(
+        record.run_id, JobStatus.SUCCEEDED, now=NOW, exit_code=0, console_incomplete=True
+    )
+    rpc.storage.prepare_log_file(f"{record.run_id}/console.log").write_text("retained\n")
+    transport = SshWorkerTransport(ssh=RpcSsh(rpc))
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", lambda: transport)
+    args = ["logs", record.run_id, "--server", "gpu01"]
+    assert main([*args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["console_incomplete"] is True and payload["truncated"] is False
+    assert main(args) == 0
+    output = capsys.readouterr()
+    assert output.out == "retained\n" and "console output may have gaps" in output.err
 
 
 def test_old_terminal_record_keeps_unknown_results_null() -> None:

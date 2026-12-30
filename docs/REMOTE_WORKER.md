@@ -106,6 +106,26 @@ switches `current`, and starts a Worker. Older release IDs
 remain usable as identifiers for rollback and status.
 A failed switch attempts to restore the prior release and worker.
 
+For 0.7.4, update the controller, Web process, Workers and bundled Skill
+together. Check active Agent waits before switching. During a rolling
+upgrade the 0.7.4 server continues to accept the unchanged read-only
+`watch` request from 0.7.3 clients. Other release mismatches remain errors.
+Avoid deploying from the older client.
+Existing records without cancellation details remain valid. After the
+first cancellation written by 0.7.1, a 0.7.0 reader can reject the job
+or a local journal or Follow-up that contains it. Keep the newer release
+when such records exist.
+
+The existing GPU sampler records attributed process group memory in
+`runs/RUN_ID/memory.json`. This optional file can be read after the job
+exits. A failed write does not change the queue or block a GPU allocation.
+Upgrades cannot reconstruct earlier samples for ongoing runs.
+
+Queue wait summaries in `queue/waits/` are small, optional files written by
+the scheduler. The queue and SQLite index keep their existing formats.
+A missing summary only affects diagnosis. Already queued jobs begin accruing
+observations at the first new scheduler sample. There is no backfill.
+
 ## Required Verification
 
 After installation, do not treat SSH success alone as worker readiness. Run:
@@ -278,12 +298,20 @@ Submission is idempotent:
 
 Only a successful response containing `durable: true` means the job was
 accepted. A pending local journal entry is not proof of remote acceptance; use
-`gpuops reconcile --json`.
+`gpuops reconcile --list --json` to inspect pending IDs. `gpuops reconcile
+RUN_ID --json` can submit the saved request if it is absent on the server.
 
 The one-shot `gpuops remote --server-id ID` RPC accepts only the versioned fixed
-methods `health`, `watch`, `submit`, `list`, `history`, `show`, `logs`, and `cancel`. It
+methods `health`, `watch`, `submit`, `list`, `history`, `recap`, `show`, `logs`, and `cancel`. It
 reads JSON from stdin, writes one JSON response, and opens no listening socket.
 SSH and host-local transports use this same contract.
+
+`recap` takes an ISO timestamp with a time zone in `since` and optional
+`project` and `cursor`. It reads active summaries on the first page and
+uses the history index for up to 100 terminal jobs per page. It collects
+observations only for selected runs and leaves commands, environments and
+other manifest metadata on the server. The controller merges by server
+and run ID and retains earlier pages if a later request fails.
 
 ## GPU And Launch Boundary
 
@@ -320,12 +348,49 @@ Receipts bind the run ID and launch token to supervisor/child process identity.
 Recovery never launches a second child when ownership is ambiguous. A missing,
 corrupt, or mismatched receipt fails closed.
 
+## Temporary GPU holds
+
+The local Web console offers one opt-in hold per physical card. The Worker
+identifies the card by server, index and UUID. It accepts a request on an idle
+card or an instruction tied to the sole running GPUOps job on that card.
+Only one trusted Unix account shares this queue. A hold does not belong to a
+particular browser or Agent.
+
+- **Immediate.** The Worker considers the request at its next tick, after
+  normal scheduling. A queued job that can use the card takes precedence.
+- **After a run.** Wait for that run to succeed or fail. Cancellation drops the
+  request. If other shared jobs arrive, the original setting stays in effect
+  until that run ends. A fresh idle sample is required after completion.
+  A busy card or a missed 30-second acquisition window ends the attempt.
+- **Allocation.** The helper checks the UUID and queries the card for compute
+  processes just before creating a CUDA context. It allocates the requested
+  MiB in a single block using the CUDA driver and waits without running kernels.
+  The context adds overhead. A failed request is displayed on that card.
+  There is no automatic retry or reduction of the requested size.
+- **Handoff.** Normal queue ordering, explicit GPU indices, disk checks and
+  paired samples still apply. For automatic placement the scheduler prefers
+  held cards. It can discount only the live helper's measured process-group
+  memory, identified by its PID, boot ID and start time. The dashboard keeps
+  the physical measurements. A granted lease releases that helper before the
+  training process starts. If the helper cannot exit, the Worker leaves the
+  lease to expire. External processes may use remaining memory or win the
+  race before allocation. Direct launches require manual release.
+- **Lifetime.** The request lasts 1–30 minutes from helper startup. Repeated
+  clicks do not extend it. The server enforces the deadline independently of
+  the browser. Release closes the helper's control pipe. Worker exit also
+  closes it. An interrupted allocation is never restarted automatically.
+  Pending instructions and current status live in `gpu-holds.json` under
+  the Worker's state root. Holds create no experiment records or follow-ups.
+
 ## Cancellation Boundary
 
 `gpuops cancel RUN_ID` persists an idempotent request.
 
 - Queued and leased jobs become `CANCELLED` without launching.
 - Starting and running jobs become `CANCEL_REQUESTED`.
+- If a supervisor exits before publishing its first receipt, a starting job
+  can be cancelled once the Worker takes the run lock and confirms there is
+  no recorded launch, receipt or result. It releases the log reservation.
 - The worker verifies the launch token and process identities, then asks the
   supervisor to forward `SIGTERM` to the managed child process group.
 - The grace deadline is persisted. After ten seconds, the worker may use
@@ -334,6 +399,41 @@ corrupt, or mismatched receipt fails closed.
 
 If identity is incomplete, reused, or inconsistent, cancellation remains
 pending or fails. GPU Ops never adopts or kills an unmanaged GPU process.
+
+## Running jobs under disk pressure
+
+With [`resources.output_disk`](CHECKPOINTS.md), the Worker checks the chosen
+data volume separately from its own state directory. Jobs awaiting space or
+a writable directory stay queued. The Worker adds the requests of leased,
+starting, running and cancelling jobs on the same filesystem when admitting
+another job. It samples running jobs for the existing Mac alert poller.
+Only the training code can retry a checkpoint write that fails mid-save.
+
+When the Worker cannot write the launch intent because the volume or account
+is full, the job stays in `starting`. The Worker checks for a previous launch
+before retrying on its next tick. If the job is still `leased`, it returns
+to the queue on lease expiry.
+
+If the filesystem or account runs out of space after a child starts, the
+supervisor keeps reading stdout so training can continue. Output during
+the gap may be lost. It retries console capture every five seconds and
+records `console_incomplete` with the terminal job. The experiment remains
+responsible for saving its own checkpoints and metrics.
+
+If completion records cannot be written, the supervisor retains the exit
+code and finish time in memory and retries while holding its run lock.
+The allocation can remain occupied until space is restored. A host reboot
+or killing the supervisor before the result is saved can lose that result.
+A running Worker retries its heartbeat on the next tick. The last visible
+heartbeat can become stale during a prolonged outage. Free space first.
+Cancellation also needs to persist a request and can fail until space returns.
+
+This protection applies to supervisors launched by 0.6 and later. Existing
+0.5 supervisors stay in charge of their jobs across an upgrade. Queue files
+omit unused output disk fields and include `console_incomplete` only when
+output was lost. A 0.5 Worker restored after a failed install cannot read a
+queue containing either new feature, even for a finished job. Upgrade the
+fleet before submitting jobs with `output_disk`.
 
 ## Storage Budget
 

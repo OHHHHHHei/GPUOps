@@ -16,6 +16,7 @@ from gpuops.followup_groups import RemoteJob, create_group
 from gpuops.followups import CodexQueue, Followup, completion_message
 from gpuops.models import JobRecord, JobSpec, JobStatus, utc_now
 from gpuops.transport import RemoteWorkerError
+from gpuops.watch import WatchRound
 
 
 class Launchd:
@@ -69,7 +70,18 @@ def response(target, jobs=None, *, process="running", ready=True):
     }
 
 
-def event(bg, run_id, *, status="waiting", notify="none", server_id="gpu01", ssh_host="lab-gpu01"):
+def waiting_group(bg, run_id):
+    return create_group(
+        bg.group_store(),
+        bg.event_store(),
+        [RemoteJob(run_id=run_id, server_id="gpu01", ssh_host="lab-gpu01")],
+        thread_id="original",
+        workspace=str(bg.home),
+        action="Read metrics",
+    )
+
+
+def event(bg, run_id, *, status, notify="none", server_id="gpu01", ssh_host="lab-gpu01"):
     row = Followup(
         run_id=run_id,
         server_id=server_id,
@@ -80,10 +92,9 @@ def event(bg, run_id, *, status="waiting", notify="none", server_id="gpu01", ssh
         status=status,
         notify=notify,
     )
-    if status != "waiting":
-        row.job = job(run_id)
-        row.message = completion_message(row)
-    bg.event_store().add(row)
+    row.job = job(run_id)
+    row.message = completion_message(row)
+    bg.event_store().save(row)
     return row
 
 
@@ -91,6 +102,47 @@ def enable_followups(bg):
     store = bg.event_store()
     with store.lock():
         bg.enable_followups_locked(store)
+
+
+def test_idle_round_skips_history_until_a_record_changes(app, monkeypatch):
+    from gpuops.followup_lookup import lookup_by_run
+
+    # Successive atomic replacements on Linux tmpfs can have identical timestamps.
+    monkeypatch.setattr("gpuops.file_io.DirectorySignature.encode", lambda _: "same-tick")
+    bg, _, transport = app
+    queued = event(bg, "unread", status="queued")
+    group = waiting_group(bg, "ended")
+    group.stopped = True
+    bg.group_store().save(group)
+    enable_followups(bg)
+    assert run(bg)["pending"]["total"] == 0
+    records, groups = bg.event_store(), bg.group_store()
+    with monkeypatch.context() as m:
+
+        def no_scan(*args):
+            pytest.fail("an idle round scanned history")
+
+        for store in (records, groups):
+            m.setattr(type(store), "scan", no_scan)
+        assert not run(bg)["errors"]
+        assert bg.status()["unacknowledged"] == 1
+        result = lookup_by_run(records, groups, ["unread", "ended", "other"])
+        assert result["groups"][0]["id"] == group.id
+        assert result["followups"][0]["id"] == queued.id
+        assert result["unmatched_run_ids"] == ["other"]
+
+    queued.status = "completed"
+    records.save(queued)
+    assert bg.status()["unacknowledged"] == 0
+    (bg.followup_root / ".gpuops-idle.json").write_text("{")
+    assert not run(bg)["errors"]
+    waiting_group(bg, "new")
+    transport.watch.side_effect = lambda target, ids: response(
+        target, {"new": job("new", JobStatus.QUEUED).model_dump(mode="json")}
+    )
+    stats = run(bg)
+    assert stats["pending"]["waiting_jobs"] == 1
+    assert stats["ssh_calls"] == 1 and not stats["errors"]
 
 
 def test_status_is_read_only_and_missing_config_defaults_off(app, capsys):
@@ -102,6 +154,7 @@ def test_status_is_read_only_and_missing_config_defaults_off(app, capsys):
         "enabled": {"alerts": False, "followups": False},
         "loaded": False,
         "last_round": None,
+        "unacknowledged": 0,
     }
     assert not list(bg.home.iterdir())
     assert launchd.changes == []
@@ -112,7 +165,7 @@ def test_scheduler_follows_two_independent_switches_and_pending_work(app, capsys
     bg, launchd, _transport = app
     assert main(["followup", "enable", "--json"]) == 0
     assert not launchd.loaded
-    event(bg, "pending")
+    waiting_group(bg, "pending")
     assert main(["followup", "enable"]) == 0
     assert launchd.changes == ["bootstrap"]
     config = plistlib.loads(bg.plist.read_bytes())
@@ -129,7 +182,7 @@ def test_scheduler_follows_two_independent_switches_and_pending_work(app, capsys
     assert main(["followup", "disable"]) == 0
     assert not launchd.loaded and not bg.plist.exists()
     assert launchd.changes == ["bootstrap", "bootout"]
-    assert bg.event_store().list()[0].status == "waiting"
+    assert not bg.group_store().list()[0].stopped
     capsys.readouterr()
     assert main(["followup", "check", "--json"]) == 0
     paused = json.loads(capsys.readouterr().out)
@@ -211,7 +264,7 @@ def test_uncertain_delivery_uses_one_adapter_configuration_per_round(app, monkey
 
 def test_shared_watch_deduplicates_groups_and_uses_full_job_records(app, monkeypatch):
     bg, _, transport = app
-    single = event(bg, "shared")
+    single = waiting_group(bg, "shared")
     groups, events = bg.group_store(), bg.event_store()
     for name in ["one", "two"]:
         create_group(
@@ -223,9 +276,9 @@ def test_shared_watch_deduplicates_groups_and_uses_full_job_records(app, monkeyp
             action="Read metrics",
             name=name,
         )
-    running = event(bg, "running")
-    missing = event(bg, "missing")
-    invalid = event(bg, "invalid")
+    running = waiting_group(bg, "running")
+    missing = waiting_group(bg, "missing")
+    invalid = waiting_group(bg, "invalid")
     enable_followups(bg)
     assert main(["alerts", "enable"]) == 0
 
@@ -257,10 +310,11 @@ def test_shared_watch_deduplicates_groups_and_uses_full_job_records(app, monkeyp
         "version_mismatch",
         "job_read_failed",
     }
-    assert events.get(single.id).status == "queued" and send.call_count == 3
-    assert events.get(running.id).job.status == JobStatus.QUEUED
-    assert "not found" in events.get(missing.id).error
-    assert events.get(invalid.id).error == "Invalid record"
+    assert events.get(single.event_id).status == "queued" and send.call_count == 3
+    assert bg.status()["unacknowledged"] == 3
+    assert groups.get(running.id).members[0].job.status == JobStatus.QUEUED
+    assert "not found" in groups.get(missing.id).members[0].error
+    assert groups.get(invalid.id).members[0].error == "Invalid record"
     worker_alerts = alerts._read_state(bg.alert_state)["servers"]
     assert [row["status"] for row in worker_alerts] == ["stopped", "unknown"]
     assert worker_alerts[1]["reason"] == "Upgrade GPU 02"
@@ -269,7 +323,7 @@ def test_shared_watch_deduplicates_groups_and_uses_full_job_records(app, monkeyp
 
 def test_running_worker_version_mismatch_does_not_discard_jobs(app, monkeypatch):
     bg, _, transport = app
-    row = event(bg, "terminal")
+    row = waiting_group(bg, "terminal")
     enable_followups(bg)
     assert main(["alerts", "enable"]) == 0
     send = Mock(return_value=subprocess.CompletedProcess([], 0, "receipt", ""))
@@ -298,7 +352,7 @@ def test_running_worker_version_mismatch_does_not_discard_jobs(app, monkeypatch)
         }
     ]
     alerts._notify.assert_not_called()
-    assert bg.event_store().get(row.id).status == "queued"
+    assert bg.event_store().get(row.event_id).status == "queued"
     send.assert_called_once()
 
 
@@ -314,7 +368,7 @@ def test_batches_limited_to_500_and_route_is_part_of_identity():
         return response(target, {run_id: None for run_id in batch})
 
     transport = Mock(watch=AsyncMock(side_effect=watch))
-    round_ = background.Round()
+    round_ = WatchRound()
     asyncio.run(round_.collect(transport, {targets[0]: ids, targets[1]: {"job-000"}}))
     batches = [(call.args[0], len(call.args[1])) for call in transport.watch.await_args_list]
     assert batches == [(targets[0], 500), (targets[1], 1), (targets[0], 1)]
@@ -323,16 +377,8 @@ def test_batches_limited_to_500_and_route_is_part_of_identity():
 
 def test_stop_during_watch_wins_and_does_not_block(app, capsys):
     bg, launchd, transport = app
-    row = event(bg, "pending")
     groups, events = bg.group_store(), bg.event_store()
-    group = create_group(
-        groups,
-        events,
-        [RemoteJob(run_id="pending", server_id="gpu01", ssh_host="lab-gpu01")],
-        thread_id="original",
-        workspace=str(bg.home),
-        action="Read metrics",
-    )
+    group = waiting_group(bg, "pending")
     enable_followups(bg)
     entered, release = Event(), Event()
 
@@ -346,16 +392,14 @@ def test_stop_during_watch_wins_and_does_not_block(app, capsys):
         polling = pool.submit(run, bg)
         assert entered.wait(3)
         try:
-            assert pool.submit(main, ["followup", "stop", row.id, "--json"]).result(2) == 0
             assert pool.submit(main, ["followup", "stop", group.id, "--json"]).result(2) == 0
             assert launchd.loaded
         finally:
             release.set()
         stats = polling.result(3)
     assert stats["ssh_calls"] == 1 and stats["pending"]["total"] == 0
-    assert events.get(row.id).status == "stopped" and events.get(row.id).job is None
     assert groups.get(group.id).stopped and groups.get(group.id).members[0].job is None
-    assert [record.id for record in events.list()] == [row.id]
+    assert not events.list()
     assert launchd.changes == ["bootstrap", "bootout"]
     capsys.readouterr()
 
@@ -482,6 +526,14 @@ def test_disable_alerts_between_desktop_and_email_prevents_email(app, monkeypatc
     assert launchd.changes == ["bootstrap", "bootout"]
 
 
+def register_command(bg):
+    path = bg.home / "request.json"
+    path.write_text(
+        json.dumps({"jobs": [{"run_id": "new", "server_id": "gpu01"}], "action": "Read metrics"})
+    )
+    return ["followup", "register", str(path), "--json"]
+
+
 def test_registration_during_self_unload_reloads_agent(app, monkeypatch, capsys):
     bg, launchd, _transport = app
     assert main(["alerts", "enable"]) == 0
@@ -498,7 +550,7 @@ def test_registration_during_self_unload_reloads_agent(app, monkeypatch, capsys)
 
     monkeypatch.setattr(background, "_launchctl", launchctl)
     monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
-    command = ["followup", "add", "new", "--action", "Read metrics", "--server", "gpu01", "--json"]
+    command = register_command(bg)
 
     def register():
         registering.set()
@@ -514,8 +566,8 @@ def test_registration_during_self_unload_reloads_agent(app, monkeypatch, capsys)
         assert adding.result(3) == 0
     assert launchd.loaded and launchd.changes == ["bootstrap", "bootout", "bootstrap"]
     assert bg.followups_enabled() and not bg.alerts_enabled()
-    assert bg.event_store().list()[0].run_id == "new"
-    assert json.loads(capsys.readouterr().out)["run_id"] == "new"
+    assert bg.group_store().list()[0].members[0].run_id == "new"
+    assert json.loads(capsys.readouterr().out)["id"] == bg.group_store().list()[0].id
 
 
 def test_loaded_checker_with_stale_executable_is_reloaded(app):
@@ -541,21 +593,23 @@ def test_registration_is_saved_when_checker_fails_to_load(app, monkeypatch, caps
 
     monkeypatch.setattr(background, "_launchctl", launchctl)
     monkeypatch.setenv("CODEX_THREAD_ID", "00000000-0000-4000-8000-000000000001")
-    command = ["followup", "add", "new", "--action", "Read metrics", "--server", "gpu01", "--json"]
+    command = register_command(bg)
 
     assert main(command) == 0
 
     output = json.loads(capsys.readouterr().out)
-    assert output["run_id"] == "new"
+    assert output["id"] == bg.group_store().list()[0].id
+    assert output["job_count"] == 1
     assert "Input/output error" in output["background_error"]
-    assert bg.event_store().list()[0].run_id == "new"
+    assert output["armed"] is False
+    assert bg.group_store().list()[0].members[0].run_id == "new"
     assert bg.followups_enabled() and not launchd.loaded
 
 
 @pytest.mark.parametrize("broken", ["alerts", "followups"])
 def test_feature_error_does_not_block_other_feature_or_stats(app, monkeypatch, broken):
     bg, _, transport = app
-    row = event(bg, "pending")
+    row = waiting_group(bg, "pending")
     enable_followups(bg)
     assert main(["alerts", "enable"]) == 0
     transport.watch.side_effect = lambda target, ids: response(
@@ -570,11 +624,15 @@ def test_feature_error_does_not_block_other_feature_or_stats(app, monkeypatch, b
     if broken == "alerts":
         monkeypatch.setattr(alerts, "process_observations", error)
     else:
-        monkeypatch.setattr(background, "apply_followup_observations", error)
+        monkeypatch.setattr(background, "apply_group_observations", error)
     stats = run(bg)
     assert stats["errors"][0]["scope"] == broken
     assert bg.status()["last_round"]["errors"] == stats["errors"]
-    assert bg.event_store().get(row.id).status == ("queued" if broken == "alerts" else "waiting")
+    if broken == "alerts":
+        assert bg.event_store().get(row.event_id).status == "queued"
+    else:
+        assert not bg.event_store().list()
+        assert bg.group_store().get(row.id).members[0].job is None
     assert alerts._notify.call_count == (2 if broken == "followups" else 0)
 
 

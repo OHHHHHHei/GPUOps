@@ -51,8 +51,13 @@ os.environ["CODEX_HOME"] = str(workspace / "codex")
 assert "site-packages" in str(gpuops.__file__), gpuops.__file__
 bundled = agent_files()
 assert len(bundled) >= 6 and all(bundled.values())
+assert "save_checkpoint" in bundled["docs/CHECKPOINTS.md"]
+assert "possibly_stalled" in bundled["docs/JOB_HEALTH.md"]
+assert "def save_checkpoint(" in bundled["examples/checkpoint.example.py"]
 from importlib.resources import files
 assert files("gpuops").joinpath("web/static/app.js").is_file()
+from gpuops.worker.observation import _probe
+assert _probe({str(workspace)})[str(workspace)]["size_bytes"] is None
 assert files("gpuops").joinpath("web/templates/index.html").is_file()
 for name in ("prepare.py", "abort.py", "manage.py"):
     assert files("gpuops").joinpath("deployment/_bootstrap", name).is_file()
@@ -224,6 +229,11 @@ if wheel is not None:
 skill = Path(cli("skill", "install")["installed"])
 assert skill == workspace / "codex/skills/gpu-infra"
 assert all((skill / name).is_file() for name in bundled)
+demo = subprocess.run(
+    [sys.executable, "-I", str(skill / "examples/checkpoint.example.py")],
+    capture_output=True, text=True, check=True,
+)
+assert json.loads(demo.stdout) == {"step": 2}
 for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", (skill / "SKILL.md").read_text()):
     target = match.group(1)
     if "://" not in target and not target.startswith("#"):

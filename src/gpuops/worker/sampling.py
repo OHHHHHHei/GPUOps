@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -19,9 +20,11 @@ from typing import Any
 
 from gpuops.config import DEFAULT_MAX_JOBS_PER_GPU
 from gpuops.core.capacity import gpu_capacity
+from gpuops.core.holds import hold_option
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, utc_now
 from gpuops.worker.devices import GpuDevice, discover_devices, normalize_pci
+from gpuops.worker.memory import MemoryObserver
 from gpuops.worker.runtime import atomic_write_json
 
 CACHE_NAME = "gpu-sample.json"
@@ -118,6 +121,7 @@ class AsyncGpuSampler:
         self.state_directory = state_directory.expanduser()
         self.server_id = server_id
         self.cache_path = self.state_directory / CACHE_NAME
+        self.memory = MemoryObserver(self.state_directory / "runs")
         self.monotonic_clock = monotonic_clock
         self.clock = clock
         self.device_discovery = device_discovery
@@ -459,6 +463,9 @@ class AsyncGpuSampler:
         fresh = snapshot.with_fresh_gpus(now, FRESH_MAX_AGE_SECONDS)
         for raw_gpu, gpu in zip(raw_gpus, fresh.gpus, strict=True):
             raw_gpu["idle"] = gpu.idle
+            raw_gpu.pop("hold_allowed", None)
+            raw_gpu.pop("after_run_id", None)
+            raw_gpu.update(hold_option(gpu, active, self.server_id))
             raw_gpu["group_memory"] = [group.model_dump() for group in gpu.group_memory]
             raw_gpu["capacity"] = gpu_capacity(
                 gpu,
@@ -512,6 +519,12 @@ class AsyncGpuSampler:
             # Rewritten every tick and stale after 15 seconds; a crash loses nothing.
             durable=False,
         )
+        try:
+            self.memory.observe(active, fresh, raw_gpus)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Could not update per-job GPU memory observations"
+            )
 
     def _read_cache(self) -> dict[str, Any] | None:
         return _read_json_object(self.cache_path)

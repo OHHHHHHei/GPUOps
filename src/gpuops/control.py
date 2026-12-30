@@ -19,6 +19,7 @@ from gpuops.contracts import RunId, is_valid_run_id
 from gpuops.core.capacity import gpu_capacity
 from gpuops.core.resources import ServerResourceSnapshot
 from gpuops.file_io import atomic_write_bytes
+from gpuops.local_index import LocalIndex
 from gpuops.models import (
     JobRecord,
     JobSpec,
@@ -70,7 +71,7 @@ class SubmissionState(str, Enum):
 
 
 class SubmissionAttemptError(ControlError):
-    """A journal-backed submission attempt that did not complete successfully."""
+    """A submission attempt that did not complete successfully."""
 
     submission_state: SubmissionState
 
@@ -95,7 +96,7 @@ class SubmissionUncertain(SubmissionAttemptError):
 
 
 class SubmissionNotAccepted(SubmissionAttemptError):
-    """The remote endpoint definitively rejected this submission attempt."""
+    """This attempt was never sent or was definitively rejected."""
 
     submission_state = SubmissionState.NOT_ACCEPTED
 
@@ -200,25 +201,66 @@ class HostEvaluation:
         )
 
 
+def journal_directory() -> Path:
+    return Path.home() / ".local/state/gpuops/control-journal"
+
+
+def _entry_path(directory: Path, run_id: str) -> Path:
+    if not is_valid_run_id(run_id):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    return directory / f"{run_id}.json"
+
+
+def saved_submission(run_id: str, directory: Path | None = None) -> JournalEntry | None:
+    """Read one atomically replaced record without creating a journal or lock."""
+    path = _entry_path(directory or journal_directory(), run_id)
+    try:
+        entry = JournalEntry.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    if entry.run_id != run_id:
+        raise ValueError(f"submission record does not match run_id {run_id!r}")
+    return entry
+
+
+class _PendingIndex(LocalIndex):
+    run_ids: list[RunId]
+
+
 class SubmissionJournal:
     """Atomic local record of host decisions and remote acknowledgements."""
 
     def __init__(self, directory: Path):
         self.directory = directory.expanduser()
         self.lock_path = self.directory / "journal.lock"
+        self.index_path = self.directory.parent / f".{self.directory.name}-pending.json"
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.directory, 0o700)
         self.lock_path.touch(mode=0o600, exist_ok=True)
         os.chmod(self.lock_path, 0o600)
 
     def get(self, run_id: str) -> JournalEntry | None:
-        with self._lock():
-            return self._read_unlocked(run_id)
+        return saved_submission(run_id, self.directory)
 
     def list_pending(self) -> list[JournalEntry]:
-        with self._lock():
-            entries = [self._read_path(path) for path in sorted(self.directory.glob("*.json"))]
-        return [entry for entry in entries if entry.state == JournalState.PENDING]
+        with self.lock():
+            index = _PendingIndex.load(self.index_path, self.directory)
+            if index is not None:
+                return [
+                    entry
+                    for run_id in index.run_ids
+                    if (entry := self.get(run_id)) is not None
+                    and entry.state == JournalState.PENDING
+                ]
+            entries = (
+                JournalEntry.model_validate_json(path.read_bytes())
+                for path in sorted(self.directory.glob("*.json"))
+            )
+            pending = [entry for entry in entries if entry.state == JournalState.PENDING]
+            _PendingIndex(run_ids=[row.run_id for row in pending]).save(
+                self.index_path, self.directory
+            )
+            return pending
 
     def create_pending(
         self,
@@ -239,8 +281,8 @@ class SubmissionJournal:
             created_at=now,
             updated_at=now,
         )
-        with self._lock():
-            existing = self._read_unlocked(run_id)
+        with self.lock():
+            existing = self.get(run_id)
             if existing is not None:
                 self._ensure_same_submission(existing, target, request_spec)
                 return existing
@@ -254,8 +296,8 @@ class SubmissionJournal:
         *,
         now: datetime,
     ) -> JournalEntry:
-        with self._lock():
-            existing = self._read_unlocked(run_id)
+        with self.lock():
+            existing = self.get(run_id)
             if existing is None:
                 raise SubmissionConflict(f"run_id {run_id!r} is not in the journal")
             _validate_remote_record(existing, record)
@@ -269,29 +311,23 @@ class SubmissionJournal:
             self._write_unlocked(accepted)
             return accepted
 
-    def _path(self, run_id: str) -> Path:
-        if not _safe_run_id(run_id):
-            raise ValueError(f"invalid run_id: {run_id!r}")
-        return self.directory / f"{run_id}.json"
-
-    def _read_unlocked(self, run_id: str) -> JournalEntry | None:
-        path = self._path(run_id)
-        try:
-            return self._read_path(path)
-        except FileNotFoundError:
-            return None
-
-    @staticmethod
-    def _read_path(path: Path) -> JournalEntry:
-        return JournalEntry.model_validate_json(path.read_text(encoding="utf-8"))
-
     def _write_unlocked(self, entry: JournalEntry) -> None:
-        target = self._path(entry.run_id)
+        target = _entry_path(self.directory, entry.run_id)
         payload = (entry.model_dump_json(indent=2) + "\n").encode("utf-8")
+        index = _PendingIndex.load(self.index_path, self.directory)
+        # The journal stays authoritative if the subsequent index update fails.
+        self.index_path.unlink(missing_ok=True)
         atomic_write_bytes(target, payload, prefix=f".{entry.run_id}.")
+        if index is not None:
+            pending = set(index.run_ids)
+            if entry.state == JournalState.PENDING:
+                pending.add(entry.run_id)
+            else:
+                pending.discard(entry.run_id)
+            _PendingIndex(run_ids=sorted(pending)).save(self.index_path, self.directory)
 
     @contextmanager
-    def _lock(self) -> Iterator[None]:
+    def lock(self) -> Iterator[None]:
         with self.lock_path.open("r+") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
@@ -341,6 +377,7 @@ class ControlClient:
         spec: JobSpec,
         *,
         run_id: str | None = None,
+        planned: bool = False,
     ) -> SubmissionResult:
         now = self.clock()
         stable_run_id = run_id or generate_run_id(spec, now)
@@ -355,13 +392,25 @@ class ControlClient:
         validate_new_submission(spec)
         target = await self._select_target(spec)
         frozen_spec = _freeze_host(spec, target.server_id)
-        entry = self.journal.create_pending(
-            run_id=stable_run_id,
-            target=target,
-            request_spec=spec,
-            frozen_spec=frozen_spec,
-            now=now,
-        )
+        try:
+            entry = self.journal.create_pending(
+                run_id=stable_run_id,
+                target=target,
+                request_spec=spec,
+                frozen_spec=frozen_spec,
+                now=now,
+            )
+        except OSError as error:
+            raise SubmissionNotAccepted(
+                f"submission was not sent, could not save the local journal: {error}",
+                run_id=stable_run_id,
+                server_id=target.server_id,
+                code="io_error",
+            ) from error
+        if run_id is None or planned:
+            # The Worker already checks the run ID and manifest when accepting.
+            # Only caller-supplied IDs and recovery need a separate lookup first.
+            return await self._submit_pending(entry, reconciled=False)
         return await self._finish_pending(entry, reconciled=False)
 
     async def reconcile(self, run_id: str) -> SubmissionResult:
@@ -483,13 +532,15 @@ class ControlClient:
             ) from error
         if existing is not None:
             return self._accept_existing(entry, existing)
+        return await self._submit_pending(entry, reconciled=reconciled)
 
+    async def _submit_pending(self, entry: JournalEntry, *, reconciled: bool) -> SubmissionResult:
         try:
-            record = await self.transport.submit(target, entry.run_id, entry.frozen_spec)
+            record = await self.transport.submit(entry.target, entry.run_id, entry.frozen_spec)
         except DefinitiveRemoteSubmissionError as error:
             raise self._not_accepted(
                 entry,
-                f"submission of {entry.run_id!r} to {target.server_id} was rejected: "
+                f"submission of {entry.run_id!r} to {entry.server_id} was rejected: "
                 f"{_error_text(error)}",
                 code=error.code,
             ) from error
@@ -690,10 +741,6 @@ def _validate_remote_record(entry: JournalEntry, record: JobRecord) -> None:
         )
     if record.spec != entry.frozen_spec:
         raise SubmissionConflict(f"remote run_id {entry.run_id!r} exists with a different manifest")
-
-
-def _safe_run_id(value: str) -> bool:
-    return is_valid_run_id(value)
 
 
 def _error_text(error: BaseException) -> str:

@@ -25,8 +25,9 @@ from gpuops.transport import SshWorkerTransport
         (True, False, True, 1),
     ],
 )
+@pytest.mark.parametrize("detail", [[], ["--full"]])
 def test_status_keeps_gpu_and_worker_failures_independent(
-    monkeypatch, capsys, gpu_offline, worker_offline, worker_ready, exit_code
+    monkeypatch, capsys, gpu_offline, worker_offline, worker_ready, exit_code, detail
 ):
     results = [
         ServerResult(
@@ -65,13 +66,17 @@ def test_status_keeps_gpu_and_worker_failures_independent(
 
     monkeypatch.setattr("gpuops.cli.MonitorService", Monitor)
     monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
-    assert main(["status", "--json"]) == exit_code
+    assert main(["status", *detail, "--json"]) == exit_code
     payload = json.loads(capsys.readouterr().out)
     assert isinstance(payload, list)
     assert len(payload) == 2
     assert calls == ["gpu01", "gpu02"]
     for row, original in zip(payload, results, strict=True):
-        assert {key: row[key] for key in original.as_dict()} == original.as_dict()
+        if detail:
+            assert {key: row[key] for key in original.as_dict()} == original.as_dict()
+        else:
+            assert row["server"] == {"id": original.server.id}
+            assert row.get("error") == original.error
     assert payload[0]["worker"]["ready"] is True
     assert payload[1]["online"] is not gpu_offline
     assert payload[1]["worker"]["reachable"] is not worker_offline
@@ -224,7 +229,8 @@ def test_job_query_returns_explanation_without_submission_or_reconciliation(monk
     assert main(["job", "waiting", "--server", "gpu01", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["job"] == record.model_dump(mode="json")
+    assert payload["job"]["run_id"] == record.run_id
+    assert "command" not in payload["job"]["spec"]
     assert payload["explanation"] == explanation
 
 

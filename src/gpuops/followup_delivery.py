@@ -30,6 +30,7 @@ ADAPTER_API_VERSION = "gpuops.completion/v1"
 DELIVERY_API_VERSION = "gpuops.delivery/v1"
 ADAPTER_TIMEOUT_SECONDS = 30
 BUILTIN_HARNESSES = ("codex-desktop", "claude-desktop", "antigravity")
+ORCA_CHAT = "orca-chat"
 _ADAPTER_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
@@ -226,6 +227,13 @@ def adapter_capabilities() -> list[dict[str, object]]:
     return capabilities
 
 
+def adapter_session_id(harness: str, session_id: str) -> str:
+    """Orca chat addresses and bare UUIDs identify the same destination."""
+    if harness == ORCA_CHAT:
+        return session_id.removeprefix("orca_session_id:").lower()
+    return session_id
+
+
 def _adapter_request(followup: Followup) -> dict[str, Any]:
     return {
         "api_version": ADAPTER_API_VERSION,
@@ -233,7 +241,7 @@ def _adapter_request(followup: Followup) -> dict[str, Any]:
         "group_id": followup.group_id,
         "target": {
             "harness": followup.harness,
-            "session_id": followup.thread_id,
+            "session_id": adapter_session_id(followup.harness, followup.thread_id),
             "workspace": followup.workspace,
         },
         "mode": followup.mode,

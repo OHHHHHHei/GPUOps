@@ -327,6 +327,9 @@ def test_foreground_loop_surfaces_task_errors_in_degraded_heartbeat(
     def capture_heartbeat(path, heartbeat):  # type: ignore[no-untyped-def]
         heartbeat_statuses.append(heartbeat.status)
         write_heartbeat(path, heartbeat)
+        if heartbeat.status == "degraded":
+            sample = json.loads(path.read_text())["output_disks"]["run-c"]
+            assert sample["status"] == "low" and sample["free_bytes"] == 0
 
     monkeypatch.setattr(runtime_module, "write_heartbeat", capture_heartbeat)
     runtime = WorkerRuntime(
@@ -337,7 +340,16 @@ def test_foreground_loop_surfaces_task_errors_in_degraded_heartbeat(
             errors={
                 "run-b": "poll failed: remote\nresponse was invalid",
                 "run-a": "launch recovery pending",
-            }
+            },
+            output_disks={
+                "run-c": {
+                    "directory": "/data/run",
+                    "min_free_mib": 100,
+                    "required_mib": 200,
+                    "free_bytes": 0,
+                    "status": "low",
+                }
+            },
         ),
         clock=lambda: NOW,
         getpid=lambda: identity.pid,

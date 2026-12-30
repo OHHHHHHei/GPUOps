@@ -3,7 +3,8 @@
 For training entry points you write or maintain, include machine-readable
 progress in the program's normal stdout. GPUOps reads it from the captured
 console log to estimate training completion in the Web GPU overview and
-managed job detail. GPUOps also accepts jobs with ordinary logs.
+managed job detail, and `gpuops job RUN_ID --json` returns the latest report.
+GPUOps also accepts jobs with ordinary logs.
 
 ## Record Format
 
@@ -80,6 +81,31 @@ Structured records are evidence, not scheduling promises. They do not change
 queue state, reserve a GPU, set a time limit, or replace
 `schedule.expected_duration`. No manifest field, submission argument, service,
 SDK, or package installation is required.
+
+## Job Query
+
+`gpuops job RUN_ID --server ID --json` returns the last valid report of that run
+under `explanation.details.progress`:
+
+```json
+{"phase":"training","current":262,"total":786,"observed_at":"2026-09-21T01:00:00.200000+00:00","eta_seconds":166.8}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `phase`, `current`, `total` | Values from the report. `total` is `null` when unknown. |
+| `observed_at` | The report's own `timestamp`, not the time of the query. |
+| `stale` | `true` when the job is still running and the report is more than ten minutes old. Otherwise omitted. |
+| `eta_seconds` | Seconds from the query to the end of the current phase, not of the job. Only present for a running job with a reliable estimate. |
+
+`progress` is omitted when the log has no valid report from this run. After a
+job fails, is cancelled, or finishes, it holds the last valid report without an
+ETA. A damaged final record does not hide an earlier valid one.
+
+Only this single-job query reads the log for progress. It reads the last 1 MiB
+of the console logs, so a report followed by more output than that is not found.
+Queue, wait, batch, and recap queries do not include progress. Ordinary logs do
+not produce these fields.
 
 ## Reporting Guidance
 

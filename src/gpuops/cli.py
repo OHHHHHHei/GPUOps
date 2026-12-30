@@ -8,19 +8,23 @@ import json
 import subprocess
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from pydantic import ValidationError
 
 from gpuops.cli_errors import CommandError, error_payload, print_error
+from gpuops.cli_output import PAGE_SIZE, add_detail, control_view, monitor, print_json
 from gpuops.config import MONITOR_TIMEOUT_SECONDS, select_client_targets, select_targets
-from gpuops.contracts import validate_run_id
-from gpuops.control import HostSelectionError, SubmissionResult, require_targets
+from gpuops.control import HostSelectionError, RemoteTarget, require_targets
 from gpuops.models import ACTIVE_JOB_STATUSES, JobSpec, validate_new_submission
 from gpuops.monitor import MonitorService, ServerTarget
 from gpuops.monitor.formatting import format_doctor_table, format_status_table
+
+if TYPE_CHECKING:
+    from gpuops.transport import SshWorkerTransport
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -75,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     validate = subparsers.add_parser("validate", help="validate a gpuops/v1 JSON job manifest")
+    add_detail(validate)
     validate.add_argument("job_file", help="JSON manifest path, or - for standard input")
     validate.add_argument("--json", action="store_true", dest="as_json")
 
@@ -127,14 +132,57 @@ def build_parser() -> argparse.ArgumentParser:
                 "--no-start", action="store_true", help="install while keeping the Worker stopped"
             )
 
-    submit = subparsers.add_parser("submit", help="durably submit a job to one remote worker")
-    submit.add_argument("job_file")
-    submit.add_argument("--run-id")
+    submit = subparsers.add_parser("submit", help="submit one or more jobs in manifest order")
+    submit.add_argument("job_files", nargs="+", metavar="JOB_FILE", help="JSON path or - for stdin")
+    submit.add_argument("--batch", help="create a named local batch or append new runs to it")
+    submit.add_argument("--run-id", help="explicit run ID for a single job")
     submit.add_argument(
         "--email", choices=["default", "off"], help="override this job's completion email policy"
     )
     submit.add_argument("--server", help="override the manifest server")
     submit.add_argument("--json", action="store_true", dest="as_json")
+
+    wait = subparsers.add_parser("wait", help="wait here for one or more jobs without messaging")
+    watch = subparsers.add_parser("watch", help="read selected job states and GPU allocations")
+    for command in (wait, watch):
+        command.add_argument("run_ids", nargs="*", metavar="RUN_ID")
+        command.add_argument("--batch", help="use accepted members of a complete local batch")
+        command.add_argument("--server", help="destination for jobs without a local journal")
+        command.add_argument("--timeout", type=int, metavar="SECONDS", help="optional time limit")
+        command.add_argument("--json", action="store_true", dest="as_json")
+        add_detail(command)
+    wait.add_argument(
+        "--fail-fast",
+        dest="until",
+        action="store_const",
+        const="failure",
+        default="complete",
+        help="return on any failure or cancellation, including earlier ones",
+    )
+    watch.add_argument(
+        "--until-change",
+        dest="until",
+        action="store_const",
+        const="change",
+        default="snapshot",
+        help="wait for a status change from the first read, or return if all are terminal",
+    )
+
+    batch = subparsers.add_parser(
+        "batch", help="inspect, list, resume or annotate experiment batches"
+    )
+    batch.add_argument("action", metavar="ID|list|resume|note")
+    batch.add_argument("batch_id", nargs="?", metavar="ID")
+    batch.add_argument("--project", help="filter batch list by exact project")
+    batch.add_argument("--summary", help="replace the note on a batch")
+    batch.add_argument("--needs-user", action="store_true", help="flag a decision in the note")
+    batch.add_argument("--json", action="store_true", dest="as_json")
+
+    recap = subparsers.add_parser("recap", help="review project activity and allocated GPU hours")
+    recap.add_argument("--since", default="24h", help="lookback duration such as 24h or 7d")
+    recap.add_argument("--project", help="exact project name")
+    recap.add_argument("--server", action="append")
+    recap.add_argument("--json", action="store_true", dest="as_json")
 
     queue = subparsers.add_parser("queue", help="show active job summaries")
     queue.add_argument("--server", action="append")
@@ -143,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     history = subparsers.add_parser("history", help="show recently completed jobs")
     history.add_argument("--server", action="append")
     history.add_argument("--project", help="filter by exact project name")
-    history.add_argument("--limit", type=int, default=50, help="page size, 1–100 (default: 50)")
+    history.add_argument("--limit", type=int, help="page size, 1–100 (default: 10, full: 50)")
     history.add_argument("--cursor", help="next_cursor from the previous history response")
     history.add_argument("--json", action="store_true", dest="as_json")
 
@@ -155,13 +203,15 @@ def build_parser() -> argparse.ArgumentParser:
     logs = subparsers.add_parser("logs", help="show bounded console output for one job")
     logs.add_argument("run_id")
     logs.add_argument("--server")
-    logs.add_argument("--tail-bytes", type=int, default=64 * 1024)
+    logs.add_argument(
+        "--tail-bytes", type=int, help="default 4096 with --json, 65536 with --full or text"
+    )
     logs.add_argument("--json", action="store_true", dest="as_json")
 
     cancel = subparsers.add_parser("cancel", help="cancel one managed job safely")
     cancel.add_argument("run_id")
     cancel.add_argument("--server")
-    cancel.add_argument("--reason")
+    cancel.add_argument("--reason", help="record the reason on the first cancellation request")
     cancel.add_argument("--json", action="store_true", dest="as_json")
 
     reconcile = subparsers.add_parser("reconcile", help="retry pending submissions safely")
@@ -178,6 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
     fleet.add_argument("fleet_command", choices=["start", "stop", "status"])
     fleet.add_argument("--server", action="append")
     fleet.add_argument("--json", action="store_true", dest="as_json")
+
+    for command in (status, submit, queue, history, job, logs, cancel, reconcile, fleet):
+        add_detail(command)
+    add_detail(recap, paged=True)
+    add_detail(batch, paged=True)
 
     alerts = subparsers.add_parser("alerts", help="manage macOS Worker notifications")
     alerts.add_argument(
@@ -221,6 +276,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         args = build_parser().parse_args(arguments)
+        if args.command == "history":
+            if args.limit is None:
+                args.limit = 50 if args.full else PAGE_SIZE
+        elif hasattr(args, "offset") and (args.limit is not None or args.offset is not None):
+            if (
+                args.full
+                or (args.command == "batch" and args.action != "list")
+                or getattr(args, "run_ids", None)
+            ):
+                raise CommandError("invalid_argument", "paging applies only to summary lists")
+            if (args.limit is not None and args.limit <= 0) or (args.offset or 0) < 0:
+                raise CommandError(
+                    "invalid_argument", "use a positive --limit and nonnegative --offset"
+                )
+        if args.command == "logs" and args.tail_bytes is None:
+            args.tail_bytes = 4096 if args.as_json and not args.full else 65536
+        if args.command == "submit":
+            if args.batch is not None and (args.run_id is not None or not args.batch):
+                raise CommandError(
+                    "invalid_argument", "--batch needs a name and generates its own run IDs"
+                )
+            if len(args.job_files) > 1 and args.run_id is not None:
+                raise CommandError("invalid_argument", "--run-id requires a single job file")
+            if args.job_files.count("-") > 1:
+                raise CommandError("invalid_argument", "stdin can supply only one job file")
+        if args.command == "batch":
+            if (args.action in {"resume", "note"}) != (args.batch_id is not None):
+                raise CommandError(
+                    "invalid_argument", "use batch ID, batch list, batch resume ID or batch note ID"
+                )
+            if (args.action == "note") != (args.summary is not None) or (
+                args.needs_user and args.action != "note"
+            ):
+                raise CommandError(
+                    "invalid_argument", "use batch note ID --summary TEXT [--needs-user]"
+                )
+            if args.project and args.action != "list":
+                raise CommandError("invalid_argument", "--project is only available for batch list")
+        if args.command in {"wait", "watch"}:
+            if bool(args.batch) == bool(args.run_ids) or (args.batch and args.server):
+                raise CommandError("invalid_argument", "use RUN_ID... [--server ID] or --batch ID")
+            if args.timeout is not None and args.timeout <= 0:
+                raise CommandError("invalid_argument", "--timeout must be positive")
+        if args.command == "followup" and args.followup_command == "register":
+            if args.server is not None and not args.run_ids:
+                raise CommandError("invalid_argument", "use --server only with --run-id")
+            if args.action is not None and args.file is not None:
+                raise CommandError("invalid_argument", "use --action only with --run-id or --batch")
         if args.command == "reconcile" and args.list_pending and args.run_id:
             raise CommandError(
                 "invalid_argument", "reconcile --list cannot be combined with RUN_ID"
@@ -238,7 +341,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from gpuops.version import version_info
 
         value = version_info()
-        print(json.dumps(value) if args.as_json else f"GPUOps {value['version']}")
+        if args.as_json:
+            print_json(value)
+        else:
+            print(f"GPUOps {value['version']}")
         return 0
     if args.command == "followup":
         from gpuops.followup_commands import run_command
@@ -277,6 +383,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run_deploy_command(args))
     if args.command in {
         "submit",
+        "batch",
+        "recap",
+        "wait",
+        "watch",
         "queue",
         "history",
         "job",
@@ -289,7 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "web":
         return _run_web(args.host, args.port, args.demo, args.timeout)
     if args.command == "validate":
-        return _validate_job(args.job_file, args.as_json)
+        return _validate_job(args.job_file, args.as_json, full=args.full)
     try:
         targets = select_client_targets(args.server)
     except (OSError, ValueError) as exc:
@@ -338,7 +448,7 @@ async def _run_deploy_command(args: argparse.Namespace) -> int:
             if args.deploy_command == "install":
                 result = await manager.deploy(
                     host,
-                    args.project_root,
+                    package=package,
                     server_id=by_host.get(host),
                     start_after_install=not args.no_start,
                 )
@@ -354,9 +464,18 @@ async def _run_deploy_command(args: argparse.Namespace) -> int:
         except (OSError, RuntimeError, ValueError) as error:
             return {"host": host, **error_payload(error)}
 
-    results = await asyncio.gather(*(execute(host) for host in hosts))
+    try:
+        build = (
+            manager.package(args.project_root)
+            if args.deploy_command == "install"
+            else nullcontext()
+        )
+        with build as package:
+            results = await asyncio.gather(*(execute(host) for host in hosts))
+    except (OSError, RuntimeError, ValueError) as error:
+        results = [{"host": host, **error_payload(error)} for host in hosts]
     if args.as_json:
-        print(json.dumps(results, ensure_ascii=False, indent=2))
+        print_json(results)
     else:
         for result in results:
             if result["ok"]:
@@ -381,7 +500,7 @@ async def _run_server_command(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError) as error:
         print_error(error_payload(error), as_json=args.as_json)
         return 1
-    print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
+    print_json({"ok": True, **payload}, pretty=not args.as_json)
     return 0
 
 
@@ -393,28 +512,95 @@ async def _run_skill_command(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError) as error:
         print_error(error_payload(error), as_json=args.as_json)
         return 1
-    print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+    print_json({"ok": True, **result}, pretty=not args.as_json)
     return 0
 
 
-async def _run_control_command(args: argparse.Namespace) -> int:
-    from gpuops.control import (
-        ControlClient,
-        RemoteTarget,
-        SubmissionJournal,
-        generate_run_id,
+async def _run_wait_command(args: argparse.Namespace) -> int:
+    import signal
+    import threading
+
+    from gpuops.followup_lookup import current_chat_followups
+    from gpuops.transport import SshWorkerTransport
+    from gpuops.watch import (
+        WATCH_TIMEOUT_SECONDS,
+        JobReference,
+        resolve_jobs,
+        wait_for_jobs,
     )
-    from gpuops.models import utc_now
+
+    if args.batch:
+        from gpuops.batches import local_batches
+
+        jobs, skipped = local_batches().accepted_jobs(args.batch)
+    else:
+        jobs = resolve_jobs(
+            JobReference(run_id=run_id, server_id=args.server)
+            for run_id in dict.fromkeys(args.run_ids)
+        )
+    active = current_chat_followups(jobs) if args.until != "snapshot" else []
+    if active:
+        print(
+            "This chat already has follow-ups for these jobs. "
+            f"Check before waiting twice: {', '.join(active)}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    # A client may terminate its background command mid-query. Cancel the
+    # coroutine so the transport can reap its own SSH child before we exit.
+    loop = asyncio.get_running_loop()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+    interrupted = 0
+
+    def stop(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = 128 + signum
+        loop.call_soon_threadsafe(waiter.cancel)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous[signum] = signal.signal(signum, stop)
+    try:
+        payload = await wait_for_jobs(
+            SshWorkerTransport(timeout_seconds=WATCH_TIMEOUT_SECONDS),
+            jobs,
+            timeout=args.timeout,
+            until=args.until,
+        )
+    except asyncio.CancelledError:
+        if not interrupted:
+            raise
+        return interrupted
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if args.batch:
+        payload["batch_id"] = args.batch
+        payload["skipped_indices"] = skipped
+    if active:
+        payload["existing_followup_ids"] = active
+    print_json(control_view(args, payload), pretty=not args.as_json)
+    if payload.get("error_code") == "wait_timeout":
+        return 124
+    return 0 if payload["ok"] else 1
+
+
+async def _run_control_command(args: argparse.Namespace) -> int:
+    from gpuops.batches import BatchStore
+    from gpuops.control import ControlClient, SubmissionJournal, journal_directory
+    from gpuops.submission import submission_payload, submit_batch, submit_single
     from gpuops.transport import SshWorkerTransport
 
     outcome = "success"
     run_id = getattr(args, "run_id", None)
-    submission_started = False
     payload: dict[str, Any]
 
     try:
-        if args.command in {"submit", "reconcile"}:
-            journal = SubmissionJournal(Path("~/.local/state/gpuops/control-journal").expanduser())
+        if args.command in {"submit", "batch", "reconcile"}:
+            journal = SubmissionJournal(journal_directory())
         if args.command == "reconcile" and args.list_pending:
             payload = {
                 "ok": True,
@@ -429,35 +615,33 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                     for entry in journal.list_pending()
                 ],
             }
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            print_json(payload, pretty=not args.as_json)
             return 0
+        if args.command in {"wait", "watch"}:
+            return await _run_wait_command(args)
         transport = SshWorkerTransport()
-        if args.command == "submit":
-            raw = sys.stdin.read() if args.job_file == "-" else Path(args.job_file).read_text()
-            spec = JobSpec.model_validate_json(raw)
-            if args.email is not None:
-                from gpuops.models import JOB_EMAIL_POLICY_KEY
-
-                metadata = dict(spec.metadata)
-                if args.email == "default":
-                    metadata.pop(JOB_EMAIL_POLICY_KEY, None)
-                else:
-                    metadata[JOB_EMAIL_POLICY_KEY] = args.email
-                spec = spec.model_copy(update={"metadata": metadata})
-            if args.server is not None:
-                resources = spec.resources.model_copy(update={"host": args.server})
-                spec = spec.model_copy(update={"resources": resources})
-            run_id = args.run_id or generate_run_id(spec, utc_now())
-            validate_run_id(run_id)
-            server_ids = None if spec.resources.host == "auto" else [spec.resources.host]
-            targets = tuple(
-                RemoteTarget(target.id, target.ssh_host)
-                for target in select_client_targets(server_ids)
-            )
-            client = ControlClient(targets, transport, journal)
-            submission_started = True
-            submitted = await client.submit(spec, run_id=run_id)
-            payload = _submission_payload(submitted)
+        if args.command == "submit" and len(args.job_files) == 1 and not args.batch:
+            payload = await submit_single(args, transport, journal)
+            if not payload["ok"]:
+                print_error(payload, as_json=args.as_json)
+                return 1
+        elif args.command == "submit" or (args.command == "batch" and args.action == "resume"):
+            payload = await submit_batch(args, transport, BatchStore(journal))
+            accepted = sum(item["ok"] for item in payload["submissions"])
+            outcome = _aggregate_outcome(accepted, len(payload["submissions"]) - accepted)
+            payload["outcome"] = outcome
+        elif args.command == "batch":
+            store = BatchStore(journal)
+            if args.action == "list":
+                payload = store.summaries(args.project)
+                if payload["invalid_records"]:
+                    outcome = "partial"
+            elif args.action == "note":
+                payload = store.note(args.batch_id, args.summary, args.needs_user).summary()
+            else:
+                payload = await store.inspect(args.action, transport)
+                if payload["unavailable_indices"]:
+                    outcome = "partial"
         elif args.command == "reconcile":
             client = ControlClient(
                 [RemoteTarget(target.id, target.ssh_host) for target in select_client_targets()],
@@ -465,7 +649,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 journal,
             )
             if args.run_id:
-                payload = _submission_payload(await client.reconcile(args.run_id))
+                payload = submission_payload(await client.reconcile(args.run_id))
             else:
                 report = await client.reconcile_pending()
                 outcome = _aggregate_outcome(len(report.accepted), len(report.pending))
@@ -487,12 +671,21 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 for target in select_client_targets(server_ids)
             )
             require_targets(targets)
-        if args.command == "queue":
-            rows = await _collect_queues(transport, targets)
-            outcome = _aggregate_outcome(
-                sum(1 for row in rows if row["online"]),
-                sum(1 for row in rows if not row["online"]),
+        if args.command == "recap":
+            from gpuops.recap import collect_recap
+
+            payload = await collect_recap(
+                transport,
+                targets,
+                since=args.since,
+                project=args.project,
+                include_open=not args.server,
             )
+            if payload["partial"]:
+                outcome = "partial"
+        elif args.command == "queue":
+            rows = await _collect_queues(transport, targets)
+            outcome = _fleet_outcome(rows)
             payload = {"outcome": outcome, "view": "active", "servers": rows}
         elif args.command == "history":
             from gpuops.queries import collect_history
@@ -508,10 +701,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 }
                 for host in page.hosts
             ]
-            outcome = _aggregate_outcome(
-                sum(1 for row in rows if row["online"]),
-                sum(1 for row in rows if not row["online"]),
-            )
+            outcome = _fleet_outcome(rows)
             payload = {
                 "outcome": outcome,
                 "jobs": [
@@ -526,14 +716,10 @@ async def _run_control_command(args: argparse.Namespace) -> int:
             from gpuops.queries import fleet_worker_action
 
             rows = await fleet_worker_action(transport, targets, args.fleet_command)
-            outcome = _aggregate_outcome(
-                sum(1 for row in rows if row["online"]),
-                sum(1 for row in rows if not row["online"]),
-            )
+            outcome = _fleet_outcome(rows)
             payload = {"outcome": outcome, "servers": rows}
         elif args.command in {"job", "logs", "cancel"}:
-            by_id = {target.server_id: target for target in targets}
-            target = await _locate_job(transport, targets, by_id, args.run_id, args.server)
+            target = await _locate_job(transport, targets, args)
             if args.command == "job":
                 detail = await transport.get_job_detail(target, args.run_id)
                 if detail is None:
@@ -561,34 +747,23 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 }
     except (OSError, RuntimeError, ValidationError, ValueError) as error:
         print_error(
-            error_payload(
-                error, operation=args.command, run_id=run_id, submission_started=submission_started
-            ),
+            error_payload(error, operation=args.command, run_id=run_id),
             as_json=args.as_json,
         )
         return 1
 
+    payload = control_view(args, payload)
     if getattr(args, "as_json", False):
-        print(json.dumps({"ok": outcome == "success", **payload}, ensure_ascii=False, indent=2))
+        print_json({"ok": outcome == "success", **payload})
     elif args.command == "logs":
+        if payload.get("console_incomplete"):
+            print(
+                "gpuops: disk space or quota ran out, console output may have gaps", file=sys.stderr
+            )
         print(payload["content"], end="" if payload["content"].endswith("\n") else "\n")
     else:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if outcome == "success" else 1
-
-
-def _submission_payload(submitted: SubmissionResult) -> dict[str, Any]:
-    payload = {
-        "run_id": submitted.run_id,
-        "server_id": submitted.target.server_id,
-        "submission_state": "accepted",
-        "durable": True,
-        "reconciled": submitted.reconciled,
-        "job": submitted.record.model_dump(mode="json"),
-    }
-    if submitted.journal_warning:
-        payload["journal_warning"] = submitted.journal_warning
-    return payload
 
 
 def _aggregate_outcome(success_count: int, failure_count: int) -> str:
@@ -599,8 +774,15 @@ def _aggregate_outcome(success_count: int, failure_count: int) -> str:
     return "partial"
 
 
-async def _collect_queues(transport, targets):  # type: ignore[no-untyped-def]
-    async def collect(target):  # type: ignore[no-untyped-def]
+def _fleet_outcome(rows: Sequence[dict[str, Any]]) -> str:
+    online = sum(bool(row["online"]) for row in rows)
+    return _aggregate_outcome(online, len(rows) - online)
+
+
+async def _collect_queues(
+    transport: SshWorkerTransport, targets: Sequence[RemoteTarget]
+) -> list[dict[str, Any]]:
+    async def collect(target: RemoteTarget) -> dict[str, Any]:
         try:
             jobs = await transport.list_summaries(target, statuses=ACTIVE_JOB_STATUSES)
             return {
@@ -619,11 +801,40 @@ async def _collect_queues(transport, targets):  # type: ignore[no-untyped-def]
     return list(await asyncio.gather(*(collect(target) for target in targets)))
 
 
-async def _locate_job(transport, targets, by_id, run_id, host):  # type: ignore[no-untyped-def]
-    if host is not None:
-        return by_id[host]
+async def _locate_job(
+    transport: SshWorkerTransport, targets: Sequence[RemoteTarget], args: argparse.Namespace
+) -> RemoteTarget:
+    from gpuops.control import JournalState, saved_submission
 
-    async def find(target):  # type: ignore[no-untyped-def]
+    if args.server is not None:
+        return targets[0]
+    run_id = args.run_id
+    try:
+        entry = saved_submission(run_id)
+    except (OSError, ValidationError) as error:
+        raise CommandError(
+            "invalid_state",
+            f"cannot read the saved submission for {run_id!r}. "
+            "Verify the target and specify --server",
+        ) from error
+    if entry is not None:
+        if entry.target not in targets:
+            raise CommandError(
+                "destination_changed",
+                f"saved destination for {run_id!r} is no longer configured. "
+                "Verify the target and specify --server",
+            )
+        if args.command == "cancel" and entry.state != JournalState.ACCEPTED:
+            raise CommandError(
+                "submission_unconfirmed",
+                f"verify the job with gpuops job {run_id} "
+                f"before cancelling with --server {entry.server_id}",
+            )
+        return entry.target
+    if len(targets) == 1:
+        return targets[0]
+
+    async def find(target: RemoteTarget) -> tuple[RemoteTarget, bool, Exception | None]:
         try:
             found = await transport.get_job(target, run_id) is not None
             return target, found, None
@@ -632,27 +843,22 @@ async def _locate_job(transport, targets, by_id, run_id, host):  # type: ignore[
 
     results = await asyncio.gather(*(find(target) for target in targets))
     matches = [target for target, found, _error in results if found]
-    if len(matches) != 1:
-        unavailable = [
-            f"{target.server_id}: {error}" for target, _found, error in results if error is not None
-        ]
-        if not matches and unavailable:
-            failures = [error for _target, _found, error in results if error is not None]
-            if all(getattr(error, "code", None) == "version_mismatch" for error in failures):
-                from gpuops.transport import RemoteWorkerError
-
-                raise RemoteWorkerError("version_mismatch", "; ".join(unavailable))
-            checked = [
-                target.server_id for target, found, error in results if not found and error is None
-            ]
-            details = f"; unavailable hosts: {'; '.join(unavailable)}"
-            if checked:
-                details += f"; not found on: {', '.join(checked)}"
-            raise RuntimeError(f"job {run_id!r} could not be located{details}")
-        raise RuntimeError(
-            f"job {run_id!r} was {'not found' if not matches else 'found on multiple hosts'}"
-        )
-    return matches[0]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        names = ", ".join(target.server_id for target in matches)
+        raise CommandError("ambiguous_job", f"job {run_id!r} exists on {names}. Specify --server")
+    failures = [(t.server_id, error) for t, _, error in results if error is not None]
+    if not failures:
+        raise CommandError("job_not_found", f"job {run_id!r} was not found")
+    unavailable = "; ".join(f"{server}: {error}" for server, error in failures)
+    if all(getattr(error, "code", None) == "version_mismatch" for _, error in failures):
+        raise CommandError("version_mismatch", unavailable)
+    checked = [target.server_id for target, _, error in results if error is None]
+    details = f"; unavailable hosts: {unavailable}"
+    if checked:
+        details += f"; not found on: {', '.join(checked)}"
+    raise CommandError("job_lookup_incomplete", f"job {run_id!r} could not be located{details}")
 
 
 def _run_worker_command(args: argparse.Namespace) -> int:
@@ -721,7 +927,7 @@ async def _run_remote_command(args: argparse.Namespace, targets: tuple[ServerTar
             for result in results
         )
     if args.as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print_json(monitor(payload) if args.command == "status" and not args.full else payload)
     else:
         print(rendered)
     return 0 if healthy else 1
@@ -746,7 +952,7 @@ def _run_web(host: str, port: int, demo: bool, timeout_seconds: float) -> int:
     return 0
 
 
-def _validate_job(path: str, as_json: bool) -> int:
+def _validate_job(path: str, as_json: bool, *, full: bool = False) -> int:
     try:
         raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
         spec = JobSpec.model_validate_json(raw)
@@ -755,13 +961,14 @@ def _validate_job(path: str, as_json: bool) -> int:
         print_error({"valid": False, **error_payload(exc, operation="validate")}, as_json=as_json)
         return 2
     if as_json:
-        print(
-            json.dumps(
-                {"valid": True, "job": spec.model_dump(mode="json")},
-                ensure_ascii=False,
-                indent=2,
+        job = (
+            spec.model_dump(mode="json")
+            if full
+            else spec.model_dump(
+                mode="json", include={"id", "project", "resources"}, exclude_none=True
             )
         )
+        print_json({"valid": True, "job": job})
     else:
         print(f"valid gpuops/v1 job: {spec.id}")
     return 0

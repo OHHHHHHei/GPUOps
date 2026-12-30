@@ -89,7 +89,7 @@ def test_version_is_local_without_servers(tmp_path, monkeypatch, server_registry
     server_registry.unlink()
     assert main(["version", "--json"]) == 0
     value = json.loads(capsys.readouterr().out)
-    assert value["cli_api_version"] == "gpuops.cli/v1"
+    assert value["cli_api_version"] == "gpuops.cli/v2"
     assert value["job_api_version"] == "gpuops/v1"
     assert value["worker_api_version"] == "gpuops.worker.rpc/v1"
     assert value["version"]

@@ -1,5 +1,191 @@
 # Release Validation
 
+## 0.7.4 completion and job diagnostics
+
+- Exercise a grouped wait with no deadline and both registration shortcuts.
+  Verify reuse, opt-in actions, overlap reporting, failed checker loading
+  and retry without sending a real message. During upgrade verify 0.7.3
+  `watch` and reject mismatched submission and cancellation.
+- Test a final traceback and an earlier handled exception. Check for one
+  console read, no log text in failure hints and no inference from exit 137.
+- Use two shared jobs on reordered GPUs. Check separate process groups,
+  verified ancestry, leader identity mismatch, missing
+  process memory, duplicate samples, gaps, restart and failed writes. Compare
+  terminal job details with the live observations and test Web labels.
+- Submit synthetic metadata with a code revision and check job, batch and
+  recap summaries independently of the queue's record revision.
+
+## Agent output budget
+
+Run `python -m pytest -q -s tests/test_agent_replay.py` for a deterministic
+offline comparison. If `tiktoken` and its local `o200k_base` data are available,
+set `GPUOPS_REPLAY_TOKENS=1` to include token counts. Tests use synthetic
+RPC replies, a temporary home and a virtual 30-second polling clock.
+
+| Question | CLI invocations | RPC calls | stdout bytes |
+| --- | ---: | ---: | ---: |
+| First failure, repeated 90-second limits → one unbounded wait | 24 → 1 | 144 → 144 | 15,534 → 722 |
+| First start, repeated 110-second limits → watch --until-change | 19 → 1 | 152 → 140 | 12,240 → 594 |
+| States and cards for 12 runs on two hosts, job details → one watch | 12 → 1 | 12 → 2 | 5,994 → 1,374 |
+| Same 12 active jobs, one queue → one watch | 1 → 1 | 2 → 2 | 2,540 → 1,374 |
+| Terminal diagnosis only, periodic job and logs → wait then inspect | 20 → 3 | 20 → 5 | 5,756 → 949 |
+
+Four jobs start together at virtual second 2,070. The 110-second loop
+reports the start at 2,090. The first failure happens at 2,130. Staggered
+starts may yield multiple changes. Use `queue` when the active set is
+sufficient and `watch` to select IDs or include finished jobs. Use `job`
+for blockers and diagnostics. Keep live log reads if intermediate steps matter.
+These counts measure CLI calls and stdout. A client may batch commands in
+one tool call, truncate output or terminate a command before completion.
+
+Measure serialized JSON and completion text separately. Compare the same
+snapshot twice, first with the same number of items, then with default page
+and log limits. Count tokens locally with a named encoding (for example
+`o200k_base`). Keep only aggregate counts. Different tokenizers, commands,
+job names and paths change the result.
+
+`tests/test_cli_output.py` uses fixed fixtures and size and content assertions
+without a tokenizer dependency. Check that a large command does not enlarge
+a receipt, that the per-job chat message stays the same size as group size
+grows, and that partial results, failed lookups, exit codes, result reuse
+and truncation stay visible. The history and follow-up tests exercise paging
+and full-detail retrieval independently.
+
+## 0.7.3 Follow-up notifications
+
+Check the notification and the combined notification plus first ACK separately.
+Exercise a single trigger, a mixed group and a hundred jobs. Long actions and
+paths must not enlarge the chat notification. Verify the first receipt keeps
+the task and exceptions, the duplicate omits the task, and `show` retains
+all members and context. Check the adapter envelope and email independently.
+
+## 0.7.3 Temporary GPU holds
+
+Run `tests/test_gpu_holds.py`, `tests/test_hold_child.py` and the Web
+polling suite. Use isolated state and a simulated driver. Exercise both
+entry points, late occupancy, shared arrivals, duplicate requests, early
+release, a closed Worker pipe, timeout and handoff before launch. Verify
+that the raw sample retains the allocation while the scheduler can reclaim
+only its own holder. Use a dedicated authorized card for any real CUDA test.
+
+## 0.7.2 Waiting, queue delays and progress
+
+- Run `tests/test_cli_output.py` and `tests/test_wait.py`. For a timeout
+  or partial failure, verify the original IDs, pending set, observation
+  errors, abnormal results, path reuse and exit codes. Compare `--full`
+  with the original payload and recheck the final view on completion.
+- Run `tests/test_queue_wait.py` with `tests/test_scheduler.py`. Compare
+  lease order, GPU indices and CUDA checks with the previous release.
+  Inspect recorded seconds across mixed blockers, lost samples, restarts,
+  cancellation and launch. Inject a failed write and an observer exception.
+  Both must leave the granted lease available to the launcher. Compare
+  `recap` and `job` within a window that covers the run's creation.
+- Run `tests/test_progress.py`, `tests/test_job_health.py` and
+  `node --test tests/test_web_polling.cjs`. Check stale and damaged
+  reports, rotated files with identical modification times, counters beyond
+  an estimated total, unknown totals, extreme values, phase changes and a failed job
+  with a valid last step. A terminal job never shows a progress ETA.
+  Confirm that the Worker can import the progress reader without Web extras.
+  Bulk status queries should perform no additional log reads.
+
+## 0.7.1 Agent workflow checks
+
+Use the local mocks in `tests/test_batches.py` to submit six runs in stages
+under one name on two servers. One fails early, a wait times out and the
+remaining five succeed. The last subset exits 0. The complete set still
+exits 1 with all six outcomes. Each of the four invocations in the fixture
+uses a single query per server, with no new submission or Follow-up.
+These counts measure CLI requests. Model wake-ups depend on the host client.
+
+`tests/test_local_access.py` checks that a known run needs one remote
+call, including when the destination is offline. `test_recap.py` uses real
+Worker indexes and an in-process RPC to exercise paging, project filters
+and partial results. `test_control.py` and `test_background.py` verify that
+cached lookups skip history and see subsequent writes. When benchmarking
+these paths, report the first scan and repeated reads separately. Include
+process startup in CLI comparisons and count remote requests independently.
+
+`tests/test_memory_wait.py` checks memory advice with temporary use,
+managed reservations, mixed cards, pinned indices and incomplete samples.
+Verify that asking for an explanation never changes the queue.
+Exercise first cancellation, retries, restart and terminal confirmation in
+`test_queue.py` and `test_execution_results.py`. Check that the original
+request is still visible in CLI, Web and follow-up receipts. Historical
+records and unrelated jobs should have no invented request data.
+
+## 0.7.0 development checks
+
+Local transport tests interrupt six submissions after the fourth remote
+acceptance, remove the original manifest and resume twice. The server sees
+six unique submissions. They also cover a lost reply after an earlier rejection,
+an unreadable plan, invalid batch members and a closed progress stream.
+
+Project review tests cover history pagination, offline hosts, the same run ID
+on different hosts, pending decisions and four concurrent shared jobs on one
+card. The Web tests check on-demand reads and separate job, health and result
+labels. Worker tests use simulated process tables and clocks, real temporary
+files and an unresponsive probe. Installed-package checks exercise the result
+probe and the bundled Agent documentation.
+
+The real-server trial below predates these features. This version still needs
+a separate rollout and observation on representative Linux workloads.
+
+## 0.6.0 development checks
+
+Local tests inject space and quota errors while a child writes through a
+real pipe. They cover blocked receipt writes, gaps and recovery in console
+capture, release of log reservations, and preservation of the exit result.
+Heartbeat and alert tests simulate an outage and recovery. Batch tests use a
+simulated transport to lose a receipt and recover only the affected run.
+Small disposable HFS+ volumes reproduced failed log preallocation and
+interrupted launches. The four queued jobs started once each after space
+returned. A separate cancellation released the abandoned reservation.
+Installation checks use disposable client and Worker directories.
+
+Output disk tests cover same-device accounting, separate volumes, a missing
+directory, degraded heartbeats and notification deduplication. A local test
+used the installed wheel and a disposable 48 MiB HFS+ volume. With about
+2 MiB free the job waited without a GPU. Freeing space let the simulated
+launcher start it once. Filling the volume again interrupted an 8 MiB
+PyTorch save. With both serialization formats, the old checkpoint remained
+readable while waiting. The helper retried the same step after space returned,
+and the reloaded tensor matched the original. Seven simulated Mac checks
+during the shortage resulted in one notification to a test receiver.
+
+A two-process CPU Gloo check exercised coordinated retries. Quota errors and
+late sync failures use fault injection.
+
+Wait tests cover per-server batching, connection recovery, early return and
+timeouts. A local CLI check against the Worker RPC with synthetic job records
+confirmed success, failed jobs, timeout, early return and a missing job.
+These checks do not establish which clients can wake a conversation when a
+background process exits.
+
+### Isolated Linux deployment on 2026-12-26
+
+The 0.6.0 development wheel was transferred over SSH and installed with the
+release bootstrap on Linux x86-64, Python 3.10.12. A temporary home, separate
+process and mount namespaces, and hidden GPU devices kept the test Worker
+apart from the live queue. Fresh installation, Worker readiness, batch
+submission, same-ID recovery, waiting on low space and a missing directory,
+queue cancellation, skill installation and uninstall passed.
+
+An upgrade from the 0.5.0 build at `5a9b444` preserved one queued job and one
+running CPU child with a simulated GPU allocation. The child continued making
+progress, retained its launch identity, started once and exited with code 0.
+A 12-second `wait` timed out before the next 30-second observation. A repeat
+with a 44-second limit observed completion.
+
+On a private 24 MiB Linux tmpfs, the scheduler deferred a job until space
+returned. After launch an 8 MiB save hit real `ENOSPC`. The previous file
+remained readable. The same process retried the same step once after space
+returned and exited successfully. The Linux regression subset passed 341
+tests, including the four Linux-only cases. Two PyTorch tests were skipped
+in that environment and passed separately on macOS.
+
+Physical GPU execution, NCCL, live desktop and email delivery, real account
+quotas, NFS and a production filesystem outage remain unverified for this build.
+
 ## 0.5.0 development checks
 
 Queue ETA tests use simulated GPU and SSH observations. They cover two jobs
@@ -68,15 +254,14 @@ These checks cover a small CUDA workload on an existing server with retained
 history. They do not establish full-memory behavior, training throughput,
 server-reboot recovery, or compatibility with every NVIDIA driver. A new host
 needs the [remote acceptance procedure](ROADMAP.md#remote-acceptance-gate).
-For the 0.4 cutover, restore the original records before selecting an older
-Worker. Follow the [upgrade and restoration procedure](UPGRADE_0_4.md).
 
-## 0.4.0 coordinated cutover
+## Archived 0.4.0 cutover
 
-The source changes require a coordinated migration before deployment to existing
-installations. Local tests and PR CI are development checks; they do not establish
-that the live Mac or servers have been upgraded. Record real cutover acceptance
-separately, including restored-history reads and notification/session delivery.
+The original [migration and restoration instructions](https://github.com/OHHHHHHei/GPUOps/blob/5a9b444/docs/UPGRADE_0_4.md)
+and [migration script](https://github.com/OHHHHHHei/GPUOps/blob/5a9b444/scripts/migrate_to_0_4.py)
+remain together in the repository history at `5a9b444`. Use that revision
+if an original 0.4 backup ever needs to be read. Current installs use the
+normal deployment command.
 
 Development validation on 2026-11-14: the integrated changes passed 797 Python
 tests (3 platform skips), 35 Web polling tests, Ruff formatting/lint and mypy.
@@ -84,4 +269,4 @@ The installed-distribution smoke passed for the release-baseline changes using
 both pip and uv. The migration converted and validated a disposable copy of
 476 actual Mac records; re-running changed no files and restoration reproduced
 the original bytes. The details and limits of that copy test are recorded in
-[the upgrade guide](UPGRADE_0_4.md#mac-data-copy-validation).
+the archived upgrade guide.

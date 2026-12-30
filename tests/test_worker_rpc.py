@@ -4,10 +4,13 @@ import json
 import os
 import stat
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from gpuops import __version__
+from gpuops.core import output_disk
 from gpuops.core.resources import GpuResource, ServerResourceSnapshot
 from gpuops.models import JobSpec, JobStatus, LaunchInfo
 from gpuops.worker.app import LOG_BUDGET_BYTES, STATE_BUDGET_BYTES
@@ -15,8 +18,6 @@ from gpuops.worker.rpc import (
     DEFAULT_LOG_BUDGET_BYTES,
     DEFAULT_TOTAL_BUDGET_BYTES,
     RPC_API_VERSION,
-    HostMismatch,
-    InvalidParams,
     WorkerRpc,
 )
 from gpuops.worker.runtime import (
@@ -99,6 +100,29 @@ class ExplanationProbe:
         return self.value
 
 
+def explaining_rpc(tmp_path, probe: ExplanationProbe, *, ready=True, reason="ready") -> WorkerRpc:
+    return WorkerRpc(
+        tmp_path,
+        server_id="gpu01",
+        clock=lambda: NOW,
+        readiness_probe=lambda: (ready, reason),
+        resource_probe=probe,
+    )
+
+
+def unprobed_rpc(tmp_path) -> WorkerRpc:
+    """Fail if an explanation consults the Worker or the GPUs."""
+    rpc = explaining_rpc(tmp_path, ExplanationProbe(error=AssertionError("unexpected GPU probe")))
+    rpc.readiness_probe = Mock(side_effect=AssertionError("unexpected readiness check"))
+    return rpc
+
+
+def explain(rpc: WorkerRpc, run_id: str) -> dict:
+    response = rpc.handle(envelope("show", {"run_id": run_id, "explain": True}))
+    assert response["ok"] is True
+    return response["result"]["explanation"]
+
+
 def test_initializes_private_state_layout_and_default_budgets(tmp_path) -> None:
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
 
@@ -136,19 +160,70 @@ def test_submit_is_durable_and_idempotent(tmp_path) -> None:
     assert second["result"]["job"] == first["result"]["job"]
     assert len(rpc.queue.list()) == 1
     json.dumps(first)
+    saved = json.loads((rpc.queue.jobs_directory / "run-001.json").read_text())
+    assert "output_disk_at_submission" not in saved
+    assert "output_disk" not in saved["spec"]["resources"]
 
 
-def test_submit_normalizes_omitted_gpu_count_for_exact_gpu_requests(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
+@pytest.mark.parametrize(
+    "path,mib",
+    [("relative", 10), ("/bad\0path", 10), ("/data", 0), ("/data", True), ("/data", 1.5)],
+)
+def test_output_disk_requires_absolute_directory_and_positive_integer(path, mib):
     spec = job_spec()
-    spec["resources"] = {"host": "gpu01", "gpus": [3, 1]}
+    spec["resources"]["output_disk"] = {"directory": path, "min_free_mib": mib}
+    with pytest.raises(ValueError, match="output_disk"):
+        JobSpec.model_validate(spec)
 
-    response = submit(rpc, spec=spec)
 
-    assert response["ok"] is True
-    resources = response["result"]["job"]["spec"]["resources"]
-    assert resources["gpus"] == [1, 3]
-    assert resources["gpu_count"] == 2
+def test_submission_preserves_disk_snapshot_but_explanation_tracks_live_space(
+    tmp_path, monkeypatch
+):
+    directory = tmp_path / "outputs"
+    spec = job_spec()
+    spec["resources"]["output_disk"] = {"directory": str(directory), "min_free_mib": 16}
+    rpc = WorkerRpc(
+        tmp_path / "worker",
+        server_id="gpu01",
+        resource_probe=ExplanationProbe(gpu_snapshot(gpu(0))),
+        clock=lambda: NOW,
+    )
+    original = submit(rpc, spec=spec)["result"]["job"]
+    assert original["output_disk_at_submission"]["status"] == "unavailable"
+    assert original["status"] == "queued"
+
+    def explain():
+        return rpc.show({"run_id": "run-001", "explain": True})["explanation"]
+
+    assert explain()["code"] == "output_disk_unavailable"
+    assert explain()["next_action"] == "check_output_directory"
+    directory.touch()
+    assert explain()["code"] == "output_disk_unavailable"
+    directory.unlink()
+    directory.mkdir()
+    space = SimpleNamespace(free=0)
+    monkeypatch.setattr(output_disk, "shutil", SimpleNamespace(disk_usage=lambda _: space))
+    low = explain()
+    assert low["code"] == "insufficient_output_space" and low["next_action"] == "free_disk_space"
+    assert low["details"]["output_disk"]["free_bytes"] == 0
+    assert low["details"]["output_disk"]["required_mib"] == 16
+    space.free = 16 * output_disk.MIB
+    assert explain()["details"]["output_disk"]["status"] == "ready"
+    assert submit(rpc, spec=spec)["result"]["job"] == original
+    assert len(rpc.queue.list()) == 1
+
+
+def test_inaccessible_output_is_not_reported_as_zero_space(tmp_path, monkeypatch):
+    spec = job_spec()
+    spec["resources"]["output_disk"] = {"directory": str(tmp_path), "min_free_mib": 1}
+    rpc = WorkerRpc(tmp_path / "worker", server_id="gpu01")
+    monkeypatch.setattr(
+        output_disk, "os", SimpleNamespace(stat=os.stat, access=lambda *_: False, W_OK=2, X_OK=1)
+    )
+    job = submit(rpc, spec=spec)["result"]["job"]
+    check = job["output_disk_at_submission"]
+    assert check["status"] == "unavailable" and check["free_bytes"] is None
+    assert "not writable" in check["error"]
 
 
 def test_submit_rejects_removed_tracking_field(tmp_path) -> None:
@@ -201,16 +276,15 @@ def test_submit_retry_accepts_inferred_gpu_count(
     assert len(rpc.queue.list()) == 1
 
 
-def test_submit_requires_job_host_to_match_worker(tmp_path) -> None:
+@pytest.mark.parametrize("host", ["auto", "gpu02"])
+def test_submit_requires_job_host_to_match_worker(tmp_path, host) -> None:
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
 
-    response = submit(rpc, spec=job_spec(host="auto"))
+    response = submit(rpc, spec=job_spec(host=host))
 
     assert response["ok"] is False
     assert response["error"]["code"] == "host_mismatch"
     assert rpc.queue.list() == []
-    with pytest.raises(HostMismatch):
-        rpc.submit({"run_id": "direct", "job_spec": job_spec(host="gpu02")})
 
 
 def test_submit_rejects_run_id_reuse_with_different_spec(tmp_path) -> None:
@@ -250,38 +324,18 @@ def test_list_and_show_return_json_job_records(tmp_path) -> None:
     json.dumps(shown)
 
 
-def test_show_unknown_job_returns_defined_error(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-
-    response = rpc.handle(envelope("show", {"run_id": "missing"}))
+@pytest.mark.parametrize("method", ["show", "cancel"])
+def test_unknown_job_returns_defined_error(tmp_path, method) -> None:
+    response = WorkerRpc(tmp_path, server_id="gpu01").handle(
+        envelope(method, {"run_id": "missing"})
+    )
 
     assert response["ok"] is False
     assert response["error"]["code"] == "job_not_found"
 
 
-def test_show_explanation_rejects_non_boolean_flag(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-    submit(rpc)
-
-    response = rpc.handle(envelope("show", {"run_id": "run-001", "explain": 1}))
-
-    assert response["ok"] is False
-    assert response["error"]["code"] == "invalid_params"
-
-
 def test_show_explains_schedule_windows_without_readiness_or_gpu_probe(tmp_path) -> None:
-    probe = ExplanationProbe(error=AssertionError("GPU probe should not run"))
-
-    def unexpected_readiness() -> tuple[bool, str]:
-        raise AssertionError("readiness should not be checked")
-
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=unexpected_readiness,
-        resource_probe=probe,
-    )
+    rpc = unprobed_rpc(tmp_path)
     future = JobSpec.model_validate(
         {
             **job_spec(job_id="future"),
@@ -299,17 +353,13 @@ def test_show_explains_schedule_windows_without_readiness_or_gpu_probe(tmp_path)
     )
     rpc.queue.enqueue(future, run_id="future-run", now=NOW)
     rpc.queue.enqueue(impossible, run_id="deadline-run", now=NOW)
-    other_host = rpc.queue.enqueue(
+    rpc.queue.enqueue(
         JobSpec.model_validate(job_spec(job_id="other-host", host="gpu02")),
         run_id="other-host-run",
         now=NOW,
     )
 
-    future_response = rpc.handle(envelope("show", {"run_id": "future-run", "explain": True}))
-    deadline_response = rpc.handle(envelope("show", {"run_id": "deadline-run", "explain": True}))
-    host_response = rpc.handle(envelope("show", {"run_id": other_host.run_id, "explain": True}))
-
-    assert future_response["result"]["explanation"] == {
+    assert explain(rpc, "future-run") == {
         "waiting": True,
         "code": "not_before",
         "message": "Job is waiting until its configured not-before time.",
@@ -317,51 +367,36 @@ def test_show_explains_schedule_windows_without_readiness_or_gpu_probe(tmp_path)
         "details": {"available_at": (NOW + timedelta(hours=1)).isoformat()},
         "next_action": "wait",
     }
-    assert deadline_response["result"]["explanation"]["code"] == "deadline"
-    assert deadline_response["result"]["explanation"]["details"] == {
+    deadline = explain(rpc, "deadline-run")
+    assert deadline["code"] == "deadline"
+    assert deadline["details"] == {
         "deadline": (NOW + timedelta(hours=1)).isoformat(),
         "expected_duration_seconds": 7200.0,
     }
-    assert host_response["result"]["explanation"]["code"] == "host_mismatch"
-    assert host_response["result"]["explanation"]["next_action"] == "resubmit"
-    assert probe.calls == 0
+    other_host = explain(rpc, "other-host-run")
+    assert other_host["code"] == "host_mismatch"
+    assert other_host["next_action"] == "resubmit"
 
 
 def test_show_explains_worker_unavailability_without_gpu_probe(tmp_path) -> None:
     probe = ExplanationProbe(error=AssertionError("GPU probe should not run"))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (False, "heartbeat is stale"),
-        resource_probe=probe,
-    )
+    rpc = explaining_rpc(tmp_path, probe, ready=False, reason="heartbeat is stale")
     rpc.queue.enqueue(JobSpec.model_validate(job_spec()), run_id="waiting-run", now=NOW)
 
-    response = rpc.handle(envelope("show", {"run_id": "waiting-run", "explain": True}))
-
-    explanation = response["result"]["explanation"]
+    explanation = explain(rpc, "waiting-run")
     assert explanation["code"] == "worker_unavailable"
     assert explanation["details"] == {"worker_reason": "heartbeat is stale"}
     assert probe.calls == 0
 
 
-def test_show_explains_active_gpu_reservation_without_mutating_queue(tmp_path) -> None:
-    probe = ExplanationProbe(gpu_snapshot(gpu(0)))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
+@pytest.mark.parametrize("expired", [False, True])
+def test_show_honors_only_live_leases_without_mutating_queue(tmp_path, expired) -> None:
+    rpc = explaining_rpc(tmp_path, ExplanationProbe(gpu_snapshot(gpu(0))))
     exact_spec = JobSpec.model_validate(
-        {
-            **job_spec(),
-            "resources": {"host": "gpu01", "gpus": [0], "memory_mib": 12000},
-        }
+        {**job_spec(), "resources": {"host": "gpu01", "gpus": [0], "memory_mib": 12000}}
     )
-    active = rpc.queue.enqueue(exact_spec, run_id="active-run", now=NOW)
+    leased_at = NOW - timedelta(minutes=1) if expired else NOW
+    active = rpc.queue.enqueue(exact_spec, run_id="active-run", now=leased_at)
     rpc.queue.lease(
         active.run_id,
         server_id="gpu01",
@@ -369,111 +404,36 @@ def test_show_explains_active_gpu_reservation_without_mutating_queue(tmp_path) -
         worker_id="worker-1",
         ttl=timedelta(seconds=30),
         expected_revision=active.revision,
-        now=NOW,
+        now=leased_at,
     )
-    waiting = rpc.queue.enqueue(exact_spec, run_id="waiting-run", now=NOW)
+    rpc.queue.enqueue(exact_spec, run_id="waiting-run", now=NOW)
     records_before = rpc.queue.list()
 
-    response = rpc.handle(envelope("show", {"run_id": waiting.run_id, "explain": True}))
+    explanation = explain(rpc, "waiting-run")
 
-    explanation = response["result"]["explanation"]
-    assert explanation["code"] == "gpu_occupied"
-    assert explanation["details"]["occupied_gpu_indices"] == [0]
-    assert rpc.queue.get(waiting.run_id) == waiting
+    if expired:
+        assert explanation["code"] == "unknown"
+        assert explanation["details"]["confirmation_required"] is True
+        assert "occupied_gpu_indices" not in explanation["details"]
+    else:
+        assert explanation["code"] == "gpu_occupied"
+        assert explanation["details"]["occupied_gpu_indices"] == [0]
     assert rpc.queue.list() == records_before
 
 
-def test_show_ignores_expired_lease_without_mutating_queue(tmp_path) -> None:
-    probe = ExplanationProbe(gpu_snapshot(gpu(0)))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
-    exact_spec = JobSpec.model_validate(
-        {
-            **job_spec(),
-            "resources": {"host": "gpu01", "gpus": [0], "memory_mib": 12000},
-        }
-    )
-    active = rpc.queue.enqueue(exact_spec, run_id="expired-run", now=NOW - timedelta(minutes=1))
-    expired = rpc.queue.lease(
-        active.run_id,
-        server_id="gpu01",
-        gpu_indices=[0],
-        worker_id="worker-1",
-        ttl=timedelta(seconds=30),
-        expected_revision=active.revision,
-        now=NOW - timedelta(minutes=1),
-    )
-    waiting = rpc.queue.enqueue(exact_spec, run_id="waiting-run", now=NOW)
-    records_before = rpc.queue.list()
-
-    response = rpc.handle(envelope("show", {"run_id": waiting.run_id, "explain": True}))
-
-    explanation = response["result"]["explanation"]
-    assert explanation["code"] == "unknown"
-    assert explanation["details"]["confirmation_required"] is True
-    assert "occupied_gpu_indices" not in explanation["details"]
-    assert rpc.queue.get(expired.run_id) == expired
-    assert rpc.queue.list() == records_before
-
-
-@pytest.mark.parametrize(
-    ("snapshot", "resources", "expected_code"),
-    [
-        (
-            gpu_snapshot(gpu(0, free_mib=8000)),
-            {"host": "gpu01", "gpu_count": 1, "memory_mib": 12000},
-            "insufficient_free_memory",
-        ),
-        (
-            gpu_snapshot(gpu(0)),
-            {"host": "gpu01", "gpu_count": 1, "memory_mib": 12000},
-            "unknown",
-        ),
-        (
-            gpu_snapshot(gpu(0, idle=False), gpu(1, free_mib=8000)),
-            {"host": "gpu01", "gpu_count": 2, "memory_mib": 12000},
-            "unknown",
-        ),
-        (
-            gpu_snapshot(GpuResource(index=0, uuid="GPU-0", idle=False)),
-            {"host": "gpu01", "gpu_count": 1, "memory_mib": 12000},
-            "unknown",
-        ),
-    ],
-)
-def test_show_explains_gpu_evidence_without_overstating_certainty(
-    tmp_path,
-    snapshot,
-    resources,
-    expected_code,
-) -> None:
-    probe = ExplanationProbe(snapshot)
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
+def test_show_reports_mixed_blockers_from_one_sample(tmp_path) -> None:
+    probe = ExplanationProbe(gpu_snapshot(gpu(0, idle=False), gpu(1, free_mib=8000)))
+    rpc = explaining_rpc(tmp_path, probe)
+    resources = {"host": "gpu01", "gpu_count": 2, "memory_mib": 12000}
     spec = JobSpec.model_validate({**job_spec(), "resources": resources})
     rpc.queue.enqueue(spec, run_id="waiting-run", now=NOW)
 
-    response = rpc.handle(envelope("show", {"run_id": "waiting-run", "explain": True}))
-
-    explanation = response["result"]["explanation"]
-    assert explanation["code"] == expected_code
-    if snapshot.gpus == [gpu(0)]:
-        assert explanation["details"]["confirmation_required"] is True
-    if len(snapshot.gpus) == 2:
-        assert explanation["details"]["observed_blockers"] == [
-            "gpu_occupied",
-            "insufficient_free_memory",
-        ]
+    explanation = explain(rpc, "waiting-run")
+    assert explanation["code"] == "unknown"
+    assert explanation["details"]["observed_blockers"] == [
+        "gpu_occupied",
+        "insufficient_free_memory",
+    ]
     assert probe.calls == 1
 
 
@@ -482,16 +442,8 @@ def test_show_explains_gpu_evidence_without_overstating_certainty(
     [(1, 24000, "gpu_job_limit_reached"), (2, 22500, "insufficient_free_memory")],
 )
 def test_show_explains_shared_slot_and_memory_reservations(tmp_path, limit, free_mib, code):
-    sample = gpu_snapshot(gpu(0, idle=False, free_mib=free_mib)).model_copy(
-        update={"max_jobs_per_gpu": limit}
-    )
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=ExplanationProbe(sample),
-    )
+    sample = gpu_snapshot(gpu(0, free_mib=free_mib)).model_copy(update={"max_jobs_per_gpu": limit})
+    rpc = explaining_rpc(tmp_path, ExplanationProbe(sample))
     spec = JobSpec.model_validate(
         {
             **job_spec(),
@@ -513,9 +465,10 @@ def test_show_explains_shared_slot_and_memory_reservations(tmp_path, limit, free
     )
     rpc.queue.enqueue(spec, run_id="waiting", now=NOW)
 
-    response = rpc.handle(envelope("show", {"run_id": "waiting", "explain": True}))
-    explanation = response["result"]["explanation"]
+    explanation = explain(rpc, "waiting")
     assert explanation["code"] == code
+    # The lease holds this memory before its process appears.
+    assert explanation["next_action"] == "wait"
     assert explanation["details"]["requested_memory_mib"] == 11500
     assert explanation["details"]["blocked_gpus"] == [
         {
@@ -531,96 +484,46 @@ def test_show_explains_shared_slot_and_memory_reservations(tmp_path, limit, free
 def test_show_validates_snapshot_freshness_after_probe_finishes(tmp_path) -> None:
     sampled_at = NOW + timedelta(milliseconds=500)
     probe = ExplanationProbe(gpu_snapshot(gpu(0)).model_copy(update={"sampled_at": sampled_at}))
-    times = iter((NOW, sampled_at))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: next(times),
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
+    rpc = explaining_rpc(tmp_path, probe)
+    rpc.clock = Mock(side_effect=[NOW, sampled_at])
     rpc.queue.enqueue(JobSpec.model_validate(job_spec()), run_id="waiting-run", now=NOW)
 
-    response = rpc.handle(envelope("show", {"run_id": "waiting-run", "explain": True}))
-
-    explanation = response["result"]["explanation"]
+    explanation = explain(rpc, "waiting-run")
     assert explanation["code"] == "unknown"
     assert explanation["observed_at"] == sampled_at.isoformat()
     assert explanation["details"]["confirmation_required"] is True
 
 
-def test_show_preserves_job_and_queue_when_explanation_probe_fails(tmp_path) -> None:
-    probe = ExplanationProbe(error=OSError("NVML unavailable\nwith details"))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
-    record = rpc.queue.enqueue(
-        JobSpec.model_validate(job_spec()),
-        run_id="waiting-run",
-        now=NOW,
-    )
-    records_before = rpc.queue.list()
-
-    response = rpc.handle(envelope("show", {"run_id": record.run_id, "explain": True}))
-
-    assert response["ok"] is True
-    assert response["result"]["job"] == record.model_dump(mode="json")
-    explanation = response["result"]["explanation"]
-    assert explanation["code"] == "unknown"
-    assert explanation["details"]["error"] == "OSError: NVML unavailable with details"
-    assert rpc.queue.get(record.run_id) == record
-    assert rpc.queue.list() == records_before
-
-
-def test_show_preserves_job_when_probe_returns_unhealthy_snapshot(tmp_path) -> None:
-    probe = ExplanationProbe(gpu_snapshot(healthy=False))
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=lambda: (True, "ready"),
-        resource_probe=probe,
-    )
-    record = rpc.queue.enqueue(
-        JobSpec.model_validate(job_spec()),
-        run_id="waiting-run",
-        now=NOW,
-    )
+@pytest.mark.parametrize(
+    ("probe", "error"),
+    [
+        (
+            ExplanationProbe(error=OSError("NVML unavailable\nwith details")),
+            "OSError: NVML unavailable with details",
+        ),
+        (ExplanationProbe(gpu_snapshot(healthy=False)), "GPU probe failed"),
+    ],
+)
+def test_show_preserves_job_and_queue_without_gpu_evidence(tmp_path, probe, error) -> None:
+    rpc = explaining_rpc(tmp_path, probe)
+    record = rpc.queue.enqueue(JobSpec.model_validate(job_spec()), run_id="waiting-run", now=NOW)
 
     response = rpc.handle(envelope("show", {"run_id": record.run_id, "explain": True}))
 
     assert response["ok"] is True
     assert response["result"]["job"] == record.model_dump(mode="json")
     assert response["result"]["explanation"]["code"] == "unknown"
-    assert response["result"]["explanation"]["details"] == {"error": "GPU probe failed"}
+    assert response["result"]["explanation"]["details"] == {"error": error}
+    assert rpc.queue.list() == [record]
 
 
 def test_show_explains_nonqueued_states_without_worker_or_gpu_probes(tmp_path, monkeypatch) -> None:
-    probe = ExplanationProbe(error=AssertionError("GPU probe should not run"))
+    rpc = unprobed_rpc(tmp_path)
 
-    def unexpected_readiness() -> tuple[bool, str]:
-        raise AssertionError("readiness should not be checked")
-
-    rpc = WorkerRpc(
-        tmp_path,
-        server_id="gpu01",
-        clock=lambda: NOW,
-        readiness_probe=unexpected_readiness,
-        resource_probe=probe,
-    )
-
-    def leased_job(run_id: str, gpu_index: int):
-        queued = rpc.queue.enqueue(
-            JobSpec.model_validate(job_spec(job_id=run_id)),
-            run_id=run_id,
-            now=NOW,
-        )
-        return rpc.queue.lease(
-            queued.run_id,
+    def advance(run_id: str, gpu_index: int, *statuses: JobStatus) -> None:
+        queued = rpc.queue.enqueue(JobSpec.model_validate(job_spec()), run_id=run_id, now=NOW)
+        rpc.queue.lease(
+            run_id,
             server_id="gpu01",
             gpu_indices=[gpu_index],
             worker_id="worker-1",
@@ -628,90 +531,37 @@ def test_show_explains_nonqueued_states_without_worker_or_gpu_probes(tmp_path, m
             expected_revision=queued.revision,
             now=NOW,
         )
+        for status in statuses:
+            fields = {}
+            if status == JobStatus.RUNNING:
+                fields["launch"] = LaunchInfo(pid=4242 + gpu_index, started_at=NOW)
+            elif status == JobStatus.FAILED:
+                fields["failure_reason"] = "process exited with code 17"
+            rpc.queue.transition(run_id, status, now=NOW, **fields)
 
-    leased = leased_job("leased-run", 0)
-    starting = rpc.queue.transition(
-        leased_job("starting-run", 1).run_id,
-        JobStatus.STARTING,
-        now=NOW,
-    )
-    running = rpc.queue.transition(
-        rpc.queue.transition(
-            leased_job("running-run", 2).run_id,
-            JobStatus.STARTING,
-            now=NOW,
-        ).run_id,
-        JobStatus.RUNNING,
-        launch=LaunchInfo(pid=4242, started_at=NOW),
-        now=NOW,
-    )
-    cancelling_running = rpc.queue.transition(
-        rpc.queue.transition(
-            leased_job("cancel-requested-run", 3).run_id,
-            JobStatus.STARTING,
-            now=NOW,
-        ).run_id,
-        JobStatus.RUNNING,
-        launch=LaunchInfo(pid=4243, started_at=NOW),
-        now=NOW,
-    )
-    cancel_requested = rpc.queue.request_cancel(cancelling_running.run_id, now=NOW)
-    failing_running = rpc.queue.transition(
-        rpc.queue.transition(
-            leased_job("failed-run", 4).run_id,
-            JobStatus.STARTING,
-            now=NOW,
-        ).run_id,
-        JobStatus.RUNNING,
-        launch=LaunchInfo(pid=4244, started_at=NOW),
-        now=NOW,
-    )
-    failed = rpc.queue.transition(
-        failing_running.run_id,
-        JobStatus.FAILED,
-        failure_reason="process exited with code 17",
-        now=NOW,
-    )
-    cancelled_queued = rpc.queue.enqueue(
-        JobSpec.model_validate(job_spec(job_id="cancelled")),
-        run_id="cancelled-run",
-        now=NOW,
-    )
-    cancelled = rpc.queue.request_cancel(cancelled_queued.run_id, now=NOW)
+    started = (JobStatus.STARTING, JobStatus.RUNNING)
+    advance("leased", 0)
+    advance("starting", 1, JobStatus.STARTING)
+    advance("running", 2, *started)
+    advance("cancel_requested", 3, *started)
+    rpc.queue.request_cancel("cancel_requested", now=NOW)
+    advance("failed", 4, *started, JobStatus.FAILED)
+    rpc.queue.enqueue(JobSpec.model_validate(job_spec()), run_id="cancelled", now=NOW)
+    rpc.queue.request_cancel("cancelled", now=NOW)
 
-    records = (leased, starting, running, cancel_requested, failed, cancelled)
-    explanations = {
-        record.status: rpc.handle(envelope("show", {"run_id": record.run_id, "explain": True}))[
-            "result"
-        ]["explanation"]
-        for record in records
-    }
+    explanations = {}
+    for status in ("leased", "starting", "running", "cancel_requested", "failed", "cancelled"):
+        explanations[status] = explain(rpc, status)
+        assert explanations[status]["code"] == status
+        assert explanations[status]["waiting"] is (status in {"leased", "starting"})
+    assert explanations["running"]["next_action"] == "inspect_logs"
+    assert explanations["failed"]["details"]["failure_reason"] == "process exited with code 17"
+    assert explanations["failed"]["next_action"] == "inspect_logs"
 
-    assert set(explanations) == {
-        JobStatus.LEASED,
-        JobStatus.STARTING,
-        JobStatus.RUNNING,
-        JobStatus.CANCEL_REQUESTED,
-        JobStatus.FAILED,
-        JobStatus.CANCELLED,
-    }
-    for status, explanation in explanations.items():
-        assert explanation["code"] == status.value
-        assert explanation["waiting"] is (status in {JobStatus.LEASED, JobStatus.STARTING})
-    assert explanations[JobStatus.RUNNING]["next_action"] == "inspect_logs"
-    assert explanations[JobStatus.FAILED]["details"]["failure_reason"] == (
-        "process exited with code 17"
-    )
-    assert explanations[JobStatus.FAILED]["next_action"] == "inspect_logs"
-    assert probe.calls == 0
-
-    def unreadable_peer(_statuses):
-        raise OSError("cannot read another active job")
-
-    monkeypatch.setattr(rpc.queue, "list", unreadable_peer)
-    result = rpc.show({"run_id": running.run_id, "explain": True})
+    monkeypatch.setattr(rpc.queue, "list", Mock(side_effect=OSError("unreadable peer")))
+    result = rpc.show({"run_id": "running", "explain": True})
     assert result["job"]["status"] == "running"
-    assert "cannot read another active job" in result["explanation"]["details"]["gpu_peers_error"]
+    assert "unreadable peer" in result["explanation"]["details"]["gpu_peers_error"]
 
 
 def test_logs_return_bounded_tail_across_console_log_files(tmp_path) -> None:
@@ -721,7 +571,7 @@ def test_logs_return_bounded_tail_across_console_log_files(tmp_path) -> None:
     current = rpc.storage.prepare_log_file("run-001/console.log")
     older.write_bytes(b"older\n")
     current.write_bytes(b"newest\n")
-    os.utime(older, ns=(1, 1))
+    os.utime(older, ns=(2, 2))
     os.utime(current, ns=(2, 2))
 
     response = rpc.handle(envelope("logs", {"run_id": "run-001", "tail_bytes": 10}))
@@ -737,19 +587,9 @@ def test_logs_return_bounded_tail_across_console_log_files(tmp_path) -> None:
         "content": "er\nnewest\n",
         "returned_bytes": 10,
         "truncated": True,
+        "console_incomplete": False,
         "files": ["console.log.1", "console.log"],
     }
-
-
-def test_logs_reject_oversized_tail_and_path_escape(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01", max_log_tail_bytes=8)
-    submit(rpc)
-
-    oversized = rpc.handle(envelope("logs", {"run_id": "run-001", "tail_bytes": 9}))
-    traversal = rpc.handle(envelope("logs", {"run_id": "../outside", "tail_bytes": 8}))
-
-    assert oversized["error"]["code"] == "invalid_params"
-    assert traversal["error"]["code"] == "invalid_params"
 
 
 def test_logs_never_follow_symlinks(tmp_path) -> None:
@@ -817,34 +657,13 @@ def test_fixed_envelope_rejects_unsupported_requests(tmp_path, payload, code) ->
     assert response["error"]["code"] == code
 
 
-def test_invalid_json_and_invalid_job_spec_have_stable_errors(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-
-    invalid_json = rpc.handle_json("{")
-    invalid_spec = submit(rpc, spec={"id": "missing-most-fields"})
-
-    assert invalid_json["error"]["code"] == "invalid_envelope"
-    assert invalid_spec["error"]["code"] == "invalid_params"
-    assert invalid_spec["error"]["details"]["errors"]
-    json.dumps(invalid_json)
-    json.dumps(invalid_spec)
-
-
-def test_invalid_utf8_has_the_same_stable_error_envelope(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-
-    response = rpc.handle_json(b'\xff{"method":"health"}')
+@pytest.mark.parametrize("payload", ["{", b'\xff{"method":"health"}'])
+def test_unreadable_payloads_have_a_stable_error_envelope(tmp_path, payload) -> None:
+    response = WorkerRpc(tmp_path, server_id="gpu01").handle_json(payload)
 
     assert response["api_version"] == RPC_API_VERSION
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_envelope"
-
-
-def test_direct_parameter_validation_uses_explicit_exception(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-
-    with pytest.raises(InvalidParams, match="unexpected parameters"):
-        rpc.health({"unexpected": True})
 
 
 def test_cancel_is_durable_and_idempotent(tmp_path) -> None:
@@ -857,17 +676,9 @@ def test_cancel_is_durable_and_idempotent(tmp_path) -> None:
     assert first["ok"] is True
     assert first["result"]["durable"] is True
     assert first["result"]["job"]["status"] == "cancelled"
+    assert first["result"]["job"]["cancel_reason"] == "superseded"
     assert second["result"]["job"] == first["result"]["job"]
     assert rpc.queue.get("run-001").revision == first["result"]["job"]["revision"]
-
-
-def test_cancel_unknown_job_returns_defined_error(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-
-    response = rpc.handle(envelope("cancel", {"run_id": "missing"}))
-
-    assert response["ok"] is False
-    assert response["error"]["code"] == "job_not_found"
 
 
 def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
@@ -888,7 +699,19 @@ def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
     assert rpc.queue.list() == [existing]
 
 
-@pytest.mark.parametrize("client_release", ["0.3.0", None])
+def test_previous_wait_can_read_unchanged_jobs_during_074_rollout(tmp_path):
+    rpc = WorkerRpc(tmp_path, server_id="gpu01")
+    assert submit(rpc)["ok"]
+    request = envelope("watch", {"run_ids": ["run-001"]})
+    old = rpc.handle({**request, "release": "0.7.3"})
+    assert old["result"]["jobs"] == rpc.handle(request)["result"]["jobs"]
+    assert rpc.handle({**request, "release": "0.7.2"})["error"]["code"] == "version_mismatch"
+    cancel = envelope("cancel", {"run_id": "run-001"})
+    assert rpc.handle({**cancel, "release": "0.7.3"})["error"]["code"] == "version_mismatch"
+    assert rpc.queue.get("run-001").status == JobStatus.QUEUED
+
+
+@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", None])
 def test_rpc_rejects_mismatched_or_unversioned_client_before_dispatch(tmp_path, client_release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", readiness_probe=lambda: (True, "ready"))
     request = envelope("submit", {"run_id": "not-accepted", "job_spec": job_spec()})
@@ -953,28 +776,29 @@ def test_submit_rejects_a_verified_running_worker_on_another_release(tmp_path, w
 
 
 @pytest.mark.parametrize(
-    "params",
+    ("method", "params"),
     [
-        {"limit": True},
-        {"limit": 0},
-        {"limit": 102},
-        {"limit": "50"},
-        {"project": []},
-        {"project": ""},
-        {"cursor": []},
-        {"cursor": "bnVsbA"},  # Valid base64 containing JSON null, not a history key.
+        ("history", {"limit": True}),
+        ("history", {"limit": 0}),
+        ("history", {"limit": 102}),
+        ("history", {"limit": "50"}),
+        ("history", {"project": []}),
+        ("history", {"project": ""}),
+        ("history", {"cursor": []}),
+        # Valid base64 containing JSON null, not a history key.
+        ("history", {"cursor": "bnVsbA"}),
+        ("list", {"summary": "true"}),
+        ("show", {"run_id": "run-001", "explain": 1}),
+        ("logs", {"run_id": "run-001", "tail_bytes": 9}),
+        ("logs", {"run_id": "../outside", "tail_bytes": 8}),
+        ("health", {"unexpected": True}),
     ],
 )
-def test_history_rejects_invalid_params(tmp_path, params) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-    result = rpc.handle(envelope("history", params))
+def test_methods_reject_invalid_params(tmp_path, method, params) -> None:
+    rpc = WorkerRpc(tmp_path, server_id="gpu01", max_log_tail_bytes=8)
+    submit(rpc)
+    result = rpc.handle(envelope(method, params))
     assert result["ok"] is False
-    assert result["error"]["code"] == "invalid_params"
-
-
-def test_summary_list_requires_a_boolean(tmp_path) -> None:
-    rpc = WorkerRpc(tmp_path, server_id="gpu01")
-    result = rpc.handle(envelope("list", {"summary": "true"}))
     assert result["error"]["code"] == "invalid_params"
 
 

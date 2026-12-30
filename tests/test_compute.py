@@ -370,6 +370,17 @@ def test_adjacent_rounded_counters_keep_each_segment_once(host, stamp_digits, el
     assert phase["segments"] == 20 and phase["flops"] == 4e14
 
 
+def test_rounded_short_updates_stay_in_one_segment_and_keep_latest_phase_visible(host):
+    # One phase, two cumulative readings. Rounding 1.55 and 3.63 s on a
+    # clock starting at .89 s gives an apparent 3 s between these updates.
+    a = line(ago=3, elapsed_seconds=2, flops=1e14)
+    b = line(ago=0, elapsed_seconds=4, flops=2e14)
+    evals = [line(phase=f"eval-{i}", ago=1, elapsed_seconds=1) for i in range(35)]
+    training = host.compute(a, *evals, b)["phases"][-1]
+    assert training["phase"] == "training"
+    assert training["segments"] == 1 and training["flops"] == 2e14
+
+
 def test_overlapping_counter_resets_cannot_be_added(host):
     earlier = line(ago=100, elapsed_seconds=400, flops=1e16)
     conflicting = line(elapsed_seconds=300, flops=8e15)

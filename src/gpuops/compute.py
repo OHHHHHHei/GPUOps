@@ -113,8 +113,8 @@ class _Phase:
             return True
         # Emitters sometimes round both clocks. Allow a rounding gap at a handoff,
         # but never accept another copy spanning most of either interval.
-        slack = min(1.0, previous.elapsed_seconds / 2, record.elapsed_seconds / 2)
-        if record.timestamp - record.elapsed_seconds >= previous.timestamp - slack:
+        overlap = previous.timestamp - (record.timestamp - record.elapsed_seconds)
+        if overlap <= 1.0 and overlap < min(previous.elapsed_seconds, record.elapsed_seconds) / 2:
             if not math.isfinite(self.prior_flops + previous.flops + record.flops):
                 return False
             self.prior_flops += previous.flops
@@ -203,7 +203,8 @@ def job_compute(
         result["gpu_models"] = sorted(set(models))
     result.update(_rates(latest.flops, latest.elapsed_seconds, latest.precision, gpu_count, models))
     summaries = []
-    for (name, precision), phase in phases.items():
+    # Compact views retain the tail, including recently resumed phases.
+    for (name, precision), phase in sorted(phases.items(), key=lambda item: item[1].last.timestamp):
         flops = phase.prior_flops + phase.last.flops
         seconds = phase.prior_seconds + phase.last.elapsed_seconds
         summaries.append(

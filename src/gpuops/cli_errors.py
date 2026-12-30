@@ -130,6 +130,10 @@ def print_error(payload: dict[str, Any], *, as_json: bool) -> None:
         print_json(payload)
         return
     print(f"gpuops: {payload['error']}", file=sys.stderr)
+    for issue in payload.get("validation_errors", []):
+        if issue["type"] == "extra_forbidden" and issue.get("allowed"):
+            section = ".".join(map(str, issue["loc"])) or "job"
+            print(f"Allowed fields for {section}: {', '.join(issue['allowed'])}", file=sys.stderr)
     if payload.get("run_id"):
         print(f"run_id: {payload['run_id']}", file=sys.stderr)
     if payload.get("recovery_command"):

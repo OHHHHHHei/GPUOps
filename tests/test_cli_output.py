@@ -215,6 +215,9 @@ def test_validation_errors_keep_field_paths_without_echoing_inputs(tmp_path, cap
         if e["type"] == "extra_forbidden"
     }
     assert "metadata" in allowed[()] and "gpu_count" in allowed["resources",]
+    assert main(["validate", str(path)]) == 2
+    text = capsys.readouterr().err
+    assert "gpu_count" in text and "sensitive" not in text
     assert {(tuple(e["loc"]), e["type"]) for e in result["validation_errors"]} == {
         ((), "extra_forbidden"),
         (("resources",), "extra_forbidden"),

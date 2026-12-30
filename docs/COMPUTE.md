@@ -117,7 +117,7 @@ Read `compute.phases[]` to compare repeated training or evaluation intervals.
 For each phase and precision, GPUOps estimates the start as
 `timestamp - elapsed_seconds`. An interval starting at or after the previous
 report ends starts a new segment. To allow for rounded clocks, the boundary
-tolerates up to one second of overlap, capped at half the shorter interval.
+tolerates up to one second of overlap and always less than half the shorter interval.
 Otherwise a growing counter replaces the previous reading. A wall-clock jump
 can look like a reset, so emit unrounded timestamps and use a stable clock.
 Conflicting or out-of-order counters make the totals
@@ -146,7 +146,7 @@ that misses a phase entirely leaves no evidence of that phase.
   incomplete. Previously deleted files can be impossible to detect.
   `partial` or `unavailable` gives the reason for limited log evidence.
 - Compact job and batch output includes up to 32 phase rows per run, ordered
-  by first appearance. If `omitted_phases` is present, use `--full` to include
+  by last report time. If `omitted_phases` is present, use `--full` to include
   the earlier rows. The stored summary retains every phase.
 - Ordinary batch queries, waits and recaps skip these reports. Use
   `logs RUN_ID --full --json` to inspect the original console tail.

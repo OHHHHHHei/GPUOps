@@ -373,7 +373,9 @@ particular browser or Agent.
   memory, identified by its PID, boot ID and start time. The dashboard keeps
   the physical measurements. A granted lease releases that helper before the
   training process starts. If the helper cannot exit, the Worker leaves the
-  lease to expire. External processes may use remaining memory or win the
+  lease to expire. The releasing card stays out of automatic placement and
+  new leases until the helper exits, including for shared jobs.
+  External processes may use remaining memory or win the
   race before allocation. Direct launches require manual release.
 - **Host selection.** The sampler publishes the verified group and projected
   capacity alongside the physical measurements. The collector checks that the

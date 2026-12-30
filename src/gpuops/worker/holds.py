@@ -31,6 +31,7 @@ class Holder:
     uuid: str
     hold_id: str
     ready: bool = False
+    stopping: bool = False
 
     @classmethod
     def start(cls, hold: GpuHold) -> Holder:
@@ -65,6 +66,10 @@ class Holder:
 
     def stop(self) -> bool:
         """Signal only our live Popen handle, never a PID from a file or a client."""
+        if self.stopping and self.process.poll() is None:
+            # A kill is already pending. Do not block the rest of each tick again.
+            return False
+        self.stopping = True
         if self.process.stdin is not None:
             self.process.stdin.close()
         try:
@@ -84,6 +89,7 @@ class Holder:
         identity = self.identity
         if (
             not self.ready
+            or self.stopping
             or not identity
             or gpu.uuid != self.uuid
             or gpu.error
@@ -128,6 +134,13 @@ class HoldManager:
     def _for_scheduler(self, sample: ServerResourceSnapshot) -> ServerResourceSnapshot:
         cards = []
         for gpu in sample.gpus:
+            child = self.children.get(gpu.index)
+            if child and child.stopping:
+                # Even a small shared job needs the holder to exit before launch.
+                cards.append(
+                    gpu.model_copy(update={"idle": False, "error": "GPU hold release pending"})
+                )
+                continue
             hold = self.verified_hold(gpu)
             projected = gpu.without_holder(hold[1]) if hold else None
             cards.append(projected or gpu)
@@ -171,11 +184,14 @@ class HoldManager:
                 if (
                     index in leased
                     or hold.status == "releasing"
+                    or (child and child.stopping)
                     or (hold.expires_at and now >= hold.expires_at)
                     or (child and child.process.poll() == -signal.SIGALRM)
                 ):
                     if self.handoff([index]):
                         del holds[index]
+                    else:
+                        hold.status = "releasing"
                     continue
                 if child:
                     error = child.observe()

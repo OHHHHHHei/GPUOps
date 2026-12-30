@@ -10,14 +10,13 @@ See [release validation](docs/VALIDATION.md) for tested behavior and limits.
   shares them across chats.
 - Update the CLI, Worker and Skill together. Active 0.7.3 and 0.7.4 waits
   can continue through the read-only `watch` RPC.
-
-## 0.7.4
-
 - Use `followup show --receipt-only` to check status without claiming an
   event. Errors for damaged records in `followup show` and `followup list`
   omit the record's contents.
 - Use `watch` to observe selected jobs across temporary disconnects. Both
   `wait` and `watch` mark stale rows when a deadline interrupts a query.
+
+## 0.7.4
 
 - Default Agent examples to a single unlimited wait. Register one durable
   follow-up from accepted batch or run IDs and check `armed` on return.

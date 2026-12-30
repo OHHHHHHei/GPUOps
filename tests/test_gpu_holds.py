@@ -8,7 +8,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from datetime import timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,7 +26,7 @@ from gpuops.ssh import SSHResult
 from gpuops.transport import SshWorkerTransport
 from gpuops.web import LiveProvider, create_app
 from gpuops.web.control_provider import ControlDashboardProvider
-from gpuops.worker import sampling
+from gpuops.worker import app, sampling
 from gpuops.worker.devices import GpuDevice
 from gpuops.worker.holds import Holder, HoldManager
 from gpuops.worker.rpc import RPC_API_VERSION, WorkerRpc
@@ -99,7 +99,7 @@ def manager(rpc, monkeypatch):
     manager.launches = []
 
     def launch(hold):
-        assert manager.store.read()[1].expires_at == hold.expires_at
+        assert manager.store.read()[hold.gpu_index].expires_at == hold.expires_at
         pid = 124 + hold.gpu_index
         child = Holder(Mock(), ProcessIdentity(pid, pid, 32, "boot"), hold.gpu_uuid, hold.id, True)
         child.process.poll.return_value = None
@@ -318,9 +318,11 @@ def test_handoff_waits_for_process_exit_and_honors_explicit_pinning(rpc, manager
 
 
 def publish(rpc, manager):
-    sampler = sampling.AsyncGpuSampler(
-        rpc.state_root, "lab", clock=rpc.clock, verified_hold=manager.verified_hold
-    )
+    # Exercise the production sampler wiring without starting a Worker or a GPU probe.
+    with patch.object(app, "HoldManager", return_value=manager):
+        runtime = app.build_worker_runtime(server_id="lab", state_directory=rpc.state_root)
+    sampler = runtime.sampler_factory()
+    sampler.clock = rpc.clock
     snapshot = rpc.resource_probe.snapshot()
     for gpu in snapshot.gpus:
         raw = {
@@ -343,6 +345,65 @@ def publish(rpc, manager):
 def collect():
     # Run the actual standard-library SSH collector against our temporary HOME.
     return json.loads(subprocess.check_output([sys.executable, "-c", COLLECTOR_SCRIPT]))
+
+
+def start_holding(rpc, manager):
+    assert request(rpc)["ok"]
+    manager.advance(set())
+    manager.advance(set())
+    group = GpuGroupMemory(pgid=125, leader_start_ticks=32, boot_id="boot", memory_mib=16500)
+    rpc.resource_probe.cards = [card(used=16800, processes=1, group=group)]
+    return manager.children[1]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_failed_release_allows_reassignment_after_lease_expiry(rpc, manager, shared):
+    rpc.resource_probe.now -= timedelta(seconds=31)
+    holding = start_holding(rpc, manager)
+    rpc.resource_probe.cards.insert(0, card(0))
+    w = worker(rpc, manager)
+    holding.process.wait.side_effect = subprocess.TimeoutExpired("holder", 1)
+    enqueue(rpc, shared=shared, memory=4096)
+    assert "train" in w.tick().errors
+    assert rpc.queue.get("train").allocation.gpu_indices == [1]
+    assert manager.store.read()[1].status == "releasing"
+    rpc.resource_probe.now += timedelta(seconds=31)
+    publish(rpc, manager)
+    measured = collect()["gpus"][1]
+    assert measured["memory.used"] == 16800 and not measured.get("error")
+    assert "holder_pgid" not in measured
+    assert "available_after_release_mib" not in measured["hold"]
+    state = asyncio.run(local_transport(rpc).inspect(RemoteTarget("lab", "example")))
+    assert state.snapshot.by_index()[1].error
+    assert w.tick().started == ["train"]
+    assert rpc.queue.get("train").allocation.gpu_indices == [0]
+    holding.process.kill.assert_called_once()
+    holding.process.poll.return_value = -9
+    holding.process.wait.side_effect = None
+    manager.advance(set())
+    assert not manager.store.read() and not manager.children
+
+
+@pytest.mark.parametrize("ready,exit_code", [(False, None), (True, 0)])
+def test_projection_requires_ready_live_helper(rpc, manager, ready, exit_code):
+    holding = start_holding(rpc, manager)
+    holding.ready = ready
+    holding.process.poll.return_value = exit_code
+    publish(rpc, manager)
+    gpu = collect()["gpus"][0]
+    assert "holder_pgid" not in gpu and "exclusive_after_release" not in gpu["hold"]
+
+
+@pytest.mark.parametrize("shared,count,available", [(False, 1, 0), (True, 1, 20180), (True, 2, 0)])
+def test_projection_includes_leases_granted_before_handoff(rpc, manager, shared, count, available):
+    start_holding(rpc, manager)
+    for index in range(count):
+        enqueue(rpc, run=f"run-{index}", shared=shared, memory=4096)
+    assert len(worker(rpc, manager).scheduler.tick()) == count
+    publish(rpc, manager)
+    hold = collect()["gpus"][0]["hold"]
+    assert hold["available_after_release_mib"] == available
+    assert hold["exclusive_after_release"] is False
 
 
 def local_transport(rpc):

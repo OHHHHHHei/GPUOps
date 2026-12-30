@@ -10,7 +10,7 @@ GPUOps 负责运行已经准备好的实验命令。实验项目负责代码、�
 
 ## 安装
 
-控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.4 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.5 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
@@ -172,6 +172,8 @@ gpuops web
 打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，即可查看物理 GPU 编号、进程归属、当前任务、分页历史、任务状态说明和有长度上限的日志。运行 `gpuops web --demo` 可以查看固定的演示数据。Web 服务只允许绑定回环地址；如需远程访问，请通过可信的隧道连接。
 
 **临时占卡**。在「GPU 总览」的「作业预留」栏，空闲卡点「占卡」，只有一个本机 GPUOps 作业正在用的卡可点「结束后占卡」。逐卡填写下一轮预计需要的显存（GiB），时长为 1 到 30 分钟，默认 30 分钟。可以随时取消设置或提前释放。
+
+Agent 可用 `gpuops status --json` 查看[交接后预计可用的显存和能否独占](docs/CLI_CONTRACT.md#temporary-holds-and-automatic-placement)。按训练所需的完整显存正常提交即可。当多台服务器都能满足整项作业且排队需求相同时，`host: "auto"` 优先复用已核实的占卡。同一 Worker 账户的其他聊天也能使用这些卡。
 
 等待原作业结束期间不占额外显存、不计时。Worker 确认卡空闲后，启动一个只分配显存的 CUDA 进程，从启动时开始计时。请给 CUDA 上下文留一点余量。看到「占卡中」才表示分配成功。下一项选中该卡的本机 GPUOps 作业会自动接手，手动启动其他程序前先释放。卡仍可被外部程序使用，训练结束与占卡生效之间也可能被抢先。只在服务器允许时使用。[交接与释放规则](docs/REMOTE_WORKER.md#temporary-gpu-holds)。
 

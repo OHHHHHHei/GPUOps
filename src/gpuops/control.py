@@ -127,6 +127,8 @@ class RemoteTarget:
 class RemoteHostState:
     snapshot: ServerResourceSnapshot
     queue: tuple[JobRecord, ...] = ()
+    # Only the Worker can match a live helper to its group in this sample.
+    holder_pgids: dict[int, int] = field(default_factory=dict)
 
 
 class RemoteTransport(Protocol):
@@ -189,12 +191,14 @@ class HostEvaluation:
     queued_gpu_demand: int
     active_job_count: int
     can_fit_now: bool
+    reusable_gpu_count: int
 
     @property
-    def score(self) -> tuple[int, int, int, int, str]:
+    def score(self) -> tuple[int, int, int, int, int, str]:
         return (
             0 if self.can_fit_now else 1,
             self.queued_gpu_demand,
+            -self.reusable_gpu_count,
             self.active_job_count,
             -self.available_gpu_count,
             self.target.server_id,
@@ -705,18 +709,26 @@ def _evaluate_host(
             return None
 
     fresh_gpus = state.snapshot.with_fresh_gpus(now, max_snapshot_age_seconds).by_index()
-    available = [
-        gpu
-        for gpu in candidate_gpus
-        if gpu_capacity(
-            fresh_gpus[gpu.index],
+    available = reusable = 0
+    for candidate in candidate_gpus:
+        gpu = fresh_gpus[candidate.index]
+        projected = None
+        if pgid := state.holder_pgids.get(gpu.index):
+            group = next((g for g in gpu.group_memory if g.pgid == pgid), None)
+            if group:
+                projected = gpu.without_holder(group)
+        # A lease may have been granted since the Worker published this sample.
+        capacity = gpu_capacity(
+            projected or gpu,
             state.queue,
             server_id=target.server_id,
             now=now,
             max_jobs_per_gpu=state.snapshot.max_jobs_per_gpu,
-        ).blocker(request)
-        is None
-    ]
+        )
+        if capacity.blocker(request) is None:
+            available += 1
+            if projected is not None:
+                reusable += 1
     queued_gpu_demand = sum(
         record.spec.resources.gpu_count
         for record in state.queue
@@ -727,10 +739,11 @@ def _evaluate_host(
     return HostEvaluation(
         target=target,
         state=state,
-        available_gpu_count=len(available),
+        available_gpu_count=available,
         queued_gpu_demand=queued_gpu_demand,
         active_job_count=active_job_count,
-        can_fit_now=len(available) >= required,
+        can_fit_now=available >= required,
+        reusable_gpu_count=min(required, reusable) if available >= required else 0,
     )
 
 

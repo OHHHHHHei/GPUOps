@@ -106,10 +106,10 @@ switches `current`, and starts a Worker. Older release IDs
 remain usable as identifiers for rollback and status.
 A failed switch attempts to restore the prior release and worker.
 
-For 0.7.4, update the controller, Web process, Workers and bundled Skill
-together. Check active Agent waits before switching. During a rolling
-upgrade the 0.7.4 server continues to accept the unchanged read-only
-`watch` request from 0.7.3 clients. Other release mismatches remain errors.
+For 0.7.5, update the controller, Web process, Workers and bundled Skill
+together. Let temporary holds finish before restarting a Worker. During a
+rolling upgrade the server accepts the unchanged read-only `watch` request
+from 0.7.3 and 0.7.4 clients. Other release mismatches remain errors.
 Avoid deploying from the older client.
 Existing records without cancellation details remain valid. After the
 first cancellation written by 0.7.1, a 0.7.0 reader can reject the job
@@ -373,8 +373,14 @@ particular browser or Agent.
   memory, identified by its PID, boot ID and start time. The dashboard keeps
   the physical measurements. A granted lease releases that helper before the
   training process starts. If the helper cannot exit, the Worker leaves the
-  lease to expire. External processes may use remaining memory or win the
+  lease to expire. The releasing card stays out of automatic placement and
+  new leases until the helper exits, including for shared jobs.
+  External processes may use remaining memory or win the
   race before allocation. Direct launches require manual release.
+- **Host selection.** The sampler publishes the verified group and projected
+  capacity alongside the physical measurements. The collector checks that the
+  same request is still holding the same GPU and has not expired. The controller
+  checks the latest queue for competing leases. See [placement order](CLI_CONTRACT.md#temporary-holds-and-automatic-placement).
 - **Lifetime.** The request lasts 1–30 minutes from helper startup. Repeated
   clicks do not extend it. The server enforces the deadline independently of
   the browser. Release closes the helper's control pipe. Worker exit also

@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from gpuops.config import DEFAULT_MAX_JOBS_PER_GPU
-from gpuops.core.capacity import gpu_capacity
+from gpuops.core.capacity import GpuCapacity, gpu_capacity
 from gpuops.core.holds import hold_option
-from gpuops.core.resources import GpuResource, ServerResourceSnapshot
+from gpuops.core.resources import GpuGroupMemory, GpuResource, ServerResourceSnapshot
 from gpuops.models import JobRecord, utc_now
 from gpuops.worker.devices import GpuDevice, discover_devices, normalize_pci
 from gpuops.worker.memory import MemoryObserver
@@ -113,6 +113,7 @@ class AsyncGpuSampler:
         clock: Callable[[], datetime] = utc_now,
         device_discovery: Callable[[], list[GpuDevice]] = discover_devices,
         gpu_unavailable: Callable[[str], str | None] | None = None,
+        verified_hold: Callable[[GpuResource], tuple[str, GpuGroupMemory] | None] | None = None,
         active_jobs: Callable[[], list[JobRecord]] = list,
         max_jobs_per_gpu: int = DEFAULT_MAX_JOBS_PER_GPU,
     ) -> None:
@@ -127,6 +128,7 @@ class AsyncGpuSampler:
         self.device_discovery = device_discovery
         # Reports a CUDA failure found when the scheduler last tried this GPU.
         self.gpu_unavailable = gpu_unavailable
+        self.verified_hold = verified_hold
         self.active_jobs = active_jobs
         self.max_jobs_per_gpu = max_jobs_per_gpu
         self._devices: dict[str, _DeviceState] = {}
@@ -461,19 +463,8 @@ class AsyncGpuSampler:
         # using only active records and each card's own sample age.
         active = self.active_jobs()
         fresh = snapshot.with_fresh_gpus(now, FRESH_MAX_AGE_SECONDS)
-        for raw_gpu, gpu in zip(raw_gpus, fresh.gpus, strict=True):
-            raw_gpu["idle"] = gpu.idle
-            raw_gpu.pop("hold_allowed", None)
-            raw_gpu.pop("after_run_id", None)
-            raw_gpu.update(hold_option(gpu, active, self.server_id))
-            raw_gpu["group_memory"] = [group.model_dump() for group in gpu.group_memory]
-            raw_gpu["capacity"] = gpu_capacity(
-                gpu,
-                active,
-                server_id=self.server_id,
-                now=now,
-                max_jobs_per_gpu=self.max_jobs_per_gpu,
-            ).model_dump(mode="json")
+
+        self._annotate_cards(raw_gpus, fresh, active)
         old = self._read_cache()
         previous = None
         if old is not None:
@@ -525,6 +516,47 @@ class AsyncGpuSampler:
             logging.getLogger(__name__).exception(
                 "Could not update per-job GPU memory observations"
             )
+
+    def _annotate_cards(
+        self,
+        raw_gpus: list[dict[str, Any]],
+        fresh: ServerResourceSnapshot,
+        active: list[JobRecord],
+    ) -> None:
+        def capacity(card: GpuResource) -> GpuCapacity:
+            return gpu_capacity(
+                card,
+                active,
+                server_id=self.server_id,
+                now=fresh.sampled_at,
+                max_jobs_per_gpu=self.max_jobs_per_gpu,
+            )
+
+        for raw_gpu, gpu in zip(raw_gpus, fresh.gpus, strict=True):
+            raw_gpu["idle"] = gpu.idle
+            raw_gpu.pop("hold_allowed", None)
+            raw_gpu.pop("after_run_id", None)
+            raw_gpu.update(hold_option(gpu, active, self.server_id))
+            raw_gpu["group_memory"] = [group.model_dump() for group in gpu.group_memory]
+            raw_gpu["capacity"] = capacity(gpu).model_dump(mode="json")
+            # Keep both physical snapshots unchanged. The collector joins this
+            # evidence to the current request only while the same hold is live.
+            if self.verified_hold and (hold := self.verified_hold(gpu)):
+                hold_id, group = hold
+                projected = gpu.without_holder(group)
+                if projected is None:
+                    continue
+                after = capacity(projected)
+                if after.available_memory_mib is not None:
+                    full = len(after.jobs) >= after.max_jobs_per_gpu or any(
+                        job.exclusive for job in after.jobs
+                    )
+                    raw_gpu["handoff"] = {
+                        "hold_id": hold_id,
+                        "pgid": group.pgid,
+                        "available_after_release_mib": 0 if full else after.available_memory_mib,
+                        "exclusive_after_release": after.idle and not after.jobs,
+                    }
 
     def _read_cache(self) -> dict[str, Any] | None:
         return _read_json_object(self.cache_path)

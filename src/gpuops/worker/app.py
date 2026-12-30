@@ -153,6 +153,7 @@ def build_worker_runtime(
             state,
             server_id,
             gpu_unavailable=cuda_readiness.unavailable,
+            verified_hold=holds.verified_hold,
             active_jobs=lambda: store.list(set(ALLOCATED_STATUSES)),
             max_jobs_per_gpu=settings.max_jobs_per_gpu,
         ),

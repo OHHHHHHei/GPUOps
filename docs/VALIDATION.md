@@ -1,5 +1,17 @@
 # Release Validation
 
+## 0.7.5 automatic placement on held GPUs
+
+- Run `pytest tests/test_gpu_holds.py tests/test_control.py tests/test_worker_rpc.py`
+  with simulated GPUs. Check a two-card hold, a single-card handoff, mixed
+  held and idle cards, a competing lease and external memory at the shared
+  admission boundary.
+- Compare the physical sample with compact status and host inspection.
+  Replaced, expired and releasing requests, stale samples and mismatched
+  process identities must not provide a capacity estimate.
+- Verify that a queued job takes precedence and explicit placement is
+  preserved. Exercise read-only watches from 0.7.3 and 0.7.4 clients.
+
 ## 0.7.4 completion and job diagnostics
 
 - Exercise a grouped wait with no deadline and both registration shortcuts.

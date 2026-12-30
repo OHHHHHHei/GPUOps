@@ -100,6 +100,11 @@ class SshWorkerTransport:
         return RemoteHostState(
             snapshot=_resource_snapshot(target.server_id, payload),
             queue=tuple(queue_result),
+            holder_pgids={
+                int(gpu["index"]): gpu["holder_pgid"]
+                for gpu in payload["gpus"]
+                if "holder_pgid" in gpu
+            },
         )
 
     async def submit(self, target: RemoteTarget, run_id: str, spec: JobSpec) -> JobRecord:
@@ -401,6 +406,10 @@ def _resource_snapshot(server_id: str, payload: dict[str, Any]) -> ServerResourc
         eligibility = DEFAULT_RESOURCE_ELIGIBILITY_POLICY.classify(telemetry)
         index = int(value["index"])
         error = value.get("error") or value.get("error_code")
+        # The Worker cannot start even a shared job while waiting for the helper to exit.
+        hold = value.get("hold")
+        if hold and hold.get("status") == "releasing" and hold.get("gpu_uuid") == value.get("uuid"):
+            error = error or "GPU hold release pending"
         gpus.append(
             GpuResource(
                 index=index,

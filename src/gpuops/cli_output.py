@@ -63,7 +63,14 @@ def monitor(rows: list[Row]) -> list[Row]:
                     card["process_count"] = len(gpu["processes"])
                 if hold := gpu.get("hold"):
                     card["hold"] = pick(
-                        hold, "status", "memory_mib", "minutes", "expires_at", "message"
+                        hold,
+                        "status",
+                        "memory_mib",
+                        "minutes",
+                        "expires_at",
+                        "message",
+                        "available_after_release_mib",
+                        "exclusive_after_release",
                     )
                 if capacity := gpu.get("capacity"):
                     card["capacity"] = {

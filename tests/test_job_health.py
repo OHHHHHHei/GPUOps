@@ -625,8 +625,16 @@ def test_stalled_path_does_not_block_or_hide_other_results(tmp_path, monkeypatch
             "spec": fast.spec.model_copy(update={"metadata": {"result_path": "/z"}}),
         }
     )
-    values = observe_jobs([slow, fast], None)
+    later = fast.model_copy(
+        update={
+            "run_id": "later",
+            "spec": fast.spec.model_copy(update={"metadata": {"result_path": "/zz"}}),
+        }
+    )
+    monkeypatch.setattr(observation, "RECAP_PROBE_BATCH", 2)
+    values = observation.observe_jobs([slow, fast, later], None, tmp_path, batch_paths=True)
     assert values["run"]["result"]["status"] == "missing"
+    assert values["later"]["result"]["status"] == "missing"
     assert values["slow"]["result"]["status"] == "unavailable"
     assert "in time" in values["slow"]["result"]["message"]
 

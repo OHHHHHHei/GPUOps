@@ -9,7 +9,7 @@ import pytest
 
 from gpuops import __version__
 from gpuops.cli import main
-from gpuops.cli_output import recap_view
+from gpuops.cli_output import recap_summary_view, recap_view
 from gpuops.control import RemoteTarget
 from gpuops.followups import Followup, FollowupStore
 from gpuops.models import JobRecord, JobSpec
@@ -80,7 +80,8 @@ class Fleet(SshWorkerTransport):
         if target in self.offline:
             raise ConnectionError("offline")
 
-        def observe(records, health, runs_directory):
+        def observe(records, health, runs_directory, *, batch_paths):
+            assert batch_paths
             if target in self.unobservable:
                 raise TimeoutError("timeout")
             return {
@@ -158,7 +159,41 @@ def test_time_window_shared_accounting_and_cross_host_identity(tmp_path):
     assert fleet.calls.count(("recap", A)) == fleet.calls.count(("recap", B)) == 1
 
 
-def test_partial_fleet_does_not_lose_other_pages_or_costs(tmp_path):
+def test_long_recap_uses_one_request_per_host_and_skips_unrelated_history(tmp_path):
+    records = [job(f"recent-{i}") for i in range(900)]
+    records.extend([job("boundary", start=721, finish=720), job("too-old", start=722, finish=721)])
+    fleet = Fleet({A: records, B: [job("active", status="running", finish=None)]}, tmp_path)
+    worker = fleet.workers[A]
+    with patch.object(worker, "_get_job", wraps=worker._get_job) as fetch:
+        data = asyncio.run(collect_recap(fleet, [A, B], since="30d", now=NOW, state_root=tmp_path))
+    assert not data["partial"]
+    assert data["totals"]["count"] == 902
+    assert len(fleet.calls) == 2 and fetch.call_count == 901
+    assert all(call.args != ("too-old",) for call in fetch.call_args_list)
+
+
+def test_summary_matches_window_without_result_checks_or_wait_records(tmp_path):
+    first = job("a", shared=True, cards=2)
+    first.spec.metadata["workload"] = "training"
+    runs = [
+        first,
+        job("b", shared=True, status="failed"),
+        job("c", "other", status="running", finish=None),
+        job("x", "zeta"),
+    ]
+    fleet = Fleet({A: runs, B: []}, tmp_path)
+    fleet.offline.add(B)
+    full = asyncio.run(collect_recap(fleet, [A, B], now=NOW, state_root=tmp_path))
+    fleet.unobservable.add(A)
+    with patch("gpuops.worker.rpc.queue_wait", side_effect=AssertionError):
+        data = asyncio.run(collect_recap(fleet, [A, B], now=NOW, state_root=tmp_path, summary=True))
+    assert not {"trend", "top_failures"} & data.keys()
+    assert not any(text in json.dumps(data) for text in ("metrics.json", "select model", "run-v3"))
+    assert recap_summary_view(data) == recap_summary_view(full)
+
+
+def test_partial_fleet_does_not_lose_other_pages_or_costs(tmp_path, monkeypatch):
+    monkeypatch.setattr("gpuops.worker.rpc.RECAP_PAGE_SIZE", 100)
     fleet = Fleet({A: [job(f"trial-{i}") for i in range(104)], B: []}, tmp_path)
     fleet.offline.add(B)
     fleet.unobservable.add(A)
@@ -228,7 +263,9 @@ def test_cli_and_web_read_same_filtered_fleet(monkeypatch, tmp_path, capsys):
     assert main(["recap", "--since", "2h", "--project", "alpha", "--json", "--full"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result.pop("ok") and result["totals"]["count"] == 1
+    fleet.unobservable.add(A)
     assert main(["recap", "--since", "2h", "--project", "alpha", "--json", "--summary"]) == 0
+    fleet.unobservable.clear()
     compact = json.loads(capsys.readouterr().out)
     assert compact["ok"] and compact["totals"]["count"] == 1
     assert compact["projects"][0]["project"] == "alpha"
@@ -296,7 +333,6 @@ def test_workload_unions_cross_projects_midnight_and_include_failed_retries(tmp_
 
 
 def test_cost_ranking_uses_clipped_multigpu_time_and_label_coverage(tmp_path):
-    from gpuops.cli_output import recap_summary_view
     from gpuops.models import UnsupportedSubmissionOptions, validate_new_submission
 
     records = [job(f"f{i}", start=i + 1, finish=1, status="failed") for i in range(1, 5)]
@@ -321,8 +357,6 @@ def test_cost_ranking_uses_clipped_multigpu_time_and_label_coverage(tmp_path):
 
 
 def test_summary_prefers_union_excludes_zero_cost_failures_and_skips_charts(tmp_path):
-    from gpuops.cli_output import recap_summary_view
-
     members = [
         job("first", shared=True),
         job("second", shared=True),

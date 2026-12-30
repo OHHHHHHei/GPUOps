@@ -61,6 +61,8 @@ from gpuops.worker.sampling import CachedGpuProbe
 
 RPC_API_VERSION = "gpuops.worker.rpc/v1"
 MAX_WATCH_JOBS = 500
+# Each page starts a remote interpreter. Bound the response while amortizing SSH.
+RECAP_PAGE_SIZE = 1024
 DEFAULT_TOTAL_BUDGET_BYTES = STATE_BUDGET_BYTES
 DEFAULT_LOG_BUDGET_BYTES = LOG_BUDGET_BYTES
 DEFAULT_LOG_TAIL_BYTES = 64 * 1024
@@ -390,7 +392,12 @@ class WorkerRpc:
 
     def recap(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Fetch active jobs once and a page of recent outcomes in one read-only RPC."""
-        self._validate_param_keys(params, required={"since"}, optional={"project", "cursor"})
+        self._validate_param_keys(
+            params, required={"since"}, optional={"project", "cursor", "summary"}
+        )
+        summary_only = params.get("summary", False)
+        if not isinstance(summary_only, bool):
+            raise InvalidParams("summary must be a boolean")
         project, before = _history_filters(params)
         try:
             since = datetime.fromisoformat(params["since"])
@@ -410,15 +417,17 @@ class WorkerRpc:
                 errors.append({"scope": "queue", "error": str(error)})
         cursor = None
         try:
-            limit = 100
-            history = self.queue.history(
-                server_id=self.server_id, project=project, before=before, limit=limit + 1
+            recent = self.queue.history(
+                server_id=self.server_id,
+                project=project,
+                before=before,
+                since=since,
+                limit=RECAP_PAGE_SIZE + 1,
             )
-            recent = [job for job in history if job.finished_at and job.finished_at >= since]
-            for job in recent[:limit]:
+            for job in recent[:RECAP_PAGE_SIZE]:
                 summaries[job.run_id] = job
-            if len(recent) > limit:
-                last = recent[limit - 1]
+            if len(recent) > RECAP_PAGE_SIZE:
+                last = recent[RECAP_PAGE_SIZE - 1]
                 assert last.finished_at
                 cursor = encode_cursor((last.finished_at, last.run_id, self.server_id))
         except (OSError, ValueError, RuntimeError) as error:
@@ -427,13 +436,19 @@ class WorkerRpc:
         # The index uses queue time. An earlier supervisor exit can fall outside the window.
         items = [
             item
-            for item in self._recap_items(summaries, errors)
+            for item in self._recap_items(summaries, errors, summary_only=summary_only)
             if item.summary.finished_at is None or item.summary.finished_at >= since
         ]
-        return RecapPage(jobs=items, errors=errors, next_cursor=cursor).model_dump(mode="json")
+        return RecapPage(jobs=items, errors=errors, next_cursor=cursor).model_dump(
+            mode="json", exclude_defaults=summary_only
+        )
 
     def _recap_items(
-        self, summaries: dict[str, JobSummary], errors: builtins.list[dict[str, str]]
+        self,
+        summaries: dict[str, JobSummary],
+        errors: builtins.list[dict[str, str]],
+        *,
+        summary_only: bool,
     ) -> builtins.list[RecapItem]:
         items = []
         records = []
@@ -446,7 +461,11 @@ class WorkerRpc:
                 continue
             records.append(record)
             current = JobSummary.from_record(record)
-            details = {**experiment_fields(record.spec), **record.cancellation_fields()}
+            details = experiment_fields(record.spec)
+            if summary_only:
+                details = {k: v for k, v in details.items() if k in ("workload", "batch_id")}
+            else:
+                details.update(record.cancellation_fields())
             if exited := supervisor_exit(record, self.runs_directory, self.clock()):
                 if record.status.terminal:
                     current.finished_at = exited
@@ -457,7 +476,7 @@ class WorkerRpc:
                 RecapItem(
                     summary=current,
                     details=details,
-                    queue_wait=queue_wait(self.queue.root, record),
+                    queue_wait=None if summary_only else queue_wait(self.queue.root, record),
                     exit_code=record.exit_code,
                     console_incomplete=record.console_incomplete,
                 )
@@ -484,10 +503,13 @@ class WorkerRpc:
                             "error": "Worker unavailable with unreconciled job exits",
                         }
                     )
-                health = _heartbeat_health(status, readiness)
-                observations = observe_jobs(records, health, self.runs_directory)
-                for item in items:
-                    item.observation = observations.get(item.summary.run_id)
+                if not summary_only:
+                    health = _heartbeat_health(status, readiness)
+                    observations = observe_jobs(
+                        records, health, self.runs_directory, batch_paths=True
+                    )
+                    for item in items:
+                        item.observation = observations.get(item.summary.run_id)
             except (OSError, ValueError, RuntimeError) as error:
                 errors.append({"scope": "watch", "error": str(error)})
                 for item in items:
@@ -788,7 +810,9 @@ class WorkerRpc:
         method = request.get("method")
         # In-flight waits keep using the unchanged read-only watch schema.
         compatible_watch = (
-            method == "watch" and release in ("0.7.3", "0.7.4", "0.7.5") and __version__ == "0.7.6"
+            method == "watch"
+            and release in ("0.7.3", "0.7.4", "0.7.5", "0.7.6")
+            and __version__ == "0.7.7"
         )
         if release != __version__ and not compatible_watch:
             raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))

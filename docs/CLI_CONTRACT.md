@@ -10,8 +10,8 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.6 server also
-accepts 0.7.3, 0.7.4 and 0.7.5 `watch` to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.7 server also
+accepts `watch` from 0.7.3 through 0.7.6 to preserve in-flight waits. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -571,7 +571,7 @@ create local plans. Use `batch list` to recover a lost ID.
 `recap --since 24h` includes active jobs and those finishing within the
 window, once per server and run ID. Durations accept s, m, h or d. The
 controller requests each server in parallel. Its first response includes
-the active queue and up to 100 recent terminal jobs, with observations.
+the active queue and up to 1,024 terminal jobs inside the indexed time range.
 Older pages are fetched independently per server. Offline servers, unavailable job details
 or unreadable local records produce a partial response and exit 1. The Web
 console uses `GET /api/v1/recap?since=24h` on demand.
@@ -620,7 +620,10 @@ undefined without running time. Until coverage is complete, reported training
 hours are a lower bound on tagged and untagged training combined.
 
 Use `gpuops recap --since 30d --summary --json` for whole-window totals and
-a compact row for each project with jobs, omitting jobs, notes and charts.
+a compact row for each project with jobs, sorted by project name. This skips
+result path checks, health history, queue wait details and chart generation.
+It retains the same time and allocation accounting, including supervisor exit
+times. Use the regular recap to inspect results, jobs and notes.
 Project rows include `training_card_hours` when labeled training exists
 and `failed_job_gpu_hours` for positive failure cost. Undefined coverage is
 omitted. The same partial-result and exit rules apply. This excludes `--full`,

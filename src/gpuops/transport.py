@@ -177,9 +177,17 @@ class SshWorkerTransport:
         return [JobSummary.model_validate(value) for value in result["jobs"]]
 
     async def recap_page(
-        self, target: RemoteTarget, *, since: datetime, project: str | None, cursor: str | None
+        self,
+        target: RemoteTarget,
+        *,
+        since: datetime,
+        project: str | None,
+        cursor: str | None,
+        summary: bool = False,
     ) -> RecapPage:
-        params = {"since": since.isoformat(), "project": project, "cursor": cursor}
+        params: dict[str, Any] = {"since": since.isoformat(), "project": project, "cursor": cursor}
+        if summary:
+            params["summary"] = True
         return RecapPage.model_validate(await self._rpc(target, "recap", params))
 
     async def history(

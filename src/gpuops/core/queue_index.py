@@ -63,11 +63,15 @@ class QueueIndex:
         limit: int,
         project: str | None,
         before: tuple[datetime, str, str] | None,
+        since: datetime | None = None,
     ) -> list[JobSummary]:
         if limit < 1:
             raise ValueError("history limit must be positive")
         clauses = ["finished_us IS NOT NULL", "status IN (?,?,?)"]
         parameters: list[object] = list(_TERMINAL_STATUSES)
+        if since is not None:
+            clauses.append("finished_us >= ?")
+            parameters.append(_datetime_microseconds(since))
         if project is not None:
             clauses.append("project = ?")
             parameters.append(project)

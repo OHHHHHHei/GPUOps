@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>GPUOps 控制台</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 9h6v6H9zM17 9h6v6h-6zM9 17h6v6H9z' fill='%23fafafa'/%3E%3Cpath d='M17 17h6v6h-6z' fill='%237c7cf0'/%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Cpath d='M9 9h6v6H9zM17 9h6v6h-6zM9 17h6v6H9z' fill='%23ffffff'/%3E%3Cpath d='M17 17h6v6h-6z' fill='%2384a5ff'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="{{ url_for('static', path='/styles.css') }}">
     <script defer src="{{ url_for('static', path='/app.js') }}"></script>
   </head>
@@ -46,14 +46,17 @@
     <main>
       <section class="view is-active" id="view-overview" role="tabpanel" aria-labelledby="overview-heading">
         <h2 class="visually-hidden" id="overview-heading">GPU 总览</h2>
-        <div class="toolbar">
-          <div class="summary-strip" aria-label="GPU 实测状态统计">
-            <div class="stat stat-idle"><span class="summary-value" id="summary-idle">-</span><span>实测空闲</span></div>
-            <div class="stat stat-busy"><span class="summary-value" id="summary-busy">-</span><span>占用</span></div>
-            <div class="stat stat-residual"><span class="summary-value" id="summary-residual">-</span><span>残留</span></div>
-            <div class="stat stat-unknown"><span class="summary-value" id="summary-unknown">-</span><span>未知</span></div>
-            <div class="stat stat-offline"><span class="summary-value" id="summary-offline">-</span><span>离线</span></div>
+        <div class="card fleet">
+          <div class="fleet-summary" role="group" aria-label="GPU 实测状态统计">
+            <p class="fleet-hero"><span class="summary-value" id="summary-idle">-</span><span>张实测空闲</span><span class="fleet-total">共 <span id="summary-total">-</span> 张</span></p>
+            <div class="fleet-counts">
+              <div class="stat stat-busy"><span>占用</span><span class="summary-value" id="summary-busy">-</span></div>
+              <div class="stat stat-residual"><span>残留</span><span class="summary-value" id="summary-residual">-</span></div>
+              <div class="stat stat-unknown"><span>未知</span><span class="summary-value" id="summary-unknown">-</span></div>
+              <div class="stat stat-offline"><span>离线</span><span class="summary-value" id="summary-offline">-</span></div>
+            </div>
           </div>
+          <div class="fleet-map" id="fleet-map"></div>
           <div class="toolbar-meta">
             <span id="snapshot-time"></span>
             <span id="eta-update" aria-live="polite"></span>
@@ -61,7 +64,7 @@
         </div>
         <div id="snapshot-refresh-error" class="message-area" aria-live="polite"></div>
         <div id="overview-errors" class="message-area" aria-live="polite"></div>
-        <div id="server-list" class="server-list" aria-live="polite">
+        <div id="server-list" class="server-list">
           <div class="loading-row">加载中…</div>
         </div>
       </section>
@@ -118,7 +121,7 @@
         <div id="queue-refresh-error" class="message-area" aria-live="polite"></div>
         <div id="queue-errors" class="message-area" aria-live="polite"></div>
         <div class="queue-layout">
-          <div class="queue-region card">
+          <div class="queue-region card" id="queue-region">
             <table class="data-table queue-table" id="queue-table">
               <thead>
                 <tr id="queue-head-row">
@@ -141,20 +144,33 @@
         </div>
       </section>
       <section class="view" id="view-recap" role="tabpanel" aria-labelledby="recap-heading" hidden>
-        <div class="queue-toolbar recap-toolbar">
-          <h2 id="recap-heading">项目回顾</h2>
-          <div class="history-controls">
-            <select id="recap-since" aria-label="回顾时段">
-              <option value="6h">近 6 小时</option>
-              <option value="24h" selected>近 24 小时</option>
-              <option value="7d">近 7 天</option>
-              <option value="30d">近 30 天</option>
-            </select>
+        <h2 class="visually-hidden" id="recap-heading">项目回顾</h2>
+        <div class="toolbar">
+          <div class="queue-toolbar">
+            <fieldset class="segmented-control" id="recap-since">
+              <legend class="visually-hidden">回顾时段</legend>
+              <label><input type="radio" name="recap-since" value="6h" autocomplete="off"><span>6 小时</span></label>
+              <label><input type="radio" name="recap-since" value="24h" autocomplete="off" checked><span>24 小时</span></label>
+              <label><input type="radio" name="recap-since" value="7d" autocomplete="off"><span>7 天</span></label>
+              <label><input type="radio" name="recap-since" value="30d" autocomplete="off"><span>30 天</span></label>
+            </fieldset>
             <select id="recap-project" aria-label="筛选回顾项目"><option value="">全部项目</option></select>
           </div>
+          <div class="toolbar-meta">
+            <span id="recap-time" role="status"></span>
+          </div>
         </div>
-        <div id="recap-overview" aria-live="polite"></div>
-        <div id="recap-projects"></div>
+        <div id="recap-error" class="message-area" aria-live="polite"></div>
+        <div id="recap-content">
+          <div id="recap-overview"></div>
+          <div class="list-toolbar" id="recap-filters" hidden>
+            <input id="recap-search" type="search" autocomplete="off" spellcheck="false"
+              placeholder="筛选作业、批次、用途、版本" aria-label="筛选作业">
+            <label class="check"><input id="recap-issues" type="checkbox" autocomplete="off">只看需查看</label>
+            <span class="toolbar-meta" id="recap-matches" role="status"></span>
+          </div>
+          <div id="recap-projects"></div>
+        </div>
       </section>
     </main>
 

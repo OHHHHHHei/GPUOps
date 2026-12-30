@@ -1,5 +1,21 @@
 # Release Validation
 
+## 0.7.7 long-window history
+
+- Check indexed reads at the exact lower time bound, across equal completion
+  times and with a project filter. Exercise a page emptied by corrected
+  supervisor exits and a connection lost after a complete page.
+- With a fixed clock compare job IDs, device unions, workloads, trend buckets
+  and partial results with the previous release. Count remote calls separately
+  from local rendering and time the same windows before and after an upgrade.
+- Block one result path and verify that later batches still report their
+  results. Check that the accounting view does no result probes and retains
+  the same GPU hours with overlapping jobs and an offline server.
+- In the console, search for a job outside the initially visible batches,
+  open its details and go back. Verify history navigation reuses complete
+  pages and manual refresh reads from the servers again. Check the desktop
+  and narrow layouts in both color schemes.
+
 ## 0.7.6 workload and compute reporting
 
 - Compare a shared six-hour union with five hours of training and four hours

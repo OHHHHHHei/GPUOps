@@ -692,6 +692,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 project=args.project,
                 include_open=not args.server,
                 include_charts=args.full,
+                summary=args.summary,
             )
             if payload["partial"]:
                 outcome = "partial"

@@ -188,19 +188,30 @@ label coverage. Read `totals.by_workload.training.card_hours` for the
 deduplicated time of tagged training jobs, including failures. For trends
 and the three costliest failures, use the Web recap or `--full`.
 
-For a program that can count useful model FLOPs, report one running total
-across ranks with the [compute emitter](../examples/compute.example.py).
-Read [phase TFLOP/s and MFU](COMPUTE.md) from the job details. Missing
-reports and unknown denominators give no basis for estimating MFU.
+Before submitting training, check the code and callbacks the job will actually
+run. Reuse existing reports. When authorized to edit the training code, wire
+missing emitters into the loop or a public trainer callback by default.
+Keep the training configuration and numerical behavior unchanged.
 
-When preparing training code you control, reuse its `GPUOPS_PROGRESS` output
-or wire the [example emitter](../examples/progress.example.py) into the
-training loop or a trainer callback. The training process writes its actual
-cumulative step and total to stdout on each run. Check `job RUN_ID --json`
-for `explanation.details.progress` before reading logs. `eta_seconds` covers
-only the reported phase. A failed run may still have a last reported step.
-Check `job.status` and the artifacts before drawing conclusions. See the
-[progress contract](PROGRESS.md) for cadence, distributed runs and unknown totals.
+- Emit [`GPUOPS_PROGRESS`](PROGRESS.md) with the [progress emitter](../examples/progress.example.py).
+  Report the cumulative step and total across epochs, including the final step.
+- When the model or framework provides a reliable count of useful forward and
+  backward FLOPs, add [`GPUOPS_COMPUTE`](COMPUTE.md) with the
+  [compute emitter](../examples/compute.example.py). Use the actual matrix
+  precision. Count all ranks once and reset the count and clock on resume.
+  Global rank 0 writes separate compute and progress lines to stdout.
+
+After the first completed work, check `gpuops job RUN_ID --json` once. For
+identical training entry points in a batch, start with a representative run.
+Use the next routine inspection for submit-only requests. In `explanation.details`,
+verify `progress` and, when expected, `compute.tflops_per_second`. Check
+`compute.issue` before quoting `compute.mfu_percent`. An unknown hardware peak
+can leave valid throughput without MFU. `eta_seconds` covers the reported phase.
+Check `job.status` and the artifacts before drawing conclusions.
+
+Missing permissions, counters or reports do not block an authorized submission.
+State the limitation, keep missing metrics unknown and defer instrumentation
+fixes to the next run. Never restart a running experiment to add reporting.
 
 ## Recover the Same Submission
 

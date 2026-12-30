@@ -699,7 +699,7 @@ def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
     assert rpc.queue.list() == [existing]
 
 
-@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5"])
+@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5", "0.7.6"])
 def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
     assert submit(rpc)["ok"]
@@ -712,7 +712,7 @@ def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release)
     assert rpc.queue.get("run-001").status == JobStatus.QUEUED
 
 
-@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", None])
+@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", "0.7.6", None])
 def test_rpc_rejects_mismatched_or_unversioned_client_before_dispatch(tmp_path, client_release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", readiness_probe=lambda: (True, "ready"))
     request = envelope("submit", {"run_id": "not-accepted", "job_spec": job_spec()})
@@ -789,6 +789,7 @@ def test_submit_rejects_a_verified_running_worker_on_another_release(tmp_path, w
         # Valid base64 containing JSON null, not a history key.
         ("history", {"cursor": "bnVsbA"}),
         ("list", {"summary": "true"}),
+        ("recap", {"since": NOW.isoformat(), "summary": "false"}),
         ("show", {"run_id": "run-001", "explain": 1}),
         ("logs", {"run_id": "run-001", "tail_bytes": 9}),
         ("logs", {"run_id": "../outside", "tail_bytes": 8}),

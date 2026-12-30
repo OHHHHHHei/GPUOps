@@ -266,6 +266,8 @@ def recap_summary_view(payload: Row) -> Row:
         if failed := project["gpu_hours_by_status"].get("failed"):
             entry["failed_job_gpu_hours"] = failed
         projects.append(entry)
+    # This view omits result checks, so its order must not depend on their issues.
+    projects.sort(key=lambda entry: entry["project"])
     return {
         **pick(payload, "from", "to", "partial", "errors", "invalid_local_records"),
         "totals": pick(

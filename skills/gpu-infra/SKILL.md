@@ -1,6 +1,6 @@
 ---
 name: gpu-infra
-description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, checkpoint disk protection, progress estimates, recovery, cancellation, or returning to the original chat when experiments finish.
+description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, checkpoint disk protection, training progress, TFLOP/s and MFU reporting, recovery, cancellation, or returning to the original chat when experiments finish.
 ---
 
 # GPU Infra
@@ -59,15 +59,25 @@ For single-file saves, copy [the helper](examples/checkpoint.example.py)
 as `checkpoint_saving.py` and wrap the training code's save call. Coordinate
 distributed retries across ranks. A manifest alone cannot protect the write.
 
-When preparing training code, emit [`GPUOPS_PROGRESS`](docs/PROGRESS.md)
-on stdout from the loop or a public trainer callback. Reuse structured
-output or [ProgressEmitter](examples/progress.example.py). Report the
-initial step, every 10–30 seconds of progress and the final step. Count
-across epochs, use `None` for unknown totals and emit only on global rank
-0. Add instrumentation to an active experiment on its next run.
-When useful model FLOPs are known, rank 0 can also emit [GPUOPS_COMPUTE](docs/COMPUTE.md).
-Read phase throughput and MFU in `job` at `explanation.details.compute`.
-Never infer them from utilization.
+**Before submitting training**, check the training loop or trainer callbacks
+for both reports. Reuse existing emitters. Where code changes are authorized,
+add missing reports by default. Only global rank 0 writes them to stdout.
+
+- [`GPUOPS_PROGRESS`](docs/PROGRESS.md) — use [ProgressEmitter](examples/progress.example.py)
+  at the start, every 10–30 seconds and at the end. Count steps across epochs.
+  Use `None` for an unknown total.
+- [`GPUOPS_COMPUTE`](docs/COMPUTE.md) — when useful model FLOPs can be counted
+  reliably, use [ComputeEmitter](examples/compute.example.py) alongside progress.
+  Count all ranks once, report the actual precision and restart both FLOPs and
+  elapsed time at zero on resume. Never infer FLOPs or MFU from GPU utilization.
+
+**After launch**, check `gpuops job RUN_ID --json` once after the first work
+interval. For a batch, sample one run per training entry point.
+In `explanation.details`, verify `progress` and, when expected,
+`compute.tflops_per_second`. Check `compute.issue` before quoting `compute.mfu_percent`.
+For submit-only requests, defer verification to the next routine inspection.
+Explain any missing metrics. Keep authorized training moving and apply fixes
+on the next run without restarting a live job for reporting.
 
 Start only requested experiments. Set the prepared, authorized
 `resources.host` and `gpu_count` (default one). Allow automatic allocation

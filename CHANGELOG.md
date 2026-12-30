@@ -2,7 +2,19 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
-## 0.7.6 — Development build
+## 0.7.7 — Development build
+
+- Read up to 1,024 terminal jobs per recap request and filter the requested
+  window in the history index. `recap --summary` skips result path checks.
+- Compute trends using only the jobs that overlap each interval. The Web API
+  sends the assembled recap directly without encoding its rows twice.
+- Browse GPU status, job details and project usage in the refreshed console.
+  Search across collapsed batches, inspect trends by keyboard, and revisit
+  complete history pages without another server round trip.
+- Upgrade the controller, Web and Workers together. Existing 0.7.3 through
+  0.7.6 waits can continue over the read-only watch interface.
+
+## 0.7.6
 
 - Classify jobs with optional `metadata.workload`. Use `recap --summary` for
   GPU hours with label coverage. The Web recap shows the time series and

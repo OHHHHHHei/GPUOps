@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 __all__ = ["JobRecord", "JobSpec", "JobStatus"]
-__version__ = "0.7.5"
+__version__ = "0.7.6"
 
 if TYPE_CHECKING:
     from gpuops.models import JobRecord, JobSpec, JobStatus

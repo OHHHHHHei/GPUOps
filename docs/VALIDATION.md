@@ -1,5 +1,18 @@
 # Release Validation
 
+## 0.7.6 workload and compute reporting
+
+- Compare a shared six-hour union with five hours of training and four hours
+  of evaluation. Check clipped windows, midnight, partial pages, offline hosts,
+  legacy labels, multi-card failures and corrected supervisor exits.
+- Compare `recap --summary` with `--full` on the same data. Verify the summary
+  omits job lists, notes and charts. Check project selection in the Web recap.
+- Replay rank-duplicated and resumed compute totals. Check shared cards,
+  unavailable UUIDs, unsupported peaks, malformed lines and MFU above 100%.
+  Exercise ETA and health with the compute line before and after progress.
+- Test the bundled emitter without a GPU and verify old read-only waits.
+  Use synthetic inputs for integration tests and read-only checks on live jobs.
+
 ## 0.7.5 automatic placement on held GPUs
 
 - Run `pytest tests/test_gpu_holds.py tests/test_control.py tests/test_worker_rpc.py`

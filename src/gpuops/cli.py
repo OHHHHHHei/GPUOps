@@ -180,6 +180,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     recap = subparsers.add_parser("recap", help="review project activity and allocated GPU hours")
     recap.add_argument("--since", default="24h", help="lookback duration such as 24h or 7d")
+    recap.add_argument(
+        "--summary", action="store_true", help="GPU accounting without jobs or notes"
+    )
     recap.add_argument("--project", help="exact project name")
     recap.add_argument("--server", action="append")
     recap.add_argument("--json", action="store_true", dest="as_json")
@@ -276,6 +279,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         args = build_parser().parse_args(arguments)
+        if (
+            args.command == "recap"
+            and args.summary
+            and (args.full or args.limit is not None or args.offset is not None)
+        ):
+            raise CommandError(
+                "invalid_argument", "--summary excludes --full, --limit and --offset"
+            )
         if args.command == "history":
             if args.limit is None:
                 args.limit = 50 if args.full else PAGE_SIZE
@@ -680,6 +691,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                 since=args.since,
                 project=args.project,
                 include_open=not args.server,
+                include_charts=args.full,
             )
             if payload["partial"]:
                 outcome = "partial"

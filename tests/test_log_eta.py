@@ -137,6 +137,11 @@ def test_tqdm_carriage_returns_ansi_and_polling_do_not_slide_the_end_time(speed)
     assert stamp(first["end_at"]) == NOW - 30 + 400
     assert first["end_at"] == second["end_at"]
     assert first["scope"] == "phase"
+    report = (
+        '\nGPUOPS_COMPUTE {"phase":"train","flops":42,'
+        '"elapsed_seconds":2,"timestamp":123,"precision":"bf16"}'
+    )
+    assert predict(sample(content + report, [])) == first
     assert predict(value, NOW + 500)["end_at"] is None
 
 

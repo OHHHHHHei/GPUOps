@@ -16,6 +16,8 @@ from typing import Any
 from pydantic import ValidationError
 
 from gpuops import __version__
+from gpuops.compute import PREFIX as COMPUTE_PREFIX
+from gpuops.compute import job_compute
 from gpuops.config import SchedulerSettings
 from gpuops.contracts import is_valid_run_id
 from gpuops.core.capacity import ALLOCATED_STATUSES
@@ -43,6 +45,7 @@ from gpuops.models import (
 )
 from gpuops.progress import PREFIX, job_progress
 from gpuops.version import release_mismatch_message
+from gpuops.worker.accounting import supervisor_exit
 from gpuops.worker.app import (
     LOG_BUDGET_BYTES,
     STATE_BUDGET_BYTES,
@@ -65,6 +68,15 @@ DEFAULT_MAX_LOG_TAIL_BYTES = 1024 * 1024
 # Leaves room for tracebacks after the last report. The open Web detail polls this.
 PROGRESS_TAIL_BYTES = 1024 * 1024
 PROGRESS_MARKER = PREFIX.encode()
+COMPUTE_MARKER = COMPUTE_PREFIX.encode()
+
+
+def _report_lines(content: bytes, marker: bytes) -> list[str]:
+    if marker not in content:
+        return []
+    return [
+        line.decode("utf-8", errors="replace") for line in content.splitlines() if marker in line
+    ]
 
 
 class WorkerRpcError(RuntimeError):
@@ -412,7 +424,12 @@ class WorkerRpc:
         except (OSError, ValueError, RuntimeError) as error:
             errors.append({"scope": "history", "error": str(error)})
 
-        items = self._recap_items(summaries, errors)
+        # The index uses queue time. An earlier supervisor exit can fall outside the window.
+        items = [
+            item
+            for item in self._recap_items(summaries, errors)
+            if item.summary.finished_at is None or item.summary.finished_at >= since
+        ]
         return RecapPage(jobs=items, errors=errors, next_cursor=cursor).model_dump(mode="json")
 
     def _recap_items(
@@ -428,10 +445,18 @@ class WorkerRpc:
                 errors.append({"scope": "job", "run_id": run_id, "error": str(error)})
                 continue
             records.append(record)
+            current = JobSummary.from_record(record)
+            details = {**experiment_fields(record.spec), **record.cancellation_fields()}
+            if exited := supervisor_exit(record, self.runs_directory, self.clock()):
+                if record.status.terminal:
+                    current.finished_at = exited
+                else:
+                    # Stop the accounting clock without predicting the final queue outcome.
+                    details["supervisor_exited_at"] = exited.isoformat()
             items.append(
                 RecapItem(
-                    summary=JobSummary.from_record(record),
-                    details={**experiment_fields(record.spec), **record.cancellation_fields()},
+                    summary=current,
+                    details=details,
                     queue_wait=queue_wait(self.queue.root, record),
                     exit_code=record.exit_code,
                     console_incomplete=record.console_incomplete,
@@ -447,6 +472,16 @@ class WorkerRpc:
                             "scope": "worker",
                             "error": readiness.reason,
                             "error_code": readiness.error_code,
+                        }
+                    )
+                elif not readiness.ready and any(
+                    "supervisor_exited_at" in i.details for i in items
+                ):
+                    errors.append(
+                        {
+                            "scope": "worker",
+                            "error_code": "pending_reconciliation",
+                            "error": "Worker unavailable with unreconciled job exits",
                         }
                     )
                 health = _heartbeat_health(status, readiness)
@@ -485,6 +520,8 @@ class WorkerRpc:
             tail = self._console_tail(record)
             if progress := self._job_progress(record, tail):
                 details["progress"] = progress
+            if compute := self._job_compute(record, tail):
+                details["compute"] = compute
             if record.status == JobStatus.FAILED:
                 hint = failure_hint(record, tail)
                 details["failure"] = {"category": hint.category, "evidence": hint.evidence}
@@ -609,14 +646,27 @@ class WorkerRpc:
         if record.launch is None or not content:
             return None
         return job_progress(
-            [
-                line.decode("utf-8", errors="replace")
-                for line in content.splitlines()
-                if PROGRESS_MARKER in line
-            ],
+            _report_lines(content, PROGRESS_MARKER),
             started_at=record.launch.started_at.timestamp(),
             now=(record.finished_at or self.clock()).timestamp(),
             running=record.status == JobStatus.RUNNING,
+        )
+
+    def _job_compute(self, record: JobRecord, content: bytes) -> dict[str, Any] | None:
+        if record.launch is None or record.allocation is None:
+            return None
+        lines = _report_lines(content, COMPUTE_MARKER)
+        if not lines:
+            return None
+        probe = self.resource_probe
+        return job_compute(
+            lines,
+            started_at=record.launch.started_at.timestamp(),
+            now=(record.finished_at or self.clock()).timestamp(),
+            gpu_uuids=list(record.allocation.gpu_uuids.values()),
+            gpu_count=len(record.allocation.gpu_indices),
+            gpu_models=probe.gpu_models() if isinstance(probe, CachedGpuProbe) else {},
+            allows_sharing=not record.spec.resources.exclusive,
         )
 
     def _disk_free_bytes(self) -> int | None:
@@ -738,7 +788,7 @@ class WorkerRpc:
         method = request.get("method")
         # In-flight waits keep using the unchanged read-only watch schema.
         compatible_watch = (
-            method == "watch" and release in ("0.7.3", "0.7.4") and __version__ == "0.7.5"
+            method == "watch" and release in ("0.7.3", "0.7.4", "0.7.5") and __version__ == "0.7.6"
         )
         if release != __version__ and not compatible_watch:
             raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))

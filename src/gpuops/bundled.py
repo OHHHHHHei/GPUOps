@@ -12,6 +12,7 @@ _AGENT_FILES = {
     "docs/AGENT_GUIDE.md": "docs/AGENT_GUIDE.md",
     "docs/CLI_CONTRACT.md": "docs/CLI_CONTRACT.md",
     "docs/PROGRESS.md": "docs/PROGRESS.md",
+    "docs/COMPUTE.md": "docs/COMPUTE.md",
     "docs/CHECKPOINTS.md": "docs/CHECKPOINTS.md",
     "docs/JOB_HEALTH.md": "docs/JOB_HEALTH.md",
     "docs/NOTIFICATIONS.md": "docs/NOTIFICATIONS.md",
@@ -19,6 +20,7 @@ _AGENT_FILES = {
     "examples/job.example.json": "examples/job.example.json",
     "examples/followup.example.json": "examples/followup.example.json",
     "examples/progress.example.py": "examples/progress.example.py",
+    "examples/compute.example.py": "examples/compute.example.py",
     "examples/checkpoint.example.py": "examples/checkpoint.example.py",
 }
 

@@ -181,6 +181,18 @@ own failure handling.
 
 ## Training progress at submission
 
+Set `metadata.workload` to `training`, `evaluation`, `inference` or `other` by
+primary purpose. Use `gpuops recap --since 30d --summary --json` for
+[GPU hours](CLI_CONTRACT.md#workload-accounting). Check completeness and
+label coverage. Read `totals.by_workload.training.card_hours` for the
+deduplicated time of tagged training jobs, including failures. For trends
+and the three costliest failures, use the Web recap or `--full`.
+
+For a program that can count useful model FLOPs, report one running total
+across ranks with the [compute emitter](../examples/compute.example.py).
+Read [phase TFLOP/s and MFU](COMPUTE.md) from the job details. Missing
+reports and unknown denominators give no basis for estimating MFU.
+
 When preparing training code you control, reuse its `GPUOPS_PROGRESS` output
 or wire the [example emitter](../examples/progress.example.py) into the
 training loop or a trainer callback. The training process writes its actual

@@ -950,8 +950,10 @@ function recapJob(job) {
   if (job.result_path_reused) flags.push("多次使用同一路径");
   if (job.console_incomplete) flags.push("日志不完整");
   if (job.observation_error) flags.push("详情不可用");
+  if (job.supervisor_exited_at) flags.push("进程已退出，等待队列确认");
   const identity = element("span", "recap-identity");
   identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
+  if (job.workload) identity.appendChild(element("span", "", WORKLOADS[job.workload]));
   if (job.purpose) identity.appendChild(element("span", "", job.purpose));
   if (job.code_revision) identity.appendChild(element("span", "mono wrap-anywhere", "版本 " + job.code_revision));
   if (result?.path || job.result_path) identity.appendChild(element("span", "mono", result?.path || job.result_path));
@@ -963,18 +965,115 @@ function recapJob(job) {
   row.appendChild(signals);
   row.appendChild(element("span", "recap-server", `${job.server_id} · ${(job.gpu_seconds / 3600).toFixed(2)} 卡时`));
   row.title = job.run_id;
-  row.addEventListener("click", () => {
-    setView("queue");
-    selectJob(job.run_id, { autoRefresh: !job.finished_at, server: job.server_id });
-    byId("job-detail").scrollIntoView({ block: "nearest" });
-  });
+  row.addEventListener("click", () => openRecapJob(job));
   return row;
+}
+
+const WORKLOADS = { training: "训练", evaluation: "评测", inference: "推理", other: "其他", unlabeled: "未标记" };
+
+function openRecapJob(job) {
+  setView("queue");
+  selectJob(job.run_id, { autoRefresh: !job.finished_at && job.status !== "failed", server: job.server_id });
+  byId("job-detail").scrollIntoView({ block: "nearest" });
+}
+
+function renderUsage(totals, trend, failures) {
+  const block = element("div", "card recap-usage");
+  const chart = element("div", "usage-chart");
+  const groups = totals.by_workload || {};
+  const training = groups.training;
+  const coverage = totals.labeled_percent;
+  const label = coverage == null ? "暂无卡时" : `已标记 ${coverage}% 的作业卡时`;
+  const total = coverage == null ? "—" : training?.job_gpu_hours > 0 ? training.card_hours.toFixed(2) :
+    groups.unlabeled?.job_gpu_hours > 0 || coverage < 100 ? "未见标记" : "0.00";
+  const heading = element("div", "usage-heading");
+  heading.appendChild(element("strong", "", "训练去重卡时  " + total));
+  heading.appendChild(element("span", "", label));
+  chart.appendChild(heading);
+  const points = trend || [];
+  const max = Math.max(...points.map(p => p.card_hours), 0);
+  if (max > 0) {
+    const bars = element("div", "usage-bars");
+    const readout = element("div", "usage-caption");
+    const period = `${formatDate(points[0].from).slice(0, 11)} – ${formatDate(points.at(-1).to).slice(0, 11)}`;
+    const legend = `${period} · 各时段去重卡时${training ? "，深色为训练" : ""} · 最高 ${max.toFixed(2)}`;
+    readout.textContent = legend;
+    for (const point of points) {
+      const segment = element("div", "usage-bin");
+      const bar = element("span", "usage-bar");
+      bar.style.height = (100 * point.card_hours / max) + "%";
+      const train = element("span", "usage-training");
+      train.style.height = (point.card_hours ? 100 * point.training_card_hours / point.card_hours : 0) + "%";
+      bar.appendChild(train);
+      segment.appendChild(bar);
+      const tip = `${formatDate(point.from).slice(0, 11)} – ${formatDate(point.to).slice(0, 11)} · 合计 ${point.card_hours.toFixed(2)} 卡时`
+        + (training ? ` · 训练 ${point.training_card_hours.toFixed(2)} 卡时` : "");
+      segment.setAttribute("aria-label", tip);
+      segment.tabIndex = 0;
+      const show = () => { readout.textContent = tip; };
+      const reset = () => { readout.textContent = legend; };
+      segment.addEventListener("mouseenter", show);
+      segment.addEventListener("focus", show);
+      segment.addEventListener("mouseleave", reset);
+      segment.addEventListener("blur", reset);
+      bars.appendChild(segment);
+    }
+    chart.appendChild(bars);
+    chart.appendChild(readout);
+  }
+  const labels = Object.keys(WORKLOADS).filter(key => groups[key])
+    .map(key => `${WORKLOADS[key]} ${groups[key].card_hours.toFixed(2)}`);
+  if (labels.length) chart.appendChild(element("span", "usage-category", labels.join("  ·  ") + " 卡时"));
+  block.appendChild(chart);
+  const list = element("div", "usage-losses");
+  const failed = totals.gpu_hours_by_status?.failed || 0;
+  list.appendChild(element("strong", "", `失败作业卡时  ${failed.toFixed(2)}`));
+  if (failures?.length) {
+    list.appendChild(element("span", "usage-caption", "消耗最高的失败作业 · 点击查看详情"));
+    for (const job of failures) {
+      const button = element("button", "usage-link");
+      button.type = "button";
+      button.title = job.server_id + " · " + job.run_id;
+      button.appendChild(element("span", "", job.project + " · " + job.run_id));
+      button.appendChild(element("strong", "", job.job_gpu_hours.toFixed(2)));
+      button.addEventListener("click", () => openRecapJob({...job, status: "failed"}));
+      list.appendChild(button);
+    }
+  } else {
+    list.appendChild(element("span", "usage-caption", "该时段没有消耗卡时的失败作业"));
+  }
+  block.appendChild(list);
+  return block;
+}
+
+function renderRecapOverview(data, project) {
+  const overview = byId("recap-overview");
+  const totals = project || data.totals;
+  const decisions = project ? project.needs_user : data.projects.reduce((n, p) => n + p.needs_user, 0);
+  const metrics = element("div", "recap-metrics");
+  for (const [label, value] of [["作业数", totals.count], ["待你决定", decisions],
+    ["需查看", totals.issues], ["去重后卡时", totals.card_hours.toFixed(2)]]) {
+    const metric = element("div", "card recap-metric");
+    metric.appendChild(element("span", "", label));
+    metric.appendChild(element("strong", "", value));
+    metrics.appendChild(metric);
+  }
+  overview.replaceChildren(metrics);
+  if (data.partial) {
+    const hosts = [...new Set(data.errors.map(error => error.server_id))].join("、");
+    const message = [hosts && `${hosts} 的数据不完整`, data.invalid_local_records && `${data.invalid_local_records} 条本地记录不可读`];
+    overview.appendChild(element("p", "recap-caution", message.filter(Boolean).join("，") || "仅显示部分数据"));
+  }
+  const scope = project || data;
+  if (totals.count) overview.appendChild(renderUsage(totals, scope.trend, scope.top_failures));
+  overview.appendChild(element("p", "", `截至 ${formatDate(data.to)} · 作业卡时按任务分别累计。总量、各类别和各项目分别去重，不能相加。首尾时段只计窗口内的时间。`));
 }
 
 function renderRecapProjects() {
   const container = byId("recap-projects");
   container.replaceChildren();
   const selected = byId("recap-project").value;
+  if (state.recap) renderRecapOverview(state.recap, state.recap.projects.find(p => p.project === selected));
   for (const project of state.recap?.projects || []) {
     if (selected && selected !== project.project) continue;
     const card = element("article", "card recap-card");
@@ -982,7 +1081,7 @@ function renderRecapProjects() {
     head.appendChild(element("h3", "", project.project));
     const stats = [`${project.count} 个作业`, `${project.job_gpu_hours.toFixed(2)} 作业卡时`, `去重后 ${project.card_hours.toFixed(2)} 卡时`,
       `累计等待 ${formatDuration(project.wait_hours * 3600)}`];
-    if (project.sharing_allowed_gpu_hours) stats.push(`允许共享 ${project.sharing_allowed_gpu_hours.toFixed(2)} 卡时`);
+    if (project.by_workload?.training) stats.push(`训练去重 ${project.by_workload.training.card_hours.toFixed(2)} 卡时`);
     head.appendChild(element("span", "", stats.join(" · ")));
     card.appendChild(head);
     for (const note of project.notes) {
@@ -1034,22 +1133,6 @@ async function loadRecap() {
       projects.appendChild(option);
     }
     projects.value = data.projects.some(p => p.project === selected) ? selected : "";
-    const decisions = data.projects.reduce((n, p) => n + p.needs_user, 0);
-    const metrics = element("div", "recap-metrics");
-    for (const [label, value] of [["全部作业", data.totals.count], ["待你决定", decisions],
-      ["需查看", data.totals.issues], ["去重后卡时", data.totals.card_hours.toFixed(2)]]) {
-      const metric = element("div", "card recap-metric");
-      metric.appendChild(element("span", "", label));
-      metric.appendChild(element("strong", "", value));
-      metrics.appendChild(metric);
-    }
-    overview.replaceChildren(metrics);
-    overview.appendChild(element("p", "", `截至 ${formatDate(data.to)} · 作业卡时按任务分别累计，去重后同一张卡的重叠时段只算一次。结果更新只说明修改时间在作业运行期间。`));
-    if (data.partial) {
-      const hosts = [...new Set(data.errors.map(error => error.server_id))].join("、");
-      const message = [hosts && `${hosts} 的数据不完整`, data.invalid_local_records && `${data.invalid_local_records} 条本地记录不可读`];
-      overview.appendChild(element("p", "recap-caution", message.filter(Boolean).join("，")));
-    }
     renderRecapProjects();
   } catch (error) {
     if (id === state.recapRequestId) overview.replaceChildren(element("p", "recap-caution", `项目回顾读取失败 · ${error.message}`));
@@ -1070,6 +1153,33 @@ function describeQueueWait(wait) {
   return lines.join("\n");
 }
 
+function computeLines(compute) {
+  if (!compute) return [["算力上报", "未上报"]];
+  const issues = {
+    invalid_record: "上报记录无效",
+    no_work_reported: "尚无可计算的工作量",
+    gpu_unknown: "分配卡型号未知",
+    peak_unknown: "该型号或精度暂无理论峰值",
+    above_peak: "高于理论峰值，请核对 FLOPs 口径、精度和计时",
+  };
+  if (!compute.phase) return [["算力上报", issues[compute.issue] || "未上报"]];
+  const elapsed = compute.elapsed_seconds < 60 ? `${compute.elapsed_seconds} 秒` : formatDuration(compute.elapsed_seconds);
+  const lines = [["算力上报", `${compute.phase} · ${compute.precision} · ${elapsed} · ${formatDate(compute.observed_at)}`]];
+  if (compute.tflops_per_second != null) {
+    const average = compute.gpu_count > 1 ? ` · ${compute.gpu_count} 卡平均 ${compute.tflops_per_second_per_gpu} TFLOP/s` : "";
+    lines.push(["阶段平均吞吐", `${compute.tflops_per_second} TFLOP/s` + average]);
+  }
+  const parts = [];
+  if (compute.mfu_percent != null) {
+    parts.push(`${compute.mfu_percent}%`, `稠密峰值合计 ${compute.peak_tflops} TFLOP/s`);
+    if (compute.allows_sharing) parts.push("允许共享，按整卡峰值计算");
+  }
+  if (compute.gpu_models?.length) parts.push(compute.gpu_models.join("、"));
+  if (compute.issue) parts.push(issues[compute.issue]);
+  lines.push(["MFU", parts.join(" · "), "wrap-anywhere"]);
+  return lines;
+}
+
 function jobDetailLines(job) {
   const lines = [
     ["项目", job.project],
@@ -1081,6 +1191,11 @@ function jobDetailLines(job) {
   if (job.variant) lines.push(["实验条件", job.variant]);
   if (job.code_revision) lines.push(["代码版本（提交时填写）", job.code_revision, "mono wrap-anywhere"]);
   if (job.seed) lines.push(["随机种子", job.seed]);
+  if (job.workload) lines.push(["作业类别", WORKLOADS[job.workload]]);
+  if (job.state !== "queued") {
+    if (job.detail_error) lines.push(["算力上报", "作业说明读取失败，无法判断"]);
+    else lines.push(...computeLines(job.explanation?.details?.compute));
+  }
   const {queue_wait: wait, progress: report, failure, memory_peaks: peaks} = job.explanation?.details || {};
   if (failure) {
     const label = FAILURE_LABELS[failure.category];

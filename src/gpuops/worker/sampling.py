@@ -656,6 +656,19 @@ class CachedGpuProbe:
             return None
         return previous, latest
 
+    def gpu_models(self) -> dict[str, str]:
+        """Name each sampled card by UUID. A UUID's model outlives the sample's age."""
+        cache = self._read_cache()
+        if cache is None or _validated_current_snapshot(cache, self.server_id) is None:
+            return {}
+        return {
+            gpu["uuid"]: gpu["name"]
+            for gpu in (cache["data"] or {}).get("gpus", [])
+            if isinstance(gpu, dict)
+            and isinstance(gpu.get("uuid"), str)
+            and isinstance(gpu.get("name"), str)
+        }
+
     def _read_cache(self) -> dict[str, Any] | None:
         return _read_json_object(self.cache_path)
 

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -14,7 +15,7 @@ from gpuops.cli_errors import error_payload
 from gpuops.control import RemoteTarget
 from gpuops.followups import FollowupStore
 from gpuops.history import RecapItem, RecapPage
-from gpuops.models import JobStatus, parse_duration, utc_now
+from gpuops.models import WORKLOADS, JobStatus, parse_duration, utc_now
 from gpuops.watch import flag_reused_results
 
 Row = dict[str, Any]
@@ -77,6 +78,8 @@ def _job_row(target: RemoteTarget, item: RecapItem, since: datetime, now: dateti
         row["queue_wait"] = item.queue_wait
     started = summary.started_at
     end = min(summary.finished_at or now, now)
+    if exited := item.details.get("supervisor_exited_at"):
+        end = min(end, datetime.fromisoformat(exited))
     seconds = max(0.0, (end - max(started, since)).total_seconds()) if started else 0.0
     wait = max(0.0, (min(started or end, now) - max(summary.created_at, since)).total_seconds())
     row.update(
@@ -118,13 +121,19 @@ def _job_row(target: RemoteTarget, item: RecapItem, since: datetime, now: dateti
     return row
 
 
-def _card_hours(rows: list[Row]) -> float:
+def _card_hours(rows: list[Row], window: tuple[datetime, datetime] | None = None) -> float:
     """Union job intervals per device so simultaneous shared runs only count once."""
     spans: dict[tuple[str, str], list[tuple[datetime, datetime]]] = defaultdict(list)
     for row in rows:
-        if row["_span"]:
-            for card in row["_cards"]:
-                spans[row["server_id"], card].append(row["_span"])
+        if not row["_span"]:
+            continue
+        start, end = row["_span"]
+        if window:
+            start, end = max(start, window[0]), min(end, window[1])
+            if start >= end:
+                continue
+        for card in row["_cards"]:
+            spans[row["server_id"], card].append((start, end))
     seconds = 0.0
     for intervals in spans.values():
         until = None
@@ -135,25 +144,79 @@ def _card_hours(rows: list[Row]) -> float:
     return round(seconds / 3600, 4)
 
 
+def _trend(rows: list[Row], start: datetime, now: datetime) -> list[Row]:
+    """UTC clock hours or calendar days, clipping both edge buckets to the request."""
+    if not rows:
+        return []
+    start, now = start.astimezone(timezone.utc), now.astimezone(timezone.utc)
+    edge = start.replace(minute=0, second=0, microsecond=0)
+    step = timedelta(hours=1)
+    if now - start > timedelta(hours=48):
+        edge = edge.replace(hour=0)
+        step = timedelta(days=ceil((now - start) / timedelta(days=90)))
+    points = []
+    training = [row for row in rows if row.get("workload") == "training"]
+    while edge < now:
+        left, right = max(edge, start), min(edge + step, now)
+        points.append(
+            {
+                "from": left.isoformat(),
+                "to": right.isoformat(),
+                "card_hours": _card_hours(rows, (left, right)),
+                "training_card_hours": _card_hours(training, (left, right)),
+            }
+        )
+        edge += step
+    return points
+
+
+def _top_failures(rows: list[Row]) -> list[Row]:
+    costly = sorted(
+        (row for row in rows if row["status"] == "failed" and row["gpu_seconds"] > 0),
+        key=lambda row: (-row["gpu_seconds"], row["server_id"], row["run_id"]),
+    )
+    return [
+        {
+            **{k: row[k] for k in ("project", "server_id", "run_id")},
+            "job_gpu_hours": round(row["gpu_seconds"] / 3600, 4),
+        }
+        for row in costly[:3]
+    ]
+
+
 def _account(rows: list[Row]) -> Row:
     by_status: Counter[str] = Counter()
     by_server: Counter[str] = Counter()
     blockers: Counter[str] = Counter()
+    by_workload: dict[str, list[Row]] = defaultdict(list)
     observed = 0
     measured_wait = 0.0
     for row in rows:
+        workload = row.get("workload")
+        by_workload[workload if workload in WORKLOADS else "unlabeled"].append(row)
         by_status[row["status"]] += row["gpu_seconds"]
         by_server[row["server_id"]] += row["gpu_seconds"]
         if wait := row.get("queue_wait"):
             blockers.update(wait["blocker_seconds"])
             observed += 1
             measured_wait += wait["wait_seconds"]
+    seconds = sum(by_status.values())
+    labeled = sum(row["gpu_seconds"] for row in rows if row.get("workload") in WORKLOADS)
     result: Row = {
         "count": len(rows),
+        "by_workload": {
+            key: {
+                "count": len(group),
+                "card_hours": _card_hours(group),
+                "job_gpu_hours": round(sum(row["gpu_seconds"] for row in group) / 3600, 4),
+            }
+            for key, group in sorted(by_workload.items())
+        },
+        "labeled_percent": round(100 * labeled / seconds, 2) if seconds else None,
         "counts": dict(Counter(row["status"] for row in rows)),
         "issues": sum(bool(row["issues"]) for row in rows),
         "card_hours": _card_hours(rows),
-        "job_gpu_hours": round(sum(by_status.values()) / 3600, 4),
+        "job_gpu_hours": round(seconds / 3600, 4),
         "sharing_allowed_gpu_hours": round(
             sum(row["gpu_seconds"] for row in rows if row["allows_sharing"]) / 3600, 4
         ),
@@ -246,6 +309,7 @@ async def collect_recap(
     now: datetime | None = None,
     state_root: Path | None = None,
     include_open: bool = True,
+    include_charts: bool = True,
 ) -> Row:
     now = now or utc_now()
     start = window_start(now, since)
@@ -267,7 +331,7 @@ async def collect_recap(
     )
     if project:
         notes = {name: values for name, values in notes.items() if name == project}
-    return project_view(rows, start, now, errors, notes, invalid)
+    return project_view(rows, start, now, errors, notes, invalid, include_charts=include_charts)
 
 
 def project_view(
@@ -277,7 +341,14 @@ def project_view(
     errors: list[Row],
     notes: dict[str, list[Row]],
     invalid: int,
+    *,
+    include_charts: bool = True,
 ) -> Row:
+    def charts(group: list[Row]) -> Row:
+        if not include_charts:
+            return {}
+        return {"trend": _trend(group, start, now), "top_failures": _top_failures(group)}
+
     grouped: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
         grouped[row["project"]].append(row)
@@ -300,6 +371,7 @@ def project_view(
             {
                 "project": name,
                 **_account(members),
+                **charts(members),
                 "jobs": members,
                 "notes": findings,
                 "needs_user": sum(note["needs_user"] for note in findings),
@@ -307,6 +379,7 @@ def project_view(
         )
     projects.sort(key=lambda item: (-item["needs_user"], -item["issues"], item["project"]))
     totals = _account(rows)
+    breakdown = charts(rows)
     for row in rows:
         row.pop("_span")
         row.pop("_cards")
@@ -317,5 +390,6 @@ def project_view(
         "errors": errors,
         "invalid_local_records": invalid,
         "totals": totals,
+        **breakdown,
         "projects": projects,
     }

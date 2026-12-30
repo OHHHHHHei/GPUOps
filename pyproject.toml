@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gpuops"
-version = "0.7.5"
+version = "0.7.6"
 description = "GPU monitoring, job orchestration, and Agent task runtime for research workstations"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,6 +46,7 @@ packages = ["src/gpuops"]
 "docs/AGENT_GUIDE.md" = "gpuops/_bundled/agent/docs/AGENT_GUIDE.md"
 "docs/CLI_CONTRACT.md" = "gpuops/_bundled/agent/docs/CLI_CONTRACT.md"
 "docs/PROGRESS.md" = "gpuops/_bundled/agent/docs/PROGRESS.md"
+"docs/COMPUTE.md" = "gpuops/_bundled/agent/docs/COMPUTE.md"
 "docs/CHECKPOINTS.md" = "gpuops/_bundled/agent/docs/CHECKPOINTS.md"
 "docs/JOB_HEALTH.md" = "gpuops/_bundled/agent/docs/JOB_HEALTH.md"
 "docs/NOTIFICATIONS.md" = "gpuops/_bundled/agent/docs/NOTIFICATIONS.md"
@@ -53,6 +54,7 @@ packages = ["src/gpuops"]
 "examples/job.example.json" = "gpuops/_bundled/agent/examples/job.example.json"
 "examples/followup.example.json" = "gpuops/_bundled/agent/examples/followup.example.json"
 "examples/progress.example.py" = "gpuops/_bundled/agent/examples/progress.example.py"
+"examples/compute.example.py" = "gpuops/_bundled/agent/examples/compute.example.py"
 "examples/checkpoint.example.py" = "gpuops/_bundled/agent/examples/checkpoint.example.py"
 
 [tool.hatch.build.targets.sdist]

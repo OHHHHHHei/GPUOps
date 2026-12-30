@@ -65,6 +65,9 @@ output or [ProgressEmitter](examples/progress.example.py). Report the
 initial step, every 10–30 seconds of progress and the final step. Count
 across epochs, use `None` for unknown totals and emit only on global rank
 0. Add instrumentation to an active experiment on its next run.
+When useful model FLOPs are known, rank 0 can also emit [GPUOPS_COMPUTE](docs/COMPUTE.md).
+Read phase throughput and MFU in `job` at `explanation.details.compute`.
+Never infer them from utilization.
 
 Start only requested experiments. Set the prepared, authorized
 `resources.host` and `gpu_count` (default one). Allow automatic allocation
@@ -87,6 +90,11 @@ Insufficient capacity keeps the job queued.
 For memory blockers follow `job`'s `next_action`. On `wait` keep the
 requested peak. On `inspect_gpu_status` check telemetry. On `adjust_resources`
 review candidate hardware. Never understate memory to get scheduled.
+
+Set `metadata.workload` by primary purpose (`training`, `evaluation`, `inference`
+or `other`). For GPU hours use `recap --since 30d --summary --json`.
+Check `partial` and `labeled_percent` before quoting training hours.
+`card_hours` deduplicates overlapping allocations. Do not add category totals.
 
 Describe the comparison with string metadata `purpose`, `variant`, `seed`
 and `result_path`. When known, put the code version in `metadata.revision`

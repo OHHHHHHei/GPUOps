@@ -26,6 +26,8 @@ def test_bundled_agent_files_resolve_the_skill_references() -> None:
         "examples/job.example.json",
         "examples/followup.example.json",
         "examples/progress.example.py",
+        "examples/compute.example.py",
+        "docs/COMPUTE.md",
         "examples/checkpoint.example.py",
     } <= bundled.keys()
     assert all(content.strip() for content in bundled.values())
@@ -50,6 +52,8 @@ def test_source_archive_restores_build_sources_without_installed_caches(tmp_path
             "skills/gpu-infra/SKILL.md",
             "docs/CLI_CONTRACT.md",
             "examples/progress.example.py",
+            "examples/compute.example.py",
+            "docs/COMPUTE.md",
             "docs/CHECKPOINTS.md",
             "docs/JOB_HEALTH.md",
             "examples/checkpoint.example.py",

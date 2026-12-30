@@ -8,7 +8,7 @@ and checkpoints remain in the experiment project. The
 
 ## Release Status
 
-The development branch targets 0.7.5. The [installation guide](../README.md#install)
+The development branch targets 0.7.6. The [installation guide](../README.md#install)
 uses the source checkout until a wheel is published. Find released builds on
 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and check the
 [change log](../CHANGELOG.md) for upgrade constraints.
@@ -25,6 +25,9 @@ controlled real-server execution. Each new server needs its own acceptance check
 - Durable experiment batches with resumable submission and one owner for
   waiting. A project review combines recent history with current jobs, file
   checks, conclusions and decisions even across chats.
+- Project reviews show GPU hours by workload, coverage, time trends and
+  costly failures. Opt-in [compute reports](COMPUTE.md) supply average
+  TFLOP/s and model FLOPs utilization in job details.
 - Per-job queue delay estimates by observed blocker, retained after launch.
   Job details include the last valid structured progress report when available.
 - [Job health](JOB_HEALTH.md) uses per-job activity to report possible

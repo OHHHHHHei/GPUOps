@@ -17,6 +17,8 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from gpuops.compute import PREFIX as COMPUTE_PREFIX
+from gpuops.compute import parse_record as parse_compute
 from gpuops.core.resources import ServerResourceSnapshot
 from gpuops.file_io import atomic_write_bytes
 from gpuops.models import JobRecord, OutputDiskStatus, StrictModel, utc_now
@@ -376,10 +378,12 @@ def _read_log(path: Path, started_at: datetime, now: datetime) -> _Log:
     if not info.st_size:
         return _Log()
     lines = [
-        ANSI.sub("", line) if PROGRESS_PREFIX in line else line
+        ANSI.sub("", line) if PROGRESS_PREFIX in line or COMPUTE_PREFIX in line else line
         for line in content.decode("utf-8", errors="replace").replace("\r", "\n").split("\n")
         if line.strip()
     ]
+    # A compute report is not other output that shows the job moved on.
+    lines = [line for line in lines if parse_compute(line) is None]
     return _Log(
         modified_at=min(now, datetime.fromtimestamp(info.st_mtime, timezone.utc)),
         last_line=lines[-1].strip() if lines else "",

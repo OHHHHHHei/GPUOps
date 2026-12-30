@@ -106,10 +106,10 @@ switches `current`, and starts a Worker. Older release IDs
 remain usable as identifiers for rollback and status.
 A failed switch attempts to restore the prior release and worker.
 
-For 0.7.5, update the controller, Web process, Workers and bundled Skill
+For 0.7.6, update the controller, Web process, Workers and bundled Skill
 together. Let temporary holds finish before restarting a Worker. During a
 rolling upgrade the server accepts the unchanged read-only `watch` request
-from 0.7.3 and 0.7.4 clients. Other release mismatches remain errors.
+from 0.7.3, 0.7.4 and 0.7.5 clients. Other release mismatches remain errors.
 Avoid deploying from the older client.
 Existing records without cancellation details remain valid. After the
 first cancellation written by 0.7.1, a 0.7.0 reader can reject the job

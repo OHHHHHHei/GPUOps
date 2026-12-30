@@ -2,6 +2,7 @@
   "api_version": "gpuops/v1",
   "id": "baseline-seed-42",
   "project": "example",
+  "metadata": {"workload": "training"},
   "command": ["python", "train.py", "--seed", "42"],
   "working_directory": "/srv/experiments/example",
   "resources": {

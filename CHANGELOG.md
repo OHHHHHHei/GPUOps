@@ -2,7 +2,18 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
-## 0.7.5 — Development build
+## 0.7.6 — Development build
+
+- Classify jobs with optional `metadata.workload`. Use `recap --summary` for
+  GPU hours with label coverage. The Web recap shows the time series and
+  links to the three most expensive failed jobs in the selected window.
+- Prefer matching supervisor exit times in recap to exclude Worker downtime.
+- Show optional program-reported TFLOP/s and MFU in job details. The initial
+  dense peak table covers GeForce RTX 3090.
+- Upgrade the CLI, Web, Workers and Skill together. Existing 0.7.3 through
+  0.7.5 waits can continue over the read-only watch interface.
+
+## 0.7.5
 
 - Show estimated capacity after releasing a verified GPU hold in
   `status --json`. With equivalent immediate fit and queue demand, automatic

@@ -1343,3 +1343,48 @@ test("job detail distinguishes a cancellation request from a failure", async () 
   assert.equal(fields["取消原因"], "替换旧配置");
   assert.equal(fields["失败原因"], undefined);
 });
+
+test("recap shows workload unions, filtered costs, a readable trend and failure links", async () => {
+  const app = await dashboard();
+  const from = "2026-12-29T06:00:00Z", to = "2026-12-29T07:00:00Z";
+  const training = { card_hours: 5, job_gpu_hours: 9 };
+  const project = { project: "study", count: 2, needs_user: 0, issues: 1, job_gpu_hours: 9,
+    card_hours: 5, wait_hours: 0, gpu_hours_by_status: { failed: 4 },
+    labeled_percent: 100, by_workload: { training }, notes: [], jobs: [],
+    top_failures: [{ server_id: "gpu01", run_id: "run-a", project: "study", job_gpu_hours: 4 }],
+    trend: [{from, to, card_hours: 5, training_card_hours: 5}] };
+  app.routes.set("/api/v1/recap?since=24h", () => response({
+    from, to, totals: { ...project, count: 5, labeled_percent: 0, by_workload: {unlabeled: {card_hours: 6}} },
+    projects: [project],
+  }));
+  vm.runInContext("setView('recap')", app.context);
+  await new Promise(setImmediate);
+  const root = app.element("recap-overview");
+  assert.match(texts(root), /未见标记/);
+  app.element("recap-project").value = "study";
+  app.element("recap-project").onchange();
+  assert.match(texts(root), /训练去重卡时\s+5.00/);
+  assert.match(texts(root), /已标记 100%/);
+  assert.match(texts(root), /失败作业卡时\s+4.00/);
+  assert.equal(root.querySelector(".usage-training").style.height, "100%");
+  root.querySelector(".usage-bin").onfocus();
+  assert.match(texts(root), /合计 5.00 卡时/);
+  assert.match(texts(root.querySelector(".usage-link")), /study · run-a 4.00/);
+});
+
+test("job reports throughput and MFU with the correct scope and missing data", async () => {
+  const app = await dashboard();
+  const lines = compute => Object.fromEntries(app.context.jobDetailLines(
+    job("r", "", {workload:"training", explanation: {details:{compute}}})));
+  assert.equal(lines()["算力上报"], "未上报");
+  const offline = app.context.jobDetailLines(job("r", "", {detail_error:"explanation unavailable"}));
+  assert.match(Object.fromEntries(offline)["算力上报"], /读取失败，无法判断/);
+  assert.match(lines({issue:"invalid_record"})["算力上报"], /记录无效/);
+  const report = {phase:"train", precision:"bf16", elapsed_seconds: 20, gpu_count: 2,
+    tflops_per_second: 160, tflops_per_second_per_gpu: 80, observed_at:"2026-12-30T00:00:00Z"};
+  const values = lines({...report, mfu_percent:112.7, peak_tflops:142, allows_sharing:true, issue:"above_peak"});
+  assert.equal(values["作业类别"], "训练");
+  assert.match(values["阶段平均吞吐"], /160 TFLOP\/s · 2 卡平均 80/);
+  assert.match(values.MFU, /112.7%.*142.*允许共享.*高于理论峰值/);
+  assert.equal(lines({...report, issue:"peak_unknown"}).MFU, "该型号或精度暂无理论峰值");
+});

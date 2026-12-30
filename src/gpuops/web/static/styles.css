@@ -1365,7 +1365,7 @@ h4 {
 /* Project review is loaded on demand. */
 .recap-toolbar { justify-content: space-between; flex-wrap: wrap; }
 .recap-toolbar h2, .recap-heading h3 { margin: 0; font-size: 15px; color: var(--text); }
-#recap-overview p { color: var(--muted); font-size: 12px; }
+#recap-overview p { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
 .recap-metrics { display: grid; gap: 12px; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 16px; }
 .recap-metric { padding: 14px 18px; color: var(--muted); }
 .recap-metric strong { display: block; font-size: 24px; color: var(--text); font-variant-numeric: tabular-nums; }
@@ -1400,4 +1400,47 @@ h4 {
   .recap-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .recap-job { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .recap-server { text-align: left; }
+}
+
+.recap-usage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 16px 24px;
+  padding: 16px 18px;
+  margin-top: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-heading, .usage-link { display: flex; justify-content: space-between; gap: 6px 12px; align-items: baseline; }
+.usage-heading { flex-wrap: wrap; }
+.usage-heading span, .usage-caption, .usage-category { color: var(--muted); font-size: 12px; }
+.usage-caption { display: block; margin-block: 4px; }
+.usage-category { color: var(--text-2); }
+.usage-bars {
+  height: 62px;
+  display: flex;
+  align-items: stretch;
+  margin-top: 12px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(var(--divider) 1px, transparent 1px) 0 0 / 100% 50%;
+}
+.usage-bin { display: flex; flex: 1; align-items: end; justify-content: center; min-width: 0; }
+.usage-bar, .usage-training { display: block; width: 100%; border-radius: 3px 3px 0 0; }
+.usage-bar { display: flex; align-items: end; width: 78%; max-width: 56px; background: color-mix(in srgb, var(--accent) 42%, var(--surface)); }
+.usage-training { background: var(--accent); }
+.usage-bin:hover, .usage-bin:focus-visible { background: var(--accent-soft); }
+.usage-losses { border-left: 1px solid var(--divider); padding-left: 24px; }
+.usage-link {
+  border: none;
+  width: 100%;
+  padding: 5px 0;
+  font: inherit;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.usage-link:hover { color: var(--accent); text-decoration: underline; }
+.usage-link span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 760px) {
+  .recap-usage { grid-template-columns: minmax(0, 1fr); }
+  .usage-losses { border-left: 0; padding-left: 0; border-top: 1px solid var(--divider); padding-top: 12px; }
 }

@@ -140,6 +140,8 @@ def test_time_window_shared_accounting_and_cross_host_identity(tmp_path):
         "counts": {"queued": 1, "failed": 1, "running": 1, "succeeded": 1},
         "issues": 3,
         "job_gpu_hours": 27,
+        "by_workload": {"unlabeled": {"count": 4, "card_hours": 26, "job_gpu_hours": 27}},
+        "labeled_percent": 0,
         "card_hours": 26,
         "sharing_allowed_gpu_hours": 24,
         "gpu_hours_by_status": {"succeeded": 2, "failed": 1, "running": 24, "queued": 0},
@@ -226,6 +228,15 @@ def test_cli_and_web_read_same_filtered_fleet(monkeypatch, tmp_path, capsys):
     assert main(["recap", "--since", "2h", "--project", "alpha", "--json", "--full"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result.pop("ok") and result["totals"]["count"] == 1
+    assert main(["recap", "--since", "2h", "--project", "alpha", "--json", "--summary"]) == 0
+    compact = json.loads(capsys.readouterr().out)
+    assert compact["ok"] and compact["totals"]["count"] == 1
+    assert compact["projects"][0]["project"] == "alpha"
+    assert '"jobs"' not in json.dumps(compact) and '"notes"' not in json.dumps(compact)
+    assert not {"next_offset", "trend", "top_failures"} & compact.keys()
+    for flag in (["--full"], ["--limit", "2"], ["--offset", "0"]):
+        assert main(["recap", "--summary", "--json", *flag]) != 0
+        assert "invalid_argument" in capsys.readouterr().out
     provider = ControlDashboardProvider(DemoProvider(), fleet, [A], clock=lambda: NOW)
     client = TestClient(create_app(provider))
     assert client.get("/api/v1/recap?since=2h&project=alpha").json() == result
@@ -249,3 +260,114 @@ def test_invalid_window_does_not_contact_servers(tmp_path):
     with pytest.raises(ValueError):
         asyncio.run(collect_recap(fleet, [A], since="9999999d"))
     assert not fleet.calls
+
+
+def test_workload_unions_cross_projects_midnight_and_include_failed_retries(tmp_path):
+    training = job("train", start=15, finish=10, shared=True)
+    retry = job("again", "second", start=14, finish=10, status="failed", shared=True)
+    evaluation = job("eval", start=13, finish=9, shared=True)
+    for run in (training, retry):
+        run.spec.metadata["workload"] = "training"
+    evaluation.spec.metadata["workload"] = "evaluation"
+    fleet = Fleet({A: [training, retry, evaluation]}, tmp_path)
+    data = asyncio.run(collect_recap(fleet, [A], since="3d", now=NOW, state_root=tmp_path))
+    totals = data["totals"]
+    assert (totals["card_hours"], totals["job_gpu_hours"], totals["labeled_percent"]) == (
+        6,
+        13,
+        100,
+    )
+    assert totals["by_workload"] == {
+        "training": {"count": 2, "card_hours": 5, "job_gpu_hours": 9},
+        "evaluation": {"count": 1, "card_hours": 4, "job_gpu_hours": 4},
+    }
+    assert totals["gpu_hours_by_status"]["failed"] == 4
+    assert sorted(p["card_hours"] for p in data["projects"]) == [4, 6]
+    assert [p["card_hours"] for p in data["trend"]] == [0, 0, 5, 1]
+    assert [p["training_card_hours"] for p in data["trend"]] == [0, 0, 5, 0]
+    assert data["top_failures"] == [
+        {"project": "second", "run_id": "again", "server_id": A.server_id, "job_gpu_hours": 4}
+    ]
+    assert data["trend"][0]["from"] == data["from"] and data["trend"][-1]["to"] == data["to"]
+    assert {row["workload"] for p in recap_view(data, 0, 10)["projects"] for row in p["jobs"]} == {
+        "training",
+        "evaluation",
+    }
+
+
+def test_cost_ranking_uses_clipped_multigpu_time_and_label_coverage(tmp_path):
+    from gpuops.cli_output import recap_summary_view
+    from gpuops.models import UnsupportedSubmissionOptions, validate_new_submission
+
+    records = [job(f"f{i}", start=i + 1, finish=1, status="failed") for i in range(1, 5)]
+    multi = job("multi", start=3, finish=1, status="failed", cards=2)
+    multi.spec.metadata["workload"] = "inference"
+    validate_new_submission(multi.spec)
+    records[0].spec.metadata["workload"] = "invalid"
+    with pytest.raises(UnsupportedSubmissionOptions, match="metadata.workload"):
+        validate_new_submission(records[0].spec)
+    fleet = Fleet({A: [multi, *records], B: []}, tmp_path)
+    fleet.offline.add(B)
+    data = asyncio.run(collect_recap(fleet, [A, B], since="4h", now=NOW, state_root=tmp_path))
+    assert [r["run_id"] for r in data["top_failures"]] == ["multi", "f3", "f4"]
+    assert [r["job_gpu_hours"] for r in data["top_failures"]] == [4, 3, 3]
+    compact = recap_summary_view(data)
+    assert compact["partial"] and compact["errors"][0]["server_id"] == B.server_id
+    assert compact["projects"][0]["failed_job_gpu_hours"] == 13
+    assert compact["totals"]["labeled_percent"] == 30.77
+    assert compact["totals"]["by_workload"]["unlabeled"]["job_gpu_hours"] == 9
+    assert len(data["trend"]) == 4 and sum(t["card_hours"] for t in data["trend"]) == 5
+    assert "multi" not in json.dumps(compact)
+
+
+def test_summary_prefers_union_excludes_zero_cost_failures_and_skips_charts(tmp_path):
+    from gpuops.cli_output import recap_summary_view
+
+    members = [
+        job("first", shared=True),
+        job("second", shared=True),
+        job("prestart", start=None, finish=0, status="failed"),
+    ]
+    for r in members:
+        r.spec.metadata["workload"] = "training"
+    fleet = Fleet({A: members}, tmp_path)
+
+    def fetch(charts):
+        return asyncio.run(
+            collect_recap(
+                fleet, [A], since="367d", now=NOW, state_root=tmp_path, include_charts=charts
+            )
+        )
+
+    value = fetch(True)
+    points = value["trend"]
+    assert 1 < len(points) <= 91 and points[-1]["to"] == NOW.isoformat()
+    assert not value["top_failures"]
+    with patch("gpuops.recap._trend", side_effect=AssertionError):
+        compact = recap_summary_view(fetch(False))
+    p = compact["projects"][0]
+    assert p["training_card_hours"] == 1 and p["job_gpu_hours"] == 2
+    assert "failed_job_gpu_hours" not in p
+    assert compact == recap_summary_view(value)
+
+
+def test_label_coverage_zero_is_never_negative_after_regrouping_status():
+    from gpuops.recap import _account
+
+    # The same 0.6 seconds add up differently by status and per individual job.
+    row = dict(
+        server_id="gpu01",
+        _span=None,
+        issues=[],
+        status="succeeded",
+        allows_sharing=False,
+        wait_seconds=0,
+    )
+    totals = _account(
+        [
+            {**row, "gpu_seconds": 0.1},
+            {**row, "status": "failed", "gpu_seconds": 0.1},
+            {**row, "gpu_seconds": 0.4},
+        ]
+    )
+    assert str(totals["labeled_percent"]) == "0.0"

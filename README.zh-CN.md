@@ -10,7 +10,7 @@ GPUOps 负责运行已经准备好的实验命令。实验项目负责代码、�
 
 ## 安装
 
-控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.5 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.6 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
@@ -98,9 +98,14 @@ gpuops batch BATCH_ID --json
 gpuops batch resume BATCH_ID --json  # 仅在中断或接收状态不明时使用
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
+gpuops recap --since 30d --summary --json
 ```
 
 分次提交同一组对照实验时，首次就用 `gpuops submit baseline.json --batch comparison-01 --json` 创建新批次。后续在同一控制端沿用这个批次名，可以跨服务器。每次 `submit` 都会增加新作业。提交中断时用 `batch resume`，它沿用原始清单和 ID，已接收的作业即使运行失败也不会重跑。
+
+提交时按主要用途填 `metadata.workload`，可选 `training`、`evaluation`、`inference`、`other`。在项目回顾中查看去重卡时趋势、训练卡时、标记覆盖率和消耗最高的三个失败作业。失败和重跑也会消耗卡时。旧作业未标记时，训练卡时只代表已知部分。[统计口径](docs/CLI_CONTRACT.md#workload-accounting)
+
+训练程序可从下一轮开始按[示例](examples/compute.example.py)上报全局累计模型 FLOPs。作业详情显示阶段平均 TFLOP/s、每卡均值和已知硬件峰值下的 MFU。详见[上报说明](docs/COMPUTE.md)。
 
 如果知道代码版本，可填入 `metadata.revision`。作业、批次和回顾的摘要以 `code_revision` 显示它。`gpuops job RUN_ID --json` 在 `explanation.details` 中提供失败线索 `failure` 和逐卡显存观测 `memory_peaks`。峰值是下界，需同时查看样本数和最长间隔。
 

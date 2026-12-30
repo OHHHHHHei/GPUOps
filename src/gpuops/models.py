@@ -232,12 +232,17 @@ class JobSpec(StrictModel):
         return value
 
 
+WORKLOADS = ("training", "evaluation", "inference", "other")
+
+
 def experiment_fields(spec: JobSpec) -> dict[str, str]:
     fields: dict[str, str] = {
         key: spec.metadata[key]
         for key in ("purpose", "variant", "seed", "result_path")
         if key in spec.metadata
     }
+    if (workload := spec.metadata.get("workload")) in WORKLOADS:
+        fields["workload"] = workload
     if batch_id := spec.metadata.get("gpuops.batch_id"):
         fields["batch_id"] = batch_id
     if revision := spec.metadata.get("revision"):
@@ -252,6 +257,10 @@ class UnsupportedSubmissionOptions(ValueError):
 def validate_new_submission(spec: JobSpec) -> None:
     """Reject parsed options that the current submission path cannot honor."""
 
+    if "workload" in spec.metadata and spec.metadata["workload"] not in WORKLOADS:
+        raise UnsupportedSubmissionOptions(
+            f"metadata.workload must be one of {', '.join(WORKLOADS)}"
+        )
     email_policy = spec.metadata.get(JOB_EMAIL_POLICY_KEY, "default")
     if email_policy not in JOB_EMAIL_POLICIES:
         allowed = ", ".join(repr(value) for value in sorted(JOB_EMAIL_POLICIES))

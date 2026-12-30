@@ -8,6 +8,7 @@ import statistics
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from gpuops.compute import parse_record as parse_compute
 from gpuops.progress import ANSI
 from gpuops.web.structured_progress import estimate as estimate_structured
 
@@ -121,7 +122,11 @@ def _collect_plain_log_evidence(
     epoch_durations: list[tuple[int, float, int]] = []
     bar: tuple[re.Match[str], float | None, int] | None = None
     training_finished = False
-    lines = [line for line in re.split(r"[\r\n]+", content) if line.strip()]
+    lines = [
+        line
+        for line in re.split(r"[\r\n]+", content)
+        if line.strip() and parse_compute(line) is None
+    ]
     for line_index, line in enumerate(lines):
         timestamp = _timestamp(line.strip(), sample["utc_offset_seconds"])
         if timestamp is not None and timestamp < process["started_at"] - 2:

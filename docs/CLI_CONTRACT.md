@@ -10,8 +10,8 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.5 server also
-accepts 0.7.3 and 0.7.4 `watch` to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.6 server also
+accepts 0.7.3, 0.7.4 and 0.7.5 `watch` to preserve in-flight waits. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -124,7 +124,7 @@ printed as human-readable text on stderr.
 | `batch resume ID` | `batch_id`, `submissions[]` | Reconcile unresolved receipts and submit unattempted jobs. |
 | `batch note ID --summary TEXT [--needs-user]` | `batch_id`, `note_at`, `needs_user` | Replace the local conclusion and decision flag. |
 | `wait --batch ID` | `batch_id`, `jobs[]`, `skipped_indices`, `pending_run_ids` | Wait for the accepted members. |
-| `recap [--since 24h] [--project NAME] [--server ID]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions and GPU hours. |
+| `recap [--since 24h] [--project NAME] [--server ID] [--summary]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions and GPU hours. |
 | `wait RUN_ID ...` | `ok`, `all_terminal`, `pending_run_ids`, `jobs[]` | Wait in this process for the requested jobs. |
 | `watch RUN_ID ...` or `watch --batch ID` | `ok`, `all_terminal`, `jobs[]` | Read selected states and allocations. Add `--until-change` for the next status change. |
 | `queue` | `ok`, `outcome`, `view: "active"`, `servers[]` with `server_id`, `online`, `jobs` | Active summaries only; a failed server carries its error rather than proving an empty queue. |
@@ -444,6 +444,9 @@ Active states are `queued`, `leased`, `starting`, `running`, and
 `job.status` determines completion. `job RUN_ID --json` can also include the
 last reported step in `explanation.details.progress`, even on failure.
 See [job progress](PROGRESS.md#job-query) for freshness and phase ETA.
+When the program emits [compute records](COMPUTE.md), `explanation.details.compute`
+gives the phase average in TFLOP/s, the per-card mean and, for known peaks, MFU.
+These values are local to one job. Recap never reads training logs.
 
 `cancel RUN_ID --reason TEXT` saves `cancel_requested_at` and the optional
 `cancel_reason` in the same queue write as the first accepted cancellation.
@@ -590,8 +593,46 @@ this union independently, so adding projects can overcount fleet occupancy.
 Status and server breakdowns count per-job GPU hours. These are managed
 allocations, independent of utilization or power. `wait_hours` sums time from
 submission to start or, if never started, the end of the observed interval.
-The Worker records `finished_at` when it observes completion. If it was
-offline, card hours can include time until it recovered.
+Recap prefers the supervisor's actual exit time when it matches this run and
+launch, and falls between start and observed completion. The queue, history
+and history cursors retain their original timestamps. Without a matching
+result, the Worker observation time may include downtime. If a matching
+supervisor reports exit before the queue catches up, `supervisor_exited_at`
+stops the accounting clock. The job keeps its queue status until reconciliation.
+An unavailable Worker with such exits produces a partial report. After recovery
+an older failure may fall outside the requested window because its true end
+time is used. Widen the window to include the outage.
+
+### Workload accounting
+
+Set optional `metadata.workload` to `training`, `evaluation`, `inference` or
+`other`. New submissions reject other values. Recap groups old unknown and
+absent labels under `unlabeled`. One label covers the entire job including
+validation inside training. Submit a separate evaluation for distinct accounting.
+Retries and failed attempts consume time and count individually.
+
+`totals.by_workload` and each full project map observed labels to `count`,
+`card_hours` and `job_gpu_hours`. Each label applies the device union separately.
+A training and an evaluation job sharing a card for one hour each contribute
+one hour to their own category and one hour to the overall total.
+`labeled_percent` is the share of summed job GPU hours with a known label,
+undefined without running time. Until coverage is complete, reported training
+hours are a lower bound on tagged and untagged training combined.
+
+Use `gpuops recap --since 30d --summary --json` for whole-window totals and
+a compact row for each project with jobs, omitting jobs, notes and charts.
+Project rows include `training_card_hours` when labeled training exists
+and `failed_job_gpu_hours` for positive failure cost. Undefined coverage is
+omitted. The same partial-result and exit rules apply. This excludes `--full`,
+`--limit` and `--offset`.
+
+The Web response and `--full` include `top_failures` and `trend` at the root
+and on each project. They rank up to three failures with positive windowed
+job GPU hours. Each trend point reports `card_hours` and `training_card_hours`
+for its own half-open UTC interval. Windows up to 48 hours use clock hours,
+then calendar days, grouping longer windows into at most 91 buckets. The two
+edge intervals can be shorter. A zero for tagged training says nothing about
+unlabeled jobs.
 
 `batch note ID --summary TEXT --needs-user` and `followup complete EVENT_ID
 --summary TEXT --needs-user` flag a decision. Replace the batch note without

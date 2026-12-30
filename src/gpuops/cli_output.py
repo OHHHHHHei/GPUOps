@@ -6,6 +6,8 @@ import argparse
 import json
 from typing import Any
 
+from gpuops.models import WORKLOADS
+
 Row = dict[str, Any]
 PAGE_SIZE = 10
 
@@ -118,6 +120,8 @@ def compact_job(record: Row, *, detail: bool) -> Row:
         return job
     job.update(pick(record, "created_at"))
     spec = record["spec"]
+    if (workload := spec["metadata"].get("workload")) in WORKLOADS:
+        job["workload"] = workload
     if revision := spec["metadata"].get("revision"):
         job["code_revision"] = revision
     job["spec"] = pick(spec, "id", "project", "working_directory")
@@ -202,7 +206,7 @@ def outcomes_view(rows: list[Row], *, key: str = "jobs") -> Row:
     items = [outcome_view(row) for row in rows]
     result: Row = {key: items}
     if len(items) > 1:
-        for field in ("remote_workspace", "purpose", "batch_id", "code_revision"):
+        for field in ("remote_workspace", "purpose", "batch_id", "code_revision", "workload"):
             first = items[0].get(field)
             if first and all(item.get(field) == first for item in items):
                 result[field] = first
@@ -216,7 +220,15 @@ def interim_job(row: Row) -> Row:
     result = outcome_view(row)
     if result.get("status") in {"failed", "cancelled", "cancel_requested"}:
         return result
-    for key in ("remote_workspace", "purpose", "variant", "seed", "batch_id", "code_revision"):
+    for key in (
+        "remote_workspace",
+        "purpose",
+        "variant",
+        "seed",
+        "batch_id",
+        "code_revision",
+        "workload",
+    ):
         result.pop(key, None)
     if not result.get("result_path_reused"):
         result.pop("result_path", None)
@@ -238,6 +250,37 @@ def preview(row: Row, key: str) -> Row:
     if text and len(text) > 160:
         return {**row, key: text[:160], key + "_truncated": True}
     return row
+
+
+def recap_summary_view(payload: Row) -> Row:
+    """Whole-window accounting only, independent of job and note pagination."""
+    projects = []
+    for project in payload["projects"]:
+        if not project["count"]:
+            continue
+        entry = pick(project, "project", "count", "card_hours", "job_gpu_hours")
+        if training := project["by_workload"].get("training"):
+            entry["training_card_hours"] = training["card_hours"]
+        if project["labeled_percent"] is not None:
+            entry["labeled_percent"] = project["labeled_percent"]
+        if failed := project["gpu_hours_by_status"].get("failed"):
+            entry["failed_job_gpu_hours"] = failed
+        projects.append(entry)
+    return {
+        **pick(payload, "from", "to", "partial", "errors", "invalid_local_records"),
+        "totals": pick(
+            payload["totals"],
+            "count",
+            "counts",
+            "card_hours",
+            "job_gpu_hours",
+            "by_workload",
+            "labeled_percent",
+            "gpu_hours_by_status",
+            "gpu_hours_by_server",
+        ),
+        "projects": projects,
+    }
 
 
 def recap_view(payload: Row, offset: int, limit: int) -> Row:
@@ -286,6 +329,8 @@ def recap_view(payload: Row, offset: int, limit: int) -> Row:
             "name",
             "variant",
             "code_revision",
+            "workload",
+            "supervisor_exited_at",
             "status",
             "exit_code",
             "cancel_requested_at",
@@ -307,7 +352,7 @@ def recap_view(payload: Row, offset: int, limit: int) -> Row:
     for name, note in notes[offset : offset + limit]:
         groups[name]["notes"].append(preview(note, "summary"))
     return {
-        **payload,
+        **{k: v for k, v in payload.items() if k not in {"trend", "top_failures"}},
         "projects": list(groups.values()),
         "next_offset": page_info(max(len(jobs), len(notes)), offset, limit)["next_offset"],
     }
@@ -363,6 +408,8 @@ def control_view(args: argparse.Namespace, payload: Row) -> Row:
             servers.append(host)
         return {**payload, "servers": servers}
     if command == "recap":
+        if getattr(args, "summary", False):
+            return recap_summary_view(payload)
         return recap_view(payload, args.offset or 0, args.limit or PAGE_SIZE)
     if "batches" in payload:
         batches = payload["batches"]

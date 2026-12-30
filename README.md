@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.5 is in development. Install this checkout with the Web
+machine. Version 0.7.6 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -121,6 +121,7 @@ gpuops batch BATCH_ID --json
 gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
+gpuops recap --since 30d --summary --json
 ```
 
 For a comparison submitted in stages, create a named batch with
@@ -132,7 +133,14 @@ Choose one native wait or one registered follow-up for the group.
 Use string fields in `metadata` to pass the purpose, variant, seed and an
 independent result path for each run. Include `metadata.revision` when you
 know the code version. Summaries call this `code_revision`. For example, use
-`{"purpose":"Compare loss","variant":"baseline","seed":"7","result_path":"out/base-7.json"}`.
+`{"workload":"training","purpose":"Compare loss","variant":"baseline","seed":"7","result_path":"out/base-7.json"}`.
+Set `metadata.workload` to `training`, `evaluation`, `inference` or `other`.
+In [usage totals](docs/CLI_CONTRACT.md#workload-accounting), check label
+coverage before reporting training GPU hours. The project recap plots
+deduplicated time and links the three costliest failures. Jobs that emit
+[compute records](docs/COMPUTE.md) also show average TFLOP/s and, when
+the hardware peak is known, MFU in the job details.
+
 On a rerun, change both the program's output destination and `result_path`.
 Changing the working directory leaves an absolute output path unchanged.
 In `gpuops job RUN_ID --json`, inspect `explanation.details.failure` for

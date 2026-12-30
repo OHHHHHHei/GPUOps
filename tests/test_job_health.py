@@ -186,6 +186,54 @@ def test_silence_becomes_a_possible_stall_and_recovers(server: Server) -> None:
     assert server.run(1).status == "active"
 
 
+@pytest.mark.parametrize("order", ["compute first", "progress first"])
+@pytest.mark.parametrize(
+    ("precision", "status"),
+    # An invalid report is ordinary output, like an invalid progress record.
+    [("bf16", "possibly_stalled"), (None, "active")],
+)
+def test_compute_reports_do_not_hide_stuck_progress(
+    server: Server, order: str, precision: str | None, status: str
+) -> None:
+    def compute() -> None:
+        value = {
+            "phase": "training",
+            "flops": 1e15,
+            "elapsed_seconds": 60.0,
+            "timestamp": server.now.timestamp(),
+            "precision": precision,
+        }
+        server.log("\x1b[0mGPUOPS_COMPUTE " + json.dumps(value))
+
+    server.progress(10)
+    server.run(1)
+    for _ in range(40):
+        if order == "compute first":
+            compute()
+        server.progress(20)
+        if order == "progress first":
+            compute()
+        health = server.run(1, busy=LEADER)
+    # The last line decides, so an invalid report before progress changes nothing.
+    assert health.status == ("possibly_stalled" if order == "compute first" else status)
+
+
+def test_other_output_before_a_compute_report_still_counts(server: Server) -> None:
+    value = {
+        "phase": "training",
+        "flops": 1e15,
+        "elapsed_seconds": 60.0,
+        "timestamp": START.timestamp(),
+        "precision": "bf16",
+    }
+    server.progress(20)
+    for _ in range(40):
+        server.log("evaluating")
+        server.log("GPUOPS_COMPUTE " + json.dumps(value))
+        health = server.run(1, busy=LEADER)
+    assert health.status == "active"
+
+
 def test_idle_wakeups_are_not_activity(server: Server) -> None:
     for _ in range(25):
         server.cpu[LEADER] += 1

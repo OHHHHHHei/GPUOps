@@ -625,8 +625,16 @@ def test_stalled_path_does_not_block_or_hide_other_results(tmp_path, monkeypatch
             "spec": fast.spec.model_copy(update={"metadata": {"result_path": "/z"}}),
         }
     )
-    values = observe_jobs([slow, fast], None)
+    later = fast.model_copy(
+        update={
+            "run_id": "later",
+            "spec": fast.spec.model_copy(update={"metadata": {"result_path": "/zz"}}),
+        }
+    )
+    monkeypatch.setattr(observation, "RECAP_PROBE_BATCH", 2)
+    values = observation.observe_jobs([slow, fast, later], None, tmp_path, batch_paths=True)
     assert values["run"]["result"]["status"] == "missing"
+    assert values["later"]["result"]["status"] == "missing"
     assert values["slow"]["result"]["status"] == "unavailable"
     assert "in time" in values["slow"]["result"]["message"]
 
@@ -644,6 +652,7 @@ def test_probe_failure_keeps_the_rest_of_the_query(tmp_path, monkeypatch) -> Non
         assert reason in values["result"]["message"]
         shown = rpc.show({"run_id": "run", "explain": True})
         assert shown["explanation"]["details"]["observation"] == values
+        assert shown["explanation"]["next_action"] == "inspect_logs"
 
     # The script is missing here, so the process exits without an answer.
     with monkeypatch.context() as patch:
@@ -724,7 +733,30 @@ def test_show_and_watch_return_the_same_observation(tmp_path, heartbeat, expecte
 
     shown = rpc.show({"run_id": "run", "explain": True})
     assert shown["explanation"]["details"]["observation"] == watched["run"]
+    assert shown["explanation"]["next_action"] == "inspect_logs"
     assert "explanation" not in rpc.show({"run_id": "run"})
+
+
+def test_result_guidance_waits_for_success_and_checks_freshness(tmp_path, monkeypatch) -> None:
+    sample = JobHealth(status="active", message="Training.").model_dump(mode="json")
+    rpc = running_rpc(tmp_path, {"job_health": {"run": sample}})
+    path = tmp_path / "metrics.json"
+
+    def action() -> str:
+        return rpc.show({"run_id": "run", "explain": True})["explanation"]["next_action"]
+
+    assert action() == "wait"
+    write(path, 60)
+    assert action() == "wait"  # Output from a running job is still provisional.
+    rpc.queue.transition("run", JobStatus.SUCCEEDED, now=START + timedelta(hours=1), exit_code=0)
+    assert action() == "read_result"
+    for offset in (-60, 4000):
+        write(path, offset)
+        assert action() == "verify_result"
+    path.unlink()
+    assert action() == "verify_result"
+    monkeypatch.setattr(observation, "_probe", lambda paths: {str(path): {"error": "offline"}})
+    assert action() == "verify_result"
 
 
 def test_show_and_watch_return_history_after_the_job_ends(tmp_path) -> None:
@@ -732,6 +764,9 @@ def test_show_and_watch_return_history_after_the_job_ends(tmp_path) -> None:
     job = record(status=JobStatus.SUCCEEDED)
     rpc.queue.jobs_directory.joinpath("run.json").write_text(job.model_dump_json())
     assert rpc.watch({"run_ids": ["run"]})["observations"] == {}
+    assert (
+        rpc.show({"run_id": "run", "explain": True})["explanation"]["next_action"] == "inspect_logs"
+    )
     events = [
         {"status": status, "message": "Seen.", "observed_at": "2026-12-01T08:20:00Z"}
         for status in ("possibly_stalled", "active")

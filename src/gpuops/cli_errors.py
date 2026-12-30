@@ -6,16 +6,44 @@ import shlex
 import sys
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from gpuops.cli_output import print_json
 from gpuops.control import HostSelectionError, SubmissionConflict
+from gpuops.models import (
+    JOB_EMAIL_POLICY_KEY,
+    JobSpec,
+    OutputDiskRequest,
+    ResourceRequest,
+    RuntimeSpec,
+    ScheduleSpec,
+    UnsupportedSubmissionOptions,
+)
+
+_MANIFEST_SECTIONS: dict[tuple[str | int, ...], type[BaseModel]] = {
+    (): JobSpec,
+    ("resources",): ResourceRequest,
+    ("resources", "output_disk"): OutputDiskRequest,
+    ("runtime",): RuntimeSpec,
+    ("schedule",): ScheduleSpec,
+}
 
 
 class CommandError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _manifest_location(loc: tuple[str | int, ...], kind: str) -> tuple[str | int, ...]:
+    """Keep schema paths and list indices, excluding user-defined map keys."""
+    if kind == "extra_forbidden" and loc != ("tracking",):  # Public legacy field.
+        return loc[:-1]
+    if loc[:2] == ("runtime", "environment"):
+        return loc[:2]
+    if len(loc) > 1 and loc[0] == "metadata" and loc[1] not in ("workload", JOB_EMAIL_POLICY_KEY):
+        return loc[:1]
+    return loc
 
 
 def error_payload(
@@ -43,15 +71,35 @@ def error_payload(
             code = "invalid_argument"
         else:
             code = "operation_failed"
+    payload: dict[str, Any] = {"ok": False, "error_code": code}
     if isinstance(error, ValidationError):
-        issues = error.errors(include_input=False, include_url=False, include_context=False)
+        issues: list[dict[str, Any]] = [
+            dict(item)
+            for item in error.errors(include_input=False, include_url=False, include_context=False)
+        ]
+        if code == "invalid_manifest":
+            for issue in issues:
+                issue["loc"] = _manifest_location(issue["loc"], issue["type"])
+                if issue["type"] == "extra_forbidden":
+                    section = _MANIFEST_SECTIONS.get(issue["loc"])
+                    if section:
+                        issue["allowed"] = list(section.model_fields)
+            payload["validation_errors"] = issues
         details = [
             f"{'.'.join(map(str, issue['loc'])) or 'input'}: {issue['msg']}" for issue in issues
         ]
-        message = f"{len(details)} validation error(s): " + "; ".join(details)
+        payload["error"] = f"{len(details)} validation error(s): " + "; ".join(details)
     else:
-        message = str(error)
-    payload: dict[str, Any] = {"ok": False, "error": message, "error_code": code}
+        payload["error"] = str(error)
+        if isinstance(error, UnsupportedSubmissionOptions):
+            payload["validation_errors"] = [
+                {
+                    "loc": ["metadata", error.key],
+                    "type": "enum",
+                    "msg": str(error),
+                    "allowed": error.allowed,
+                }
+            ]
     identity = getattr(error, "run_id", None) or run_id
     if identity is not None:
         payload["run_id"] = identity
@@ -82,6 +130,10 @@ def print_error(payload: dict[str, Any], *, as_json: bool) -> None:
         print_json(payload)
         return
     print(f"gpuops: {payload['error']}", file=sys.stderr)
+    for issue in payload.get("validation_errors", []):
+        if issue["type"] == "extra_forbidden" and issue.get("allowed"):
+            section = ".".join(map(str, issue["loc"])) or "job"
+            print(f"Allowed fields for {section}: {', '.join(issue['allowed'])}", file=sys.stderr)
     if payload.get("run_id"):
         print(f"run_id: {payload['run_id']}", file=sys.stderr)
     if payload.get("recovery_command"):

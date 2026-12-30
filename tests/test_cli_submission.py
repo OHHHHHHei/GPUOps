@@ -175,6 +175,10 @@ def test_invalid_manifest_never_reports_accepted(submission_context, capsys):
     assert main(["submit", str(manifest), "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["error_code"] == "invalid_manifest"
+    assert any(
+        item["loc"] == ["command"] and item["type"] == "missing"
+        for item in payload["validation_errors"]
+    )
     assert payload["submission_state"] == "not_accepted"
 
 
@@ -404,15 +408,31 @@ def test_corrupt_existing_journal_does_not_mean_manifest_rejected(
     assert payload["run_id"] == "prior-run"
 
 
-def test_unsupported_new_options_are_definitively_rejected(submission_context, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "key,allowed",
+    [
+        ("gpuops.email", ["default", "off"]),
+        ("workload", ["training", "evaluation", "inference", "other"]),
+    ],
+)
+def test_unsupported_new_options_are_definitively_rejected(
+    submission_context, monkeypatch, capsys, key, allowed
+):
     journal, spec, manifest = submission_context
-    spec.metadata["gpuops.email"] = "disabled"
+    spec.metadata[key] = "sensitive-option"
     manifest.write_text(spec.model_dump_json())
+    assert main(["validate", str(manifest), "--json"]) == 2
+    validation = json.loads(capsys.readouterr().out)
     monkeypatch.setattr("gpuops.transport.SshWorkerTransport", lambda: object())
     assert main(["submit", str(manifest), "--run-id", "new-run", "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["submission_state"] == "not_accepted"
-    assert payload["error_code"] == "unsupported_option"
+    assert payload["error_code"] == validation["error_code"] == "unsupported_option"
+    assert payload["validation_errors"] == validation["validation_errors"]
+    (issue,) = payload["validation_errors"]
+    assert issue["loc"] == ["metadata", key] and issue["type"] == "enum"
+    assert issue["allowed"] == allowed
+    assert "sensitive-option" not in json.dumps(payload)
     assert journal.get("new-run") is None
 
 

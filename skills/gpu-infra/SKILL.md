@@ -1,6 +1,6 @@
 ---
 name: gpu-infra
-description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, checkpoint disk protection, progress estimates, recovery, cancellation, or returning to the original chat when experiments finish.
+description: Inspect GPU resources and manage queued experiments on registered Linux NVIDIA servers through GPUOps. Use for GPU status, process ownership, submission, queues, managed logs, checkpoint disk protection, training progress, TFLOP/s and MFU reporting, recovery, cancellation, or returning to the original chat when experiments finish.
 ---
 
 # GPU Infra
@@ -32,13 +32,14 @@ Start with the small JSON view. On `gpuops.cli/v2`:
   `followup list`, continue with `--offset` from `next_offset`. Keep filters.
   Check partial results and offline hosts before concluding a job is missing.
 - `job RUN_ID --json` shows status, blockers and next action. Check
-  `explanation.details.progress` for the last step and phase ETA, and
+  `explanation.details.progress` for the last step and `eta_status`, and
   `queue_wait` for past delays. On failure, check `failure` and `next_action`.
   Per-card `memory_peaks` are observed lower bounds. Check samples and gaps.
   A null peak means missing evidence. Never reduce a request from this alone.
   Use `--full` for commands or environment. Queued jobs may have no log.
-  After launch, start with `logs RUN_ID --json`
-  (4 KiB). If truncated and the original error is missing, increase
+  For results, follow `read_result` or `verify_result` and inspect the artifact.
+  `logs RUN_ID --json` hides valid reports before taking 4 KiB. Add `--full`
+  for raw lines. If truncated and the original error is missing, increase
   `--tail-bytes` to 16384, then 65536. Later ranks may only show secondary
   errors. For `console_incomplete`, check artifacts for missing evidence.
 
@@ -46,7 +47,8 @@ Start with the small JSON view. On `gpuops.cli/v2`:
 
 Prepare the experiment's code, environment, data, and checkpoints on the chosen
 server before submitting. Use a `gpuops/v1` manifest with an argv command and an
-absolute remote `working_directory`.
+absolute remote `working_directory`. See `schema job --json` for fields. On
+rejection use `validation_errors[].loc` and any `allowed` choices.
 
 For checkpoints, use [both disk protections](docs/CHECKPOINTS.md).
 When the directory and size are known, set `resources.output_disk.directory`
@@ -59,15 +61,25 @@ For single-file saves, copy [the helper](examples/checkpoint.example.py)
 as `checkpoint_saving.py` and wrap the training code's save call. Coordinate
 distributed retries across ranks. A manifest alone cannot protect the write.
 
-When preparing training code, emit [`GPUOPS_PROGRESS`](docs/PROGRESS.md)
-on stdout from the loop or a public trainer callback. Reuse structured
-output or [ProgressEmitter](examples/progress.example.py). Report the
-initial step, every 10–30 seconds of progress and the final step. Count
-across epochs, use `None` for unknown totals and emit only on global rank
-0. Add instrumentation to an active experiment on its next run.
-When useful model FLOPs are known, rank 0 can also emit [GPUOPS_COMPUTE](docs/COMPUTE.md).
-Read phase throughput and MFU in `job` at `explanation.details.compute`.
-Never infer them from utilization.
+**Before submitting training**, check the training loop or trainer callbacks
+for both reports. Reuse existing emitters. Where code changes are authorized,
+add missing reports by default. Only global rank 0 writes them to stdout.
+
+- [`GPUOPS_PROGRESS`](docs/PROGRESS.md) — use [ProgressEmitter](examples/progress.example.py)
+  at the start, every 10–30 seconds and at the end. Count steps across epochs.
+  Use `None` for an unknown total.
+- [`GPUOPS_COMPUTE`](docs/COMPUTE.md) — when useful model FLOPs can be counted
+  reliably, use [ComputeEmitter](examples/compute.example.py) alongside progress.
+  Count all ranks once, report the actual precision and restart both FLOPs and
+  elapsed time at zero on resume. Never infer FLOPs or MFU from GPU utilization.
+
+**After launch**, check `gpuops job RUN_ID --json` once after the first work
+interval. For a batch, sample one run per training entry point.
+In `explanation.details`, verify `progress` and, when expected,
+`compute.tflops_per_second`. Check `compute.issue` before quoting `compute.mfu_percent`.
+For submit-only requests, defer verification to the next routine inspection.
+Explain any missing metrics. Keep authorized training moving and apply fixes
+on the next run without restarting a live job for reporting.
 
 Start only requested experiments. Set the prepared, authorized
 `resources.host` and `gpu_count` (default one). Allow automatic allocation
@@ -111,6 +123,11 @@ does not separate writes to the same absolute path.
   even on exit 1. After interruption, use `batch list --json`, inspect
   `batch ID --json` and recover with `batch resume ID --json`.
   Repeating `submit` adds runs even with the same batch name.
+- For comparisons use `batch ID --metrics --json` once. Check `jobs[].metrics`
+  for job GPU hours, peaks, progress and `compute.phases`. Compare matching
+  phases and precisions. Flag `possibly_incomplete`. For `omitted_phases`,
+  use `--full`. For `report_status: not_saved`, try `job` on that run.
+  `none` needs no retry. Missing evidence never counts as zero.
 
 `recap --since 7d --project NAME --json` includes jobs without follow-ups.
 Adjust the window to cover the last activity. Investigate [possible

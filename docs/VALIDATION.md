@@ -1,5 +1,40 @@
 # Release Validation
 
+## 0.7.8 agent metrics and diagnostics
+
+- Run `pytest tests/test_agent_replay.py tests/test_compute.py tests/test_progress.py
+  tests/test_worker_rpc.py tests/test_worker_runtime.py tests/test_cli.py`.
+  Use the eight-run comparison to check one watch per server and the same
+  phase totals as individual queries without rereading terminal logs.
+- Check rounded segment boundaries, duplicate totals, mixed precision, counter
+  conflicts, missing peaks and invalid records. Split a record across rotated
+  files. Remove logs and device cache after saving the terminal summary.
+  Distinguish a saved empty scan from a missing summary. Restore missing
+  models by UUID and compare compact vs. full output for 300 phases.
+  Simulate failed writes and verify normal queue completion.
+- Compare compact and raw logs for report-heavy output, malformed records,
+  a traceback followed by telemetry and a byte limit. Check ETA status,
+  result actions and invalid manifest locations. Run
+  `node --test tests/test_web_polling.cjs` for display behavior.
+- The fixtures use simulated devices and transport. They cannot validate
+  the training program's FLOP counts or real storage and SSH latency.
+
+## 0.7.7 long-window history
+
+- Check indexed reads at the exact lower time bound, across equal completion
+  times and with a project filter. Exercise a page emptied by corrected
+  supervisor exits and a connection lost after a complete page.
+- With a fixed clock compare job IDs, device unions, workloads, trend buckets
+  and partial results with the previous release. Count remote calls separately
+  from local rendering and time the same windows before and after an upgrade.
+- Block one result path and verify that later batches still report their
+  results. Check that the accounting view does no result probes and retains
+  the same GPU hours with overlapping jobs and an offline server.
+- In the console, search for a job outside the initially visible batches,
+  open its details and go back. Verify history navigation reuses complete
+  pages and manual refresh reads from the servers again. Check the desktop
+  and narrow layouts in both color schemes.
+
 ## 0.7.6 workload and compute reporting
 
 - Compare a shared six-hour union with five hours of training and four hours

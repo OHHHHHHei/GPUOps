@@ -210,7 +210,7 @@ def test_saved_route_needs_one_call_and_never_falls_back_to_another_host(
             calls.append(("job", target.server_id))
             return JobDetail(job, {"waiting": False})
 
-        async def get_logs(self, target, run_id, *, tail_bytes):
+        async def get_logs(self, target, run_id, *, tail_bytes, filter_telemetry):
             calls.append(("logs", target.server_id))
             raise OSError("target offline")
 
@@ -280,7 +280,7 @@ def test_unqualified_control_commands_only_contact_local_server(
             calls.append(("history", target.server_id))
             return JobHistory([], [])
 
-        async def get_logs(self, target, run_id, *, tail_bytes):
+        async def get_logs(self, target, run_id, *, tail_bytes, filter_telemetry):
             calls.append(("get_logs", target.server_id))
             return {"content": ""}
 

@@ -10,8 +10,8 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.6 server also
-accepts 0.7.3, 0.7.4 and 0.7.5 `watch` to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.8 server also
+accepts `watch` from 0.7.3 through 0.7.7 to preserve in-flight waits. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -69,9 +69,20 @@ external delivery envelope and Worker protocols retain their fields.
   to the next call with the same filters. Offsets address the current list,
   which may change between calls. Use `--full` instead of paging to export
   all details. Long note previews carry `note_truncated` or `summary_truncated`.
-- `logs --json` defaults to the last 4096 bytes. Text and `--full` default
-  to 65536 bytes. An explicit `--tail-bytes` overrides either default.
-  Increase the bound if `truncated` is true and the first error is missing.
+- `logs RUN_ID --json` hides valid progress and compute records for this
+  run before returning up to 4096 bytes. The Worker scans the last 64 KiB
+  or the requested size, whichever is larger (at most 1 MiB).
+  `hidden_reports` counts removed records in the scan. Malformed lines stay
+  visible. `truncated` means the scan or returned tail omitted earlier bytes.
+  Text and `--full --json` return unfiltered output, defaulting to 65536 bytes.
+  Set `--tail-bytes` to change the return limit in either mode.
+- `schema job --json` returns the local manifest schema under `schema`.
+  For invalid manifests, use `validation_errors[].loc`, `type`, `msg` and,
+  when supplied, `allowed`. Unknown fields are reported at their parent
+  with the supported field names. Custom map keys and input values stay private.
+  Use positive seconds or strings such as `4h` for `schedule.expected_duration`.
+  A valid manifest without a workload label gets the nonblocking
+  `warnings: ["workload_unset"]` in `validate --json`.
 
 ### Exit codes
 
@@ -446,7 +457,13 @@ last reported step in `explanation.details.progress`, even on failure.
 See [job progress](PROGRESS.md#job-query) for freshness and phase ETA.
 When the program emits [compute records](COMPUTE.md), `explanation.details.compute`
 gives the phase average in TFLOP/s, the per-card mean and, for known peaks, MFU.
-These values are local to one job. Recap never reads training logs.
+Use `compute.phases` to compare cumulative work by phase and precision.
+Check `possibly_incomplete` before quoting totals. Recap never reads training logs.
+
+For successful jobs with result evidence, `explanation.next_action` is
+`read_result` for an updated result and `verify_result` for other result
+states. Verify the actual artifact before using it. A healthy running job
+can suggest `wait`. These hints do not change the job or retry anything.
 
 `cancel RUN_ID --reason TEXT` saves `cancel_requested_at` and the optional
 `cancel_reason` in the same queue write as the first accepted cancellation.
@@ -550,6 +567,18 @@ create local plans. Use `batch list` to recover a lost ID.
   separate execution `status`. Inspect `incomplete_indices` even on exit 0.
   A remote status with an unknown local receipt still needs reconciliation.
   Observation errors appear in `unavailable_indices` and cause exit 1.
+- `batch ID --metrics --json` adds `jobs[].metrics` on observed runs via the
+  same grouped request. `job_gpu_hours` counts allocated cards times runtime,
+  including overlapping allocations. A job that never started has zero hours.
+  Other fields depend on evidence. Check `memory_peaks`, `progress` and
+  `compute.phases`. Use `--full` to also see the latest compute interval.
+  Active runs use a bounded log tail. Terminal runs use saved summaries only.
+  Compact job and batch JSON keep the last 32 phase rows per job. If
+  `omitted_phases` is positive, use `--full` to read every phase.
+  `report_status: none` indicates a completed scan with no usable reports.
+  `not_saved` can mean an older run or a pending or failed summary write.
+  Try `job RUN_ID --json` to inspect retained logs in that case.
+  `partial` and `unavailable` signal incomplete or missing evidence.
 - `batch resume ID` uses the saved plan even if input files have changed.
   It returns accepted receipts from the journal, queries pending entries at
   their saved destinations before any retry, and submits unsent entries in
@@ -571,7 +600,7 @@ create local plans. Use `batch list` to recover a lost ID.
 `recap --since 24h` includes active jobs and those finishing within the
 window, once per server and run ID. Durations accept s, m, h or d. The
 controller requests each server in parallel. Its first response includes
-the active queue and up to 100 recent terminal jobs, with observations.
+the active queue and up to 1,024 terminal jobs inside the indexed time range.
 Older pages are fetched independently per server. Offline servers, unavailable job details
 or unreadable local records produce a partial response and exit 1. The Web
 console uses `GET /api/v1/recap?since=24h` on demand.
@@ -620,7 +649,10 @@ undefined without running time. Until coverage is complete, reported training
 hours are a lower bound on tagged and untagged training combined.
 
 Use `gpuops recap --since 30d --summary --json` for whole-window totals and
-a compact row for each project with jobs, omitting jobs, notes and charts.
+a compact row for each project with jobs, sorted by project name. This skips
+result path checks, health history, queue wait details and chart generation.
+It retains the same time and allocation accounting, including supervisor exit
+times. Use the regular recap to inspect results, jobs and notes.
 Project rows include `training_card_hours` when labeled training exists
 and `failed_job_gpu_hours` for positive failure cost. Undefined coverage is
 omitted. The same partial-result and exit rules apply. This excludes `--full`,

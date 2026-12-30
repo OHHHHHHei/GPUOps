@@ -79,8 +79,10 @@ class Lab:
         details = self.rpc.show({"run_id": run_id, "explain": True})["explanation"]["details"]
         return details.get("queue_wait")
 
-    async def recap_page(self, target, *, since, project, cursor):
-        return RecapPage.model_validate(self.rpc.recap({"since": since.isoformat()}))
+    async def recap_page(self, target, *, since, project, cursor, summary=False):
+        return RecapPage.model_validate(
+            self.rpc.recap({"since": since.isoformat(), "summary": summary})
+        )
 
 
 def test_wait_survives_launch_and_completion_and_recaps_only_covered_windows(tmp_path):

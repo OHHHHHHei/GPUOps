@@ -273,6 +273,24 @@ def _explain_nonqueued(record: JobRecord, now: datetime, queue: QueueStore) -> d
     )
 
 
+def add_observation(explanation: dict[str, Any], observation: dict[str, Any]) -> None:
+    """Refine generic guidance without overriding a more specific blocker."""
+    details = explanation["details"]
+    details["observation"] = observation
+    if explanation["next_action"] != "inspect_logs":
+        return
+    result = observation.get("result", {}).get("status")
+    if explanation["code"] == "succeeded" and result:
+        explanation["next_action"] = "read_result" if result == "updated" else "verify_result"
+    elif (
+        explanation["code"] == "running"
+        and observation.get("health", {}).get("status") == "active"
+        and result != "unavailable"
+        and not details.get("progress", {}).get("stale")
+    ):
+        explanation["next_action"] = "wait"
+
+
 def _unknown_explanation(
     observed_at: datetime,
     error: BaseException | str,

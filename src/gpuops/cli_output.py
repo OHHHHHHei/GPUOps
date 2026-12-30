@@ -10,6 +10,7 @@ from gpuops.models import WORKLOADS
 
 Row = dict[str, Any]
 PAGE_SIZE = 10
+PHASE_LIMIT = 32
 
 
 def print_json(value: Any, *, pretty: bool = False) -> None:
@@ -148,10 +149,23 @@ def compact_job(record: Row, *, detail: bool) -> Row:
     return job
 
 
+def _compact_compute(compute: Row) -> Row:
+    phases = compute.get("phases", [])
+    if len(phases) <= PHASE_LIMIT:
+        return compute
+    return {
+        **compute,
+        "phases": phases[-PHASE_LIMIT:],
+        "omitted_phases": len(phases) - PHASE_LIMIT,
+    }
+
+
 def explanation_view(explanation: Row, run_id: str) -> Row:
     details = dict(explanation.get("details", {}))
     for field in ("status", "failure_reason"):
         details.pop(field, None)
+    if "compute" in details:
+        details["compute"] = _compact_compute(details["compute"])
     # A running multi-GPU job appears in its own peers once per card.
     if blocked := details.get("blocked_gpus"):
         # Indices and blockers are already grouped by reason above.
@@ -188,6 +202,27 @@ def outcome_view(row: Row) -> Row:
         result.pop("exit_code", None)
     if row.get("submission_state") == "accepted":
         result.pop("file", None)
+    if metrics := row.get("metrics"):
+        compute = metrics.get("compute", {})
+        if compute.get("phases"):
+            # Compare phase totals. Leave the separate latest interval to job and --full.
+            result["metrics"] = {
+                **metrics,
+                "compute": pick(
+                    _compact_compute(compute),
+                    "gpu_count",
+                    "omitted_phases",
+                    "gpu_models",
+                    "allows_sharing",
+                    "observed_at",
+                    "phases",
+                    "possibly_incomplete",
+                    "rejected_records",
+                    "last_rejection",
+                    "issue",
+                    "issue_detail",
+                ),
+            }
     if observation := row.get("observation"):
         obs = pick(observation, "health", "result")
         if artifact := observation.get("result"):
@@ -266,6 +301,8 @@ def recap_summary_view(payload: Row) -> Row:
         if failed := project["gpu_hours_by_status"].get("failed"):
             entry["failed_job_gpu_hours"] = failed
         projects.append(entry)
+    # This view omits result checks, so its order must not depend on their issues.
+    projects.sort(key=lambda entry: entry["project"])
     return {
         **pick(payload, "from", "to", "partial", "errors", "invalid_local_records"),
         "totals": pick(
@@ -392,6 +429,7 @@ def control_view(args: argparse.Namespace, payload: Row) -> Row:
             "truncated",
             "console_incomplete",
             "returned_bytes",
+            "hidden_reports",
         )
     if command == "fleet":
         servers = []

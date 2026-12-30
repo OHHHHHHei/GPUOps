@@ -8,7 +8,7 @@ and checkpoints remain in the experiment project. The
 
 ## Release Status
 
-The development branch targets 0.7.6. The [installation guide](../README.md#install)
+The development branch targets 0.7.8. The [installation guide](../README.md#install)
 uses the source checkout until a wheel is published. Find released builds on
 [GitHub Releases](https://github.com/OHHHHHHei/GPUOps/releases) and check the
 [change log](../CHANGELOG.md) for upgrade constraints.

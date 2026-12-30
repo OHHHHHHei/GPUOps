@@ -198,6 +198,7 @@ class QueueStore:
         limit: int = 50,
         project: str | None = None,
         before: tuple[datetime, str, str] | None = None,
+        since: datetime | None = None,
     ) -> builtins.list[JobSummary]:
         with self._lock():
             return self.index.history(
@@ -206,6 +207,7 @@ class QueueStore:
                 limit=limit,
                 project=project,
                 before=before,
+                since=since,
             )
 
     def history_projects(self) -> builtins.list[str]:

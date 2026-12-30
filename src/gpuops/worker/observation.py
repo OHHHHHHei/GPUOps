@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,7 @@ from gpuops.worker.health import read_health_history, unknown_health
 
 RESULT_PATH_KEY = "result_path"
 PROBE_TIMEOUT_SECONDS = 3.0
+RECAP_PROBE_BATCH = 100
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -23,6 +25,8 @@ def observe_jobs(
     records: Iterable[JobRecord],
     health: Mapping[str, Any] | None,
     runs_directory: Path,
+    *,
+    batch_paths: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Return observations by run ID, omitting jobs with nothing to report.
 
@@ -35,7 +39,17 @@ def observe_jobs(
         for record in records
         if RESULT_PATH_KEY in record.spec.metadata
     }
-    probes = _probe({path for path, error in paths.values() if error is None})
+    unique = list(dict.fromkeys(path for path, error in paths.values() if error is None))
+    if batch_paths and len(unique) > RECAP_PROBE_BATCH:
+        # Keep the 3 s deadline local to a small batch even on large recap pages.
+        # Two probes at a time bound disk pressure and stay within the RPC deadline.
+        batches = (
+            unique[i : i + RECAP_PROBE_BATCH] for i in range(0, len(unique), RECAP_PROBE_BATCH)
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            probes = {k: v for batch in pool.map(_probe, batches) for k, v in batch.items()}
+    else:
+        probes = _probe(unique)
     observations: dict[str, dict[str, Any]] = {}
     for record in records:
         observation: dict[str, Any] = {}
@@ -68,7 +82,7 @@ def _result_path(record: JobRecord) -> tuple[str, str | None]:
     return str(PurePosixPath(record.spec.working_directory) / declared), None
 
 
-def _probe(paths: set[str]) -> dict[str, dict[str, Any]]:
+def _probe(paths: list[str]) -> dict[str, dict[str, Any]]:
     """Return file details or an error for every path."""
 
     if not paths:

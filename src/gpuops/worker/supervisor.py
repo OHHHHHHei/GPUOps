@@ -44,6 +44,9 @@ from gpuops.worker.supervisor_records import (
     UnsafeSignal,
 )
 
+CONSOLE_MAX_BYTES = 4 * 1024 * 1024
+CONSOLE_BACKUPS = 2
+
 __all__ = [
     "DefinitiveLaunchFailure",
     "DurableJobSupervisor",
@@ -96,8 +99,8 @@ class DurableJobSupervisor:
         *,
         cwd: str | Path,
         environment: Mapping[str, str] | None = None,
-        console_max_bytes: int = 4 * 1024 * 1024,
-        console_backups: int = 2,
+        console_max_bytes: int = CONSOLE_MAX_BYTES,
+        console_backups: int = CONSOLE_BACKUPS,
     ) -> SupervisorReceipt:
         paths = self._paths(run_id)
         reservation_path = (

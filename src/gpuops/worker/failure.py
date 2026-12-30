@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from gpuops.models import JobRecord
 from gpuops.progress import ANSI
+from gpuops.worker.console import valid_report
 
 
 class FailureHint(NamedTuple):
@@ -77,21 +78,34 @@ def failure_hint(record: JobRecord, tail: bytes) -> FailureHint:
         return FailureHint("supervisor_lost", "missing_result", "inspect_logs")
     if record.failure_reason and record.failure_reason.startswith("launch failed:"):
         return FailureHint("launch_failed", "launch_error", "inspect_logs")
-    if record.console_incomplete or not tail or record.exit_code in (-9, 137):
+    if record.console_incomplete or not tail:
+        return _UNKNOWN
+    if record.exit_code is not None and (record.exit_code < 0 or record.exit_code in (137, 143)):
         return _UNKNOWN
 
-    # Ignore earlier handled exceptions, mentions in user output and distributed
-    # shutdown noise. A wrapper traceback alone does not establish a root cause.
-    lines = ANSI.sub("", tail[-65536:].decode("utf-8", errors="replace")).splitlines()
     in_traceback = False
     hint = _UNKNOWN
-    for raw in lines:
-        line = _RANK.sub("", raw).rstrip()
+    flushed: set[str] = set()
+    for raw in tail[-65536:].splitlines():
+        line = _RANK.sub("", ANSI.sub("", raw.decode("utf-8", errors="replace"))).rstrip()
         if not line:
             continue
         if line == "Traceback (most recent call last):":
             in_traceback = True
             hint = _UNKNOWN
+            flushed.clear()
+        elif (
+            hint != _UNKNOWN
+            and record.launch
+            and record.finished_at
+            and valid_report(
+                raw, record.launch.started_at.timestamp(), record.finished_at.timestamp()
+            )
+            and (kind := line.partition(" ")[0]) not in flushed
+        ):
+            # One final progress and compute pair can flush after an exception.
+            # Further reports mean the program may have recovered.
+            flushed.add(kind)
         elif not line[0].isspace():
             hint = _exception(line) if in_traceback else _UNKNOWN
             if in_traceback and hint == _UNKNOWN:

@@ -23,7 +23,13 @@ Row = dict[str, Any]
 
 class RecapTransport(Protocol):
     async def recap_page(
-        self, target: RemoteTarget, *, since: datetime, project: str | None, cursor: str | None
+        self,
+        target: RemoteTarget,
+        *,
+        since: datetime,
+        project: str | None,
+        cursor: str | None,
+        summary: bool = False,
     ) -> RecapPage: ...
 
 
@@ -33,6 +39,7 @@ async def _recent(
     since: datetime,
     project: str | None,
     now: datetime,
+    summary: bool,
 ) -> tuple[list[Row], list[Row]]:
     # Keep earlier pages if a host disconnects. A job may finish during paging.
     jobs: dict[str, Row] = {}
@@ -40,7 +47,9 @@ async def _recent(
     cursor = None
     try:
         while True:
-            page = await transport.recap_page(target, since=since, project=project, cursor=cursor)
+            page = await transport.recap_page(
+                target, since=since, project=project, cursor=cursor, summary=summary
+            )
             errors.extend(dict(e, server_id=target.server_id) for e in page.errors)
             for item in page.jobs:
                 jobs[item.summary.run_id] = _job_row(target, item, since, now)
@@ -154,15 +163,24 @@ def _trend(rows: list[Row], start: datetime, now: datetime) -> list[Row]:
     if now - start > timedelta(hours=48):
         edge = edge.replace(hour=0)
         step = timedelta(days=ceil((now - start) / timedelta(days=90)))
+    # A short job in a long window only contributes to the buckets it touches.
+    buckets: list[list[Row]] = [[] for _ in range(ceil((now - edge) / step))]
+    for row in rows:
+        if span := row["_span"]:
+            first = max(0, (span[0] - edge) // step)
+            stop = min(len(buckets), ceil((span[1] - edge) / step))
+            for index in range(first, stop):
+                buckets[index].append(row)
+
     points = []
-    training = [row for row in rows if row.get("workload") == "training"]
-    while edge < now:
+    for members in buckets:
         left, right = max(edge, start), min(edge + step, now)
+        training = [row for row in members if row.get("workload") == "training"]
         points.append(
             {
                 "from": left.isoformat(),
                 "to": right.isoformat(),
-                "card_hours": _card_hours(rows, (left, right)),
+                "card_hours": _card_hours(members, (left, right)),
                 "training_card_hours": _card_hours(training, (left, right)),
             }
         )
@@ -310,6 +328,7 @@ async def collect_recap(
     state_root: Path | None = None,
     include_open: bool = True,
     include_charts: bool = True,
+    summary: bool = False,
 ) -> Row:
     now = now or utc_now()
     start = window_start(now, since)
@@ -318,20 +337,23 @@ async def collect_recap(
     rows: list[Row] = []
     errors: list[Row] = []
     for recent, failures in await asyncio.gather(
-        *(_recent(transport, target, start, project, now) for target in targets)
+        *(_recent(transport, target, start, project, now, summary) for target in targets)
     ):
         rows.extend(recent)
         errors.extend(failures)
-    flag_reused_results(rows)
-    for row in rows:
-        if row.get("result_path_reused"):
-            row["issues"].append("result_path_reused")
+    if not summary:
+        flag_reused_results(rows)
+        for row in rows:
+            if row.get("result_path_reused"):
+                row["issues"].append("result_path_reused")
     notes, invalid = _notes(
         rows, state_root or Path.home() / ".local/state/gpuops", include_open=include_open
     )
     if project:
         notes = {name: values for name, values in notes.items() if name == project}
-    return project_view(rows, start, now, errors, notes, invalid, include_charts=include_charts)
+    return project_view(
+        rows, start, now, errors, notes, invalid, include_charts=include_charts and not summary
+    )
 
 
 def project_view(

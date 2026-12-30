@@ -156,7 +156,9 @@ class BatchStore:
             raise CommandError("batch_empty", "no valid manifests in this batch")
         return jobs, skipped
 
-    async def inspect(self, batch_id: str, transport: WatchTransport) -> dict[str, Any]:
+    async def inspect(
+        self, batch_id: str, transport: WatchTransport, *, metrics: bool = False
+    ) -> dict[str, Any]:
         batch = self.get(batch_id)
         rows: list[dict[str, Any]] = []
         requests: dict[RemoteTarget, set[str]] = {}
@@ -187,7 +189,7 @@ class BatchStore:
                 requests.setdefault(entry.target, set()).add(item.run_id)
                 destinations[item.run_id] = entry.target
             rows.append(row)
-        check = WatchRound()
+        check = WatchRound(include_metrics=metrics)
         await check.collect(transport, requests)
         missing = {
             error.get("run_id")
@@ -213,7 +215,11 @@ class BatchStore:
                 row.pop("error_code", None)
                 row.update(job_outcome(target.server_id, run_id, observed))
                 if key in check.observations:
-                    row["observation"] = check.observations[key]
+                    observation = check.observations[key]
+                    if metrics and "metrics" in observation:
+                        row["metrics"] = observation.pop("metrics")
+                    if observation:
+                        row["observation"] = observation
             else:
                 row["observation_error"] = observed
         flag_reused_results(rows)

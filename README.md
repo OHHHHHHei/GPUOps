@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.6 is in development. Install this checkout with the Web
+machine. Version 0.7.8 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -103,12 +103,14 @@ CLI v2 returns compact JSON summaries. Use `next_cursor` for ten-job
 `history` pages. Use `--offset` with `next_offset` for `recap`, `batch list`
 and `followup list`. Inspect commands and environment with
 `gpuops job RUN_ID --full --json`, or process ownership with
-`gpuops status --server ID --full --json`. Log queries start with 4 KiB.
+`gpuops status --server ID --full --json`. Compact logs hide valid reports before
+taking 4 KiB. Use `gpuops logs RUN_ID --full --json` for raw output.
 If `truncated` is true and the first error is missing, try `--tail-bytes 16384`.
 
 Save the returned `run_id` and check `submission_state: "accepted"`. Submission
 validates the manifest automatically. `gpuops validate job.json --json` is
-available when you want to check it without submitting.
+available when you want to check it without submitting. For supported fields
+see `gpuops schema job --json`. Inspect `validation_errors` on rejection.
 
 For a batch, run `gpuops submit baseline.json candidate.json --json`.
 The client saves the whole plan first and prints a batch ID to stderr.
@@ -118,6 +120,7 @@ continue from another chat on the same controller, use the saved ID.
 ```bash
 gpuops batch list --json
 gpuops batch BATCH_ID --json
+gpuops batch BATCH_ID --metrics --json  # compare GPU hours, memory, progress and phase compute
 gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
@@ -239,8 +242,16 @@ gpuops web
 Open `http://127.0.0.1:8787`. The console shows physical GPU indices, process
 ownership and GPU memory, each card's GPUOps jobs and shared budget, active jobs,
 paginated history, job explanations, and bounded logs.
-`gpuops web --demo` shows deterministic example data. The Web server accepts
-loopback binds only; use a trusted tunnel when you need remote access.
+`gpuops web --demo` shows deterministic example data. The server accepts
+loopback binds only. Use a trusted tunnel for remote access.
+
+In **项目回顾**, choose a time window and project. Search jobs, batches, purpose
+or code revisions, or show only jobs needing attention. Search applies to the
+whole list, including collapsed batches. Totals still describe the selected
+project and window. Complete recaps can be reused for 60 seconds. In **历史**,
+returning to a page reuses it during the current visit. Use **立即刷新** to
+request current data. For GPU hours alone, `gpuops recap --since 30d --summary --json`
+skips result file checks.
 
 For a brief gap between runs, use **占卡** on an idle GPU or **结束后占卡**
 on a GPU with one running job managed by this Worker. Enter the next run's

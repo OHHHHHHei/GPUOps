@@ -11,7 +11,7 @@ import pytest
 
 from gpuops.cli import main
 from gpuops.control import RemoteTarget, SubmissionJournal, journal_directory
-from gpuops.models import JobRecord, JobSpec, JobSummary
+from gpuops.models import JobRecord, JobSpec, JobStatus, JobSummary
 from gpuops.transport import SshWorkerTransport
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -247,3 +247,70 @@ def test_terminal_diagnosis_without_periodic_log_reads(replay):
     assert replay.cli("logs", run)["content"] == log["content"]
     assert (len(replay.output), replay.rpcs) == (3, 5)
     assert replay.measure("terminal diagnosis") < size / 4
+
+
+def test_compare_eight_runs_without_per_run_queries(replay, tmp_path, monkeypatch):
+    from gpuops.batches import BatchItem, local_batches
+    from gpuops.worker.metrics import save_reports
+    from gpuops.worker.rpc import WorkerRpc
+
+    finished = START + timedelta(seconds=5670)
+    replay.seconds = 2100
+    workers = {}
+    items = []
+    for number, run in enumerate(replay.ids[:8]):
+        name = replay.records[run]["spec"]["resources"]["host"]
+        if name not in workers:
+            workers[name] = WorkerRpc(tmp_path / name, server_id=name, clock=lambda: finished)
+        rpc = workers[name]
+        row = replay.record(RemoteTarget(name, "unused"), run)
+        row.update(status="succeeded", finished_at=finished.isoformat(), exit_code=0)
+        row["allocation"]["gpu_uuids"] = {number // 2: f"GPU-{number // 2}"}
+        job = JobRecord.model_validate(row)
+        items.append(BatchItem(run_id=run, file="example.json", spec=job.spec))
+        rpc.queue.enqueue(job.spec, run_id=run, now=START)
+        rpc.queue.transition(run, JobStatus.LEASED, allocation=job.allocation, now=START)
+        rpc.queue.transition(run, JobStatus.STARTING, now=START)
+        rpc.queue.transition(run, JobStatus.RUNNING, launch=job.launch, now=job.launch.started_at)
+        rpc.queue.transition(run, job.status, exit_code=0, now=finished)
+        (rpc.runs_directory / run).mkdir(parents=True)
+        folder = rpc.logs_directory / run
+        folder.mkdir()
+        report = {
+            "phase": "train",
+            "flops": (number + 1) * 1e16,
+            "elapsed_seconds": 3600,
+            "timestamp": finished.timestamp(),
+            "precision": "bf16",
+        }
+        (folder / "console.log").write_text("GPUOPS_COMPUTE " + json.dumps(report))
+        save_reports(
+            job,
+            rpc.runs_directory,
+            rpc.logs_directory,
+            lambda index=number // 2: {f"GPU-{index}": "GeForce RTX 3090"},
+        )
+    local_batches().append("compare", items)
+
+    async def dispatch(self, target, method, params):
+        replay.rpcs += 1
+        return getattr(workers[target.server_id], method)(params)
+
+    monkeypatch.setattr(SshWorkerTransport, "_rpc", dispatch)
+    for worker in workers.values():
+        monkeypatch.setattr(worker, "_read_console", None)
+    expected = [
+        replay.cli("job", item.run_id)["explanation"]["details"]["compute"]["phases"]
+        for item in items
+    ]
+    size = replay.measure("individual metrics")
+    assert replay.rpcs == 8
+    replay.reset()
+    batch = replay.cli("batch", "compare", "--metrics")
+    assert replay.rpcs == 2
+    assert [r["metrics"]["compute"]["phases"] for r in batch["jobs"]] == expected
+    assert all(r["metrics"]["job_gpu_hours"] == 1 for r in batch["jobs"])
+    assert replay.measure("batch metrics") < size
+    ordinary = replay.cli("batch", "compare")
+    assert all("metrics" not in row for row in ordinary["jobs"])
+    assert replay.cli("batch", "list", "--metrics", code=2)["error_code"] == "invalid_argument"

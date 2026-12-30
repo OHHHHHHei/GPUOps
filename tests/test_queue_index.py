@@ -383,6 +383,15 @@ def test_history_filters_projects_and_paginates_strictly(tmp_path) -> None:
         before=(middle.finished_at, middle.run_id, "gpu01"),
     )
     assert [summary.run_id for summary in second_page] == [oldest.run_id]
+    assert newest.finished_at is not None
+    assert store.history(
+        server_id="gpu01",
+        since=middle.finished_at,
+        before=(newest.finished_at, newest.run_id, "gpu01"),
+    ) == [JobSummary.from_record(middle)]
+    assert store.history(server_id="gpu01", project="alpha", since=middle.finished_at) == [
+        JobSummary.from_record(newest)
+    ]
     assert [summary.run_id for summary in store.history(server_id="gpu01", project="alpha")] == [
         newest.run_id,
         oldest.run_id,
@@ -487,6 +496,8 @@ def test_history_queries_seek_ordered_indexes_without_temporary_sort(tmp_path, m
         server_id="gpu01",
         before=(finished.finished_at, finished.run_id, "gpu01"),
     )
+    store.history(server_id="gpu01", since=NOW)
+    store.history(server_id="gpu01", project="alpha", since=NOW)
 
     with sqlite3.connect(tmp_path / INDEX_FILENAME) as connection:
         plans = [
@@ -500,6 +511,9 @@ def test_history_queries_seek_ordered_indexes_without_temporary_sort(tmp_path, m
     assert "USING INDEX jobs_project_history" in plans[1]
     assert "USING INDEX jobs_history" in plans[2]
     assert "(finished_us,run_id)<(?,?)" in plans[2]
+    assert "USING INDEX jobs_history" in plans[3]
+    assert "USING INDEX jobs_project_history" in plans[4]
+    assert all("finished_us>" in plan for plan in plans[3:])
     assert "TEMP B-TREE" not in " ".join(plans)
 
 

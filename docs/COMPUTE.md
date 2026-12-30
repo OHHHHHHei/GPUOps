@@ -37,11 +37,13 @@ for step, batch in enumerate(loader, 1):
         progress.emit("training", step, total_steps)
 ```
 
-- Report about every 10-30 seconds, together with progress. Each record is a
-  running total, so the latest one is enough.
+- Report about every 10–30 seconds and once at the end of each measurement.
+  Give each distinct phase a stable name. GPUOps normalizes precision names to
+  lower case and accepts `bfloat16`, `float16` and `float32` as aliases.
+  Only use `tf32` when that format is enabled.
 - **Totals cover every rank.** Multiply by the world size when ranks do equal
-  work, otherwise sum the counts across ranks. GPUOps uses one record and never
-  adds records together, so identical lines from several ranks count once.
+  work, otherwise sum the counts across ranks. Identical reports count once.
+  Reporting different per-rank counters on separate lines gives invalid totals.
 - **Start both totals at zero after a resume.** Never restore `flops` or
   `elapsed_seconds` from a checkpoint, and do not derive `flops` from a restored
   `GPUOPS_PROGRESS` counter. Either would claim work this run did not do.
@@ -72,15 +74,15 @@ multiplication unless it is enabled, for example with
 ## Job Query
 
 `gpuops job RUN_ID --server ID --json` returns the result under
-`explanation.details.compute`:
+`explanation.details.compute`. The following excerpt shows the latest interval.
 
 ```json
-{"phase":"training","observed_at":"2026-09-21T01:00:00.200000+00:00","elapsed_seconds":86400.0,"precision":"bf16","gpu_count":2,"tflops_per_second":35.88,"tflops_per_second_per_gpu":17.94,"gpu_models":["NVIDIA GeForce RTX 3090"],"peak_tflops":142.0,"mfu_percent":25.27}
+{"phase":"training","observed_at":"2026-09-21T01:00:00.200000+00:00","elapsed_seconds":86400.0,"flops":3.1e18,"precision":"bf16","gpu_count":2,"tflops_per_second":35.88,"tflops_per_second_per_gpu":17.94,"gpu_models":["NVIDIA GeForce RTX 3090"],"peak_tflops":142.0,"mfu_percent":25.27}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `phase`, `precision` | Values from the report. |
+| `phase`, `precision`, `flops` | Phase, normalized precision and useful work in the latest interval. |
 | `observed_at` | The report's own `timestamp`, not the time of the query. |
 | `elapsed_seconds` | Time the average covers. It can be shorter than the job. |
 | `gpu_count` | Cards allocated to the job, including any the program left idle. |
@@ -90,6 +92,7 @@ multiplication unless it is enabled, for example with
 | `peak_tflops` | Sum of the theoretical peaks of all allocated cards at this precision. |
 | `mfu_percent` | `tflops_per_second / peak_tflops * 100`. |
 | `allows_sharing` | `true` when the job allows other jobs on its cards. Otherwise omitted. |
+| `phases` | One row per phase and precision, with segment count, cumulative FLOPs, duration, rates and available peak estimates. |
 | `issue` | Why a value is missing or doubtful. Otherwise omitted. |
 
 `compute` is omitted when the log has no `GPUOPS_COMPUTE` line. Treat that as
@@ -97,17 +100,56 @@ not reported, never as zero. FLOP/s is not estimated from GPU utilization.
 
 | `issue` | Meaning |
 | --- | --- |
-| `invalid_record` | Lines exist, but none is valid for this run. No other field is returned. A clock that covers more time than the job has existed is invalid. |
+| `invalid_record` | No valid record for this run. Check `issue_detail`, for example `elapsed_exceeds_job_age` when elapsed time exceeds the job age by more than 60 s. |
 | `no_work_reported` | `flops` or `elapsed_seconds` is still zero. No rate is returned. |
 | `gpu_unknown` | The latest sample does not name every allocated card. FLOP/s is returned without MFU. |
-| `peak_unknown` | No peak is listed for this model and precision. FLOP/s is returned without MFU. |
+| `peak_unknown` | Check `issue_detail` for `unknown_model` or `unknown_precision`. FLOP/s is returned without MFU. |
 | `above_peak` | MFU exceeds the published theoretical peak. Check the FLOP count, its unit and the precision. The value is not capped. |
 
-A damaged final record does not hide an earlier valid one. The latest record
-with completed work is used, so a phase that has just begun keeps the previous
-phase's average. Only this single-job query reads the reports. It reads the last
-1 MiB of the console logs, so a report followed by more output than that is not
-found.
+A damaged final record does not hide an earlier valid one. Top-level fields
+describe the last valid interval with work, even just after a counter reset.
+`rejected_records` and `last_rejection` explain invalid reports without
+echoing raw log content.
+
+### Comparing phases
+
+Read `compute.phases[]` to compare repeated training or evaluation intervals.
+For each phase and precision, GPUOps estimates the start as
+`timestamp - elapsed_seconds`. An interval starting at or after the previous
+report ends starts a new segment. To allow for rounded clocks, the boundary
+tolerates up to one second of overlap and always less than half the shorter interval.
+Otherwise a growing counter replaces the previous reading. A wall-clock jump
+can look like a reset, so emit unrounded timestamps and use a stable clock.
+Conflicting or out-of-order counters make the totals
+uncertain. A phase row sums accepted segments and divides total work by
+total reported time. For three separate training passes of 10 TFLOPs each,
+the row has `segments: 3` and `flops: 3e13`. Different phases can overlap.
+Do not add their durations or MFUs, or add the latest interval again.
+
+Check `possibly_incomplete` when quoting a total. A rejected record, conflicting
+counter, console gap, bounded read or oldest rotation can hide work. An emitter
+that misses a phase entirely leaves no evidence of that phase.
+
+### Retention and batch queries
+
+- Running jobs use the last 1 MiB of the managed console. After exit the Worker
+  reads up to three retained 4 MiB files in the background. It saves structured
+  progress and compute values, including known device models, under
+  `runs/<run_id>/metrics.json`. Training and queue transitions do not wait for
+  this summary. A write failure does not change the outcome.
+- `job` prefers that summary and can reconstruct a missing one from retained
+  output. `batch ID --metrics --json` returns phase rows in
+  `jobs[].metrics.compute.phases` without rescanning completed runs.
+  `report_status: none` confirms that a scan found no usable reports.
+  `not_saved` means the summary is missing. Use `job` for an individual older
+  run. A reconstruction spanning rotated logs is flagged as possibly
+  incomplete. Previously deleted files can be impossible to detect.
+  `partial` or `unavailable` gives the reason for limited log evidence.
+- Compact job and batch output includes up to 32 phase rows per run, ordered
+  by last report time. If `omitted_phases` is present, use `--full` to include
+  the earlier rows. The stored summary retains every phase.
+- Ordinary batch queries, waits and recaps skip these reports. Use
+  `logs RUN_ID --full --json` to inspect the original console tail.
 
 ## Peak Performance
 
@@ -121,7 +163,9 @@ pages 44-45. They are dense rates at the published boost clock. The FP16 and BF1
 values are the FP32-accumulate rows. The whitepaper also lists 142 for FP16 with
 FP16 accumulate and doubled rates for sparse matrices, which are not used here.
 
-The model comes from the allocated card's UUID in the latest GPU sample. Other
+GPUOps looks up the allocated UUIDs in the device cache when saving. If models
+were missing at exit, a later query can recover MFU from the saved throughput
+when the same UUIDs reappear. No additional GPU probe is needed. Other
 models have no MFU until their documented values are added to `PEAK_TFLOPS` in
 `src/gpuops/compute.py`. GPUOps does not guess from similar names.
 

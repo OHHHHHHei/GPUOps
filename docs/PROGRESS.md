@@ -88,7 +88,7 @@ SDK, or package installation is required.
 under `explanation.details.progress`:
 
 ```json
-{"phase":"training","current":262,"total":786,"observed_at":"2026-09-21T01:00:00.200000+00:00","eta_seconds":166.8}
+{"phase":"training","current":262,"total":786,"observed_at":"2026-09-21T01:00:00.200000+00:00","eta_status":"estimated","eta_seconds":166.8}
 ```
 
 | Field | Meaning |
@@ -96,16 +96,18 @@ under `explanation.details.progress`:
 | `phase`, `current`, `total` | Values from the report. `total` is `null` when unknown. |
 | `observed_at` | The report's own `timestamp`, not the time of the query. |
 | `stale` | `true` when the job is still running and the report is more than ten minutes old. Otherwise omitted. |
+| `eta_status` | `estimated` when an estimate is available. Other examples include `unknown_total`, `too_few_reports`, `invalid_rate`, `overdue`, `stale`, `complete` and `not_running`. |
 | `eta_seconds` | Seconds from the query to the end of the current phase, not of the job. Only present for a running job with a reliable estimate. |
 
 `progress` is omitted when the log has no valid report from this run. After a
 job fails, is cancelled, or finishes, it holds the last valid report without an
 ETA. A damaged final record does not hide an earlier valid one.
 
-Only this single-job query reads the log for progress. It reads the last 1 MiB
-of the console logs, so a report followed by more output than that is not found.
-Queue, wait, batch, and recap queries do not include progress. Ordinary logs do
-not produce these fields.
+Running jobs use the last 1 MiB of console logs. Terminal summaries retain
+the final valid step found in the available rotations. `job` can also read
+retained logs when a summary is missing. See [report retention](COMPUTE.md#retention-and-batch-queries).
+Use `batch ID --metrics --json` for a comparison. Queue, wait, ordinary batch
+and recap queries omit these fields.
 
 ## Reporting Guidance
 

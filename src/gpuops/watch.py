@@ -64,12 +64,15 @@ def job_outcome(server_id: str, run_id: str, job: JobRecord | None) -> dict[str,
 
 
 class WatchTransport(Protocol):
-    async def watch(self, target: RemoteTarget, run_ids: list[str]) -> dict[str, Any]: ...
+    async def watch(
+        self, target: RemoteTarget, run_ids: list[str], *, metrics: bool = False
+    ) -> dict[str, Any]: ...
 
 
 @dataclass
 class WatchRound:
     started: float = field(default_factory=monotonic)
+    include_metrics: bool = False
     targets: int = 0
     jobs: int = 0
     ssh_calls: int = 0
@@ -118,7 +121,11 @@ class WatchRound:
             batch = run_ids[offset : offset + MAX_WATCH_JOBS]
             self.ssh_calls += 1
             try:
-                payload = await transport.watch(target, batch)
+                payload = (
+                    await transport.watch(target, batch, metrics=True)
+                    if self.include_metrics
+                    else await transport.watch(target, batch)
+                )
                 jobs = payload["jobs"]
                 worker = payload["worker"]
                 self.workers.setdefault(target, worker)

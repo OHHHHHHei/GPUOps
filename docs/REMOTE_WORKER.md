@@ -106,10 +106,10 @@ switches `current`, and starts a Worker. Older release IDs
 remain usable as identifiers for rollback and status.
 A failed switch attempts to restore the prior release and worker.
 
-For 0.7.6, update the controller, Web process, Workers and bundled Skill
+For 0.7.8, update the controller, Web process, Workers and bundled Skill
 together. Let temporary holds finish before restarting a Worker. During a
 rolling upgrade the server accepts the unchanged read-only `watch` request
-from 0.7.3, 0.7.4 and 0.7.5 clients. Other release mismatches remain errors.
+from 0.7.3 through 0.7.7 clients. Other release mismatches remain errors.
 Avoid deploying from the older client.
 Existing records without cancellation details remain valid. After the
 first cancellation written by 0.7.1, a 0.7.0 reader can reject the job
@@ -307,11 +307,16 @@ reads JSON from stdin, writes one JSON response, and opens no listening socket.
 SSH and host-local transports use this same contract.
 
 `recap` takes an ISO timestamp with a time zone in `since` and optional
-`project` and `cursor`. It reads active summaries on the first page and
-uses the history index for up to 100 terminal jobs per page. It collects
-observations only for selected runs and leaves commands, environments and
-other manifest metadata on the server. The controller merges by server
-and run ID and retains earlier pages if a later request fails.
+`project`, `cursor` and boolean `summary`. It includes active jobs on the first
+page and seeks the history index by time and project for up to 1,024 terminal
+jobs per request. The cursor uses queue completion time even when a supervisor
+exit moves every row on a page outside the window. The controller merges by
+server and run ID and retains earlier pages if a later request fails.
+
+Full observations check up to 100 distinct result paths per probe, with two
+probes at a time. Each has its own three-second deadline. Accounting requests
+skip these probes, health history and queue wait files. Both modes check
+supervisor exit times and leave commands and environments on the server.
 
 ## GPU And Launch Boundary
 

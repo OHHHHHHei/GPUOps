@@ -2,7 +2,32 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
-## 0.7.6 — Development build
+## 0.7.8 — Development build
+
+- Compare reported compute, progress, memory peaks and job GPU hours with
+  `batch ID --metrics --json`. Ordinary batch reads stay small.
+- Save terminal progress and compute summaries outside the scheduling loop.
+  Show per-phase FLOPs, throughput, MFU and gaps in the retained evidence.
+- Hide valid telemetry before trimming compact JSON logs. Use `--full` for
+  the raw tail. Keep malformed reports visible for diagnosis.
+- Inspect job manifests with `schema job --json` and structured validation
+  errors. Job explanations show phase ETA status and result-aware next steps.
+- Update the CLI, Web, Workers and Skill together. In-flight read-only waits
+  from 0.7.3 through 0.7.7 remain compatible.
+
+## 0.7.7
+
+- Read up to 1,024 terminal jobs per recap request and filter the requested
+  window in the history index. `recap --summary` skips result path checks.
+- Compute trends using only the jobs that overlap each interval. The Web API
+  sends the assembled recap directly without encoding its rows twice.
+- Browse GPU status, job details and project usage in the refreshed console.
+  Search across collapsed batches, inspect trends by keyboard, and revisit
+  complete history pages without another server round trip.
+- Upgrade the controller, Web and Workers together. Existing 0.7.3 through
+  0.7.6 waits can continue over the read-only watch interface.
+
+## 0.7.6
 
 - Classify jobs with optional `metadata.workload`. Use `recap --summary` for
   GPU hours with label coverage. The Web recap shows the time series and

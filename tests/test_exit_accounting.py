@@ -92,7 +92,8 @@ def test_missing_result_is_read_only_and_corruption_is_local(tmp_path):
     assert supervisor_exit(record, tmp_path, OBSERVED) is None
 
 
-def test_live_summary_preserves_status_but_counts_only_until_verified_exit(tmp_path):
+@pytest.mark.parametrize("summary", [False, True])
+def test_live_summary_preserves_status_but_counts_only_until_verified_exit(tmp_path, summary):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", clock=lambda: OBSERVED)
     record = job(JobStatus.RUNNING)
     path = rpc.queue.jobs_directory / "run-1.json"
@@ -102,11 +103,19 @@ def test_live_summary_preserves_status_but_counts_only_until_verified_exit(tmp_p
     assert supervisor_exit(record, rpc.runs_directory, START) is None
 
     class Local:
-        async def recap_page(self, target, *, since, project, cursor):
-            return RecapPage.model_validate(rpc.recap({"since": since.isoformat()}))
+        async def recap_page(self, target, *, since, project, cursor, summary=False):
+            return RecapPage.model_validate(
+                rpc.recap({"since": since.isoformat(), "summary": summary})
+            )
 
     report = asyncio.run(
-        collect_recap(Local(), [RemoteTarget("gpu01", "local")], now=OBSERVED, state_root=tmp_path)
+        collect_recap(
+            Local(),
+            [RemoteTarget("gpu01", "local")],
+            now=OBSERVED,
+            state_root=tmp_path,
+            summary=summary,
+        )
     )
     assert report["partial"] and report["errors"][0]["error_code"] == "pending_reconciliation"
     assert report["totals"]["card_hours"] == 0.25
@@ -115,12 +124,13 @@ def test_live_summary_preserves_status_but_counts_only_until_verified_exit(tmp_p
     assert datetime.fromisoformat(row["supervisor_exited_at"]) == EXIT
     assert JobRecord.model_validate_json(path.read_text()) == record
     with patch("gpuops.worker.rpc.worker_readiness", return_value=WorkerReadiness(True, "ready")):
-        page = rpc.recap({"since": START.isoformat()})
+        page = rpc.recap({"since": START.isoformat(), "summary": summary})
     assert not page["errors"]
     assert page["jobs"][0]["details"]["supervisor_exited_at"] == row["supervisor_exited_at"]
 
 
-def test_recap_pages_by_queue_time_even_when_corrected_exits_empty_a_page(tmp_path):
+def test_recap_pages_by_queue_time_even_when_corrected_exits_empty_a_page(tmp_path, monkeypatch):
+    monkeypatch.setattr("gpuops.worker.rpc.RECAP_PAGE_SIZE", 100)
     rpc = WorkerRpc(tmp_path, server_id="gpu01", clock=lambda: OBSERVED)
     record = job()
     for i in range(101):

@@ -190,6 +190,7 @@ def job_progress(
         "current": record.current,
         "total": record.total,
         "observed_at": iso(record.timestamp),
+        "eta_status": assessment.outcome if running else "not_running",
     }
     if running:
         if now - record.timestamp > STALE_SECONDS:

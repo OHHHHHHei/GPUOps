@@ -11,7 +11,13 @@ class Element {
     this.children = [];
     this.dataset = {};
     this.style = {};
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.attributes = {};
+    this.classes = new Set();
+    this.classList = {
+      add: (name) => this.classes.add(name),
+      remove: (name) => this.classes.delete(name),
+      toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
+    };
   }
   appendChild(child) { child.parent = this; this.children.push(child); }
   replaceChildren(...children) {
@@ -24,19 +30,23 @@ class Element {
     if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
     this.parent = null;
   }
-  setAttribute() {}
-  focus(options) { this.focusOptions = options; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
+  focus(options) { this.focusOptions = options ?? {}; this.onfocus?.(); }
+  scrollIntoView(options) { this.scrolledIntoView = options; }
   addEventListener(type, listener) { this[`on${type}`] = listener; }
   showModal() { this.open = true; }
   close() { this.open = false; }
-  querySelector(selector) {
-    for (const child of this.children) {
-      if (child.className?.split(" ").includes(selector.slice(1))) return child;
-      const match = child.querySelector(selector);
-      if (match) return match;
-    }
-    return null;
+  matches(selector) {
+    if (selector === "[data-focus-key]") return this.dataset.focusKey !== undefined;
+    return Boolean(this.className?.split(" ").includes(selector.slice(1)));
   }
+  querySelectorAll(selector) {
+    return this.children.flatMap((child) => [
+      ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
+    ]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
 function job(id, content, extra = {}) {
@@ -98,6 +108,8 @@ async function dashboard() {
   ]);
   let poll;
   const documentListeners = {};
+  const scrolls = [];
+  const media = { matches: false };
   const context = vm.createContext({
     Node: Element,
     document: {
@@ -109,11 +121,15 @@ async function dashboard() {
         return elements.get(id);
       },
       createElement: () => new Element(),
+      createTextNode: (text) => Object.assign(new Element(), { textContent: text }),
       querySelectorAll: () => [],
     },
     window: {
       setInterval(callback) { poll = callback; },
       confirm: () => true,
+      scrollY: 0,
+      scrollTo: (_, top) => scrolls.push(top),
+      matchMedia: () => media,
     },
     fetch: async (url, options) => {
       requests.push(url);
@@ -135,7 +151,17 @@ async function dashboard() {
       return documentListeners.visibilitychange();
     },
     element: (id) => elements.get(id),
+    scrolls,
+    media,
+    run: (code) => vm.runInContext(code, context),
     detail: () => elements.get("job-detail"),
+    // Every label/value pair in the job panel, whichever group it is shown in.
+    detailLines: () => elements.get("job-detail").querySelectorAll(".detail-line")
+      .map((line) => ({
+        label: line.children[0].textContent,
+        value: line.children[1].textContent,
+        valueNode: line.children[1],
+      })),
     log: () => elements.get("job-detail").children.find((node) => node.className === "log-output"),
   };
 }
@@ -200,12 +226,7 @@ test("structured progress renders safely and reports phase completion without co
 
   await app.context.selectJob("run-a");
 
-  const definitions = app.detail().children.find((node) => node.className === "job-definitions");
-  const lines = definitions.children.map((line) => ({
-    label: line.children[0].textContent,
-    value: line.children[1].textContent,
-    valueNode: line.children[1],
-  }));
+  const lines = app.detailLines();
   const progress = lines.find((line) => line.label === "阶段进度");
   assert.equal(progress.value, `${phase} · 30/100（30%）`);
   assert.equal(progress.valueNode.children.length, 0);
@@ -406,8 +427,7 @@ test("job explanations, next actions, and failure reasons render as text", async
 
   await app.context.selectJob("run-a");
 
-  const definitions = app.detail().children.find((node) => node.className === "job-definitions");
-  const values = definitions.children.map((line) => line.children[1]);
+  const values = app.detailLines().map((line) => line.valueNode);
   assert.ok(values.some((node) => node.textContent === message && node.children.length === 0));
   assert.ok(values.some((node) => node.textContent === nextAction && node.children.length === 0));
   assert.ok(values.some((node) => node.textContent === failureReason && node.children.length === 0));
@@ -429,14 +449,17 @@ test("known next actions are labelled and an explained failure is not repeated",
 
   await app.context.selectJob("run-a");
 
-  const definitions = app.detail().children.find((node) => node.className === "job-definitions");
-  const lines = definitions.children.map((line) => ({
-    label: line.children[0].textContent,
-    value: line.children[1].textContent,
-  }));
+  const lines = app.detailLines();
   assert.ok(lines.some((line) => line.label === "建议操作" && line.value === "查看作业日志"));
   assert.equal(lines.filter((line) => line.label === "失败原因").length, 0);
   assert.equal(lines.filter((line) => line.value.includes(failureReason)).length, 1);
+  for (const [action, label] of [
+    ["read_result", "读取并检查作业结果"],
+    ["verify_result", "核对结果位置、内容和修改时间"],
+  ]) {
+    const result = job("result", "", { explanation: { next_action: action } });
+    assert.equal(Object.fromEntries(app.context.jobDetailLines(result))["建议操作"], label);
+  }
 });
 
 test("a low disk warning advises freeing space in the job detail", async () => {
@@ -445,8 +468,7 @@ test("a low disk warning advises freeing space in the job detail", async () => {
     explanation: { waiting: true, message: "Low disk space", next_action: "free_disk_space" },
   })));
   await app.context.selectJob("run-a");
-  const details = app.detail().children.find((node) => node.className === "job-definitions");
-  assert.ok(details.children.some((line) => line.children[1].textContent === "先释放磁盘空间"));
+  assert.ok(app.detailLines().some((line) => line.value === "先释放磁盘空间"));
 });
 
 test("job detail distinguishes low output space from a missing directory", async () => {
@@ -470,8 +492,7 @@ test("job detail flags missing console output even when saved logs are readable"
     console_incomplete: true,
   })));
   await app.context.selectJob("run-a");
-  const details = app.detail().children.find((node) => node.className === "job-definitions");
-  assert.ok(details.children.some((line) => line.children[1].textContent.includes("部分输出可能未保存")));
+  assert.ok(app.detailLines().some((line) => line.value.includes("部分输出可能未保存")));
   assert.equal(app.detail().querySelector(".log-output").textContent, "retained");
 });
 
@@ -643,9 +664,8 @@ test("terminal job details stop polling but remain available for manual refresh"
 
   await app.context.selectJob("run-done", { autoRefresh: false });
   assert.equal(app.log().textContent, "read=1");
-  const definitions = app.detail().children.find((node) => node.className === "job-definitions");
-  assert.ok(definitions.children.some((line) => line.children[0].textContent === "完成时间"));
-  assert.equal(definitions.children.some((line) => line.children[0].textContent === "预计结束"), false);
+  assert.ok(app.detailLines().some((line) => line.label === "完成时间"));
+  assert.equal(app.detailLines().some((line) => line.label === "预计结束"), false);
   await app.poll();
   assert.equal(reads, 1);
   assert.equal(app.log().textContent, "read=1");
@@ -953,9 +973,8 @@ test("managed job ETA displays source, phase and waiting states consistently", a
   } });
   app.routes.set("/api/v1/jobs/run-a", () => response(current));
   await app.context.selectJob("run-a");
-  const definitions = app.detail().children.find((node) => node.className === "job-definitions");
-  assert.ok(definitions.children.some((line) => line.children[0].textContent === "阶段预计结束"));
-  assert.ok(definitions.children.some((line) => line.children[1].textContent === "日志进度"));
+  assert.ok(app.detailLines().some((line) => line.label === "阶段预计结束"));
+  assert.ok(app.detailLines().some((line) => line.value === "日志进度"));
   assert.match(app.context.formatJobEta(current), /^阶段约 /);
   Object.assign(current.eta, {
     source_kind: "submitted", scope: "job", format: "gpuops_progress",
@@ -1273,11 +1292,12 @@ test("the project recap is on demand and identifies results that changed later",
   await new Promise(setImmediate);
   assert.match(texts(app.element("recap-overview")), /去重后卡时 10.00/);
   assert.match(texts(app.element("recap-overview")), /gpu02 的数据不完整/);
+  assert.match(texts(app.element("recap-overview")), /待你决定 Choose baseline study · test-batch/);
   const content = texts(app.element("recap-projects"));
-  assert.match(content, /待你决定 Choose baseline/);
+  assert.doesNotMatch(content, /Choose baseline/);
   assert.match(content, /版本 v4-test/);
   assert.match(content, /结束后文件有改动/);
-  assert.match(content, /40.00 作业卡时/);
+  assert.match(content, /40.00\s+作业卡时/);
   await app.poll();
   assert.equal(app.requests.filter(p => p === path).length, 1);
 });
@@ -1368,8 +1388,366 @@ test("recap shows workload unions, filtered costs, a readable trend and failure 
   assert.match(texts(root), /失败作业卡时\s+4.00/);
   assert.equal(root.querySelector(".usage-training").style.height, "100%");
   root.querySelector(".usage-bin").onfocus();
-  assert.match(texts(root), /合计 5.00 卡时/);
+  assert.match(texts(root), /合计 5.00 卡时 · 训练 5.00/);
   assert.match(texts(root.querySelector(".usage-link")), /study · run-a 4.00/);
+});
+
+function recapJobs(count, extra = () => ({})) {
+  return Array.from({ length: count }, (_, index) => ({
+    run_id: `run-${index}`, name: `job-${index}`, status: "succeeded", server_id: "gpu01",
+    finished_at: "2026-12-29T06:00:00Z", issues: [], gpu_seconds: 3600, ...extra(index),
+  }));
+}
+
+function recapPayload(projects, extra = {}) {
+  const items = projects.map(([project, jobs]) => ({
+    project, count: jobs.length, needs_user: 0, issues: jobs.filter((job) => job.issues.length).length,
+    job_gpu_hours: jobs.length, card_hours: jobs.length, wait_hours: 0, notes: [],
+    jobs: jobs.map((job) => ({ ...job, project })),
+  }));
+  const count = items.reduce((total, item) => total + item.count, 0);
+  return {
+    from: "2026-12-29T07:00:00Z", to: "2026-12-30T07:00:00Z", partial: false, errors: [],
+    totals: { count, issues: 0, card_hours: count, job_gpu_hours: count }, projects: items, ...extra,
+  };
+}
+
+function countNodes(node) {
+  return 1 + node.children.reduce((total, child) => total + countNodes(child), 0);
+}
+
+test("a long recap builds rows only for open batches, a page at a time", async () => {
+  const app = await dashboard();
+  const jobs = recapJobs(1700, (index) => ({
+    batch_id: `round-${index % 17}`, issues: index < 200 ? ["failed"] : [],
+  }));
+  app.routes.set("/api/v1/recap?since=24h", () => response(recapPayload([["study", jobs]])));
+  app.run("setView('recap')");
+  await new Promise(setImmediate);
+  const root = app.element("recap-projects");
+  const rows = () => root.querySelectorAll(".recap-job").length;
+  const batches = () => root.querySelectorAll(".recap-batch");
+
+  assert.equal(rows(), 40);
+  assert.ok(countNodes(root) < 700, `${countNodes(root)} nodes`);
+  assert.equal(batches().length, 8);
+  root.querySelector(".is-outer").onclick();
+  assert.equal(batches().length, 17);
+
+  // Batches past the first four stay closed and empty until the reader opens them.
+  const toggle = (batch) => {
+    batch.children[0].onclick();
+    batch.open = !batch.open;
+    batch.ontoggle();
+  };
+  const last = () => batches().at(-1);
+  assert.equal(last().querySelector(".recap-job"), null);
+  toggle(last());
+  assert.equal(last().querySelectorAll(".recap-job").length, 10);
+  last().querySelector(".recap-more").onclick();
+  assert.equal(last().querySelectorAll(".recap-job").length, 60);
+  assert.match(last().querySelector(".recap-more").textContent, /再显示 40 项，剩余 40 项/);
+  last().querySelector(".recap-more").onclick();
+  assert.equal(last().querySelectorAll(".recap-job").length, 100);
+  assert.equal(last().querySelector(".recap-more"), null);
+
+  // The reader's choice survives a refresh, and closing a batch frees its rows.
+  toggle(batches()[0]);
+  assert.equal(batches()[0].querySelector(".recap-job"), null);
+  app.context.refresh({ manual: true });
+  await new Promise(setImmediate);
+  assert.equal(last().querySelectorAll(".recap-job").length, 100);
+  assert.equal(batches()[0].open, false);
+});
+
+test("the recap filter searches every job, including rows that were never built", async () => {
+  const app = await dashboard();
+  const jobs = recapJobs(900, (index) => ({
+    batch_id: "round-1", purpose: index === 899 ? "Needle" : "", issues: index === 5 ? ["failed"] : [],
+  }));
+  app.routes.set("/api/v1/recap?since=24h", () => response(recapPayload([["study", jobs]])));
+  app.run("setView('recap')");
+  await new Promise(setImmediate);
+  const root = app.element("recap-projects");
+  const names = () => root.querySelectorAll(".recap-job").map((row) => row.title.split("\n")[0]);
+
+  app.element("recap-search").value = " needle  STUDY ";
+  app.element("recap-search").oninput();
+  assert.deepEqual(names(), ["run-899"]);
+  assert.equal(app.element("recap-matches").textContent, "找到 1 项");
+
+  app.element("recap-search").value = "";
+  app.element("recap-issues").checked = true;
+  app.element("recap-issues").onchange();
+  assert.deepEqual(names(), ["run-5"]);
+
+  app.element("recap-search").value = "absent";
+  app.element("recap-search").oninput();
+  assert.match(texts(root), /没有符合条件的作业/);
+});
+
+test("switching recap periods reuses complete answers and never keeps a partial one", async () => {
+  const app = await dashboard();
+  const reads = (since) => app.requests.filter((url) => url === `/api/v1/recap?since=${since}`).length;
+  const choose = async (value) => {
+    app.element("recap-since").onchange({ target: { value } });
+    await new Promise(setImmediate);
+  };
+  let partial = { partial: true, errors: [{ server_id: "gpu02" }] };
+  const month = deferred();
+  app.routes.set("/api/v1/recap?since=24h", () => response(recapPayload([["day", recapJobs(1)]])));
+  app.routes.set("/api/v1/recap?since=7d", () => response(recapPayload([["week", recapJobs(2)]], partial)));
+  app.routes.set("/api/v1/recap?since=30d", () => month.promise);
+  app.run("setView('recap')");
+  await new Promise(setImmediate);
+
+  // While a month is read, the day stays readable and is marked as out of date.
+  await choose("30d");
+  assert.match(texts(app.element("recap-projects")), /day/);
+  assert.ok(app.element("recap-content").classes.has("is-outdated"));
+  assert.match(app.element("recap-time").textContent, /正在读取近 30 天/);
+  await choose("24h");
+  assert.equal(reads("24h"), 1);
+  assert.equal(app.element("recap-content").attributes["aria-busy"], "false");
+  await choose("30d");
+  assert.equal(reads("30d"), 1);
+  month.resolve(response(recapPayload([["month", recapJobs(3)]])));
+  await new Promise(setImmediate);
+  assert.match(texts(app.element("recap-projects")), /month/);
+
+  await choose("7d");
+  assert.match(texts(app.element("recap-overview")), /gpu02 的数据不完整/);
+  await choose("24h");
+  partial = {};
+  await choose("7d");
+  assert.equal(reads("7d"), 2);
+  assert.doesNotMatch(texts(app.element("recap-overview")), /数据不完整/);
+  await app.context.refresh({ manual: true });
+  assert.equal(reads("7d"), 3);
+
+  // A failed read must not leave another period's numbers on screen.
+  app.routes.set("/api/v1/recap?since=6h", () => { throw new Error("host unavailable"); });
+  await choose("6h");
+  assert.match(texts(app.element("recap-error")), /host unavailable/);
+  assert.equal(app.element("recap-projects").children.length, 0);
+});
+
+test("the usage chart is one tab stop and arrow keys read each period", async () => {
+  const app = await dashboard();
+  const trend = [1, 4, 2].map((hours, index) => ({
+    from: `2026-12-29T0${index}:00:00Z`, to: `2026-12-29T0${index + 1}:00:00Z`,
+    card_hours: hours, training_card_hours: hours / 2,
+  }));
+  app.context.totals = { card_hours: 7, labeled_percent: 50, by_workload: { training: { card_hours: 3.5, job_gpu_hours: 3.5 } } };
+  app.context.trend = trend;
+  const root = app.run("renderUsage(totals, trend, [])");
+  const bins = root.querySelectorAll(".usage-bin");
+  assert.deepEqual(bins.map((bin) => bin.tabIndex), [-1, -1, 0]);
+  bins[2].onkeydown({ key: "ArrowLeft", preventDefault() {} });
+  assert.deepEqual(bins.map((bin) => bin.tabIndex), [-1, 0, -1]);
+  assert.match(root.querySelector(".usage-readout").textContent, /合计 4.00 卡时 · 训练 2.00/);
+  bins[1].onblur();
+  assert.doesNotMatch(root.querySelector(".usage-readout").textContent, /合计/);
+
+  const method = root.querySelector(".usage-method");
+  assert.equal(method.querySelector(".usage-table"), null);
+  method.open = true;
+  method.ontoggle();
+  assert.match(texts(method), /不能相加/);
+  assert.equal(method.querySelector(".usage-table").children[0].children[1].children.length, 3);
+});
+
+test("returning from a recap job restores the recap where the reader left it", async () => {
+  const app = await dashboard();
+  app.routes.set("/api/v1/recap?since=24h", () => response(recapPayload([["study", recapJobs(3)]])));
+  app.routes.set("/api/v1/jobs/run-1?server=gpu01", () => response(job("run-1", "log")));
+  app.run("setView('recap')");
+  await new Promise(setImmediate);
+  app.context.window.scrollY = 640;
+  app.media.matches = true;
+  app.element("recap-projects").querySelectorAll(".recap-job")[1].onclick();
+  await new Promise(setImmediate);
+  assert.equal(app.run("state.view"), "queue");
+  assert.deepEqual({ ...app.detail().scrolledIntoView }, { block: "start" });
+  const back = app.detail().querySelector(".detail-back");
+  assert.match(back.textContent, /返回项目回顾/);
+  back.onclick();
+  assert.equal(app.run("state.view"), "recap");
+  assert.equal(app.scrolls.at(-1), 640);
+  assert.equal(app.requests.filter((url) => url.startsWith("/api/v1/recap")).length, 1);
+});
+
+test("turning back through history reuses complete pages from this visit only", async () => {
+  const app = await dashboard();
+  const url = (cursor, project) => "/api/v1/history?limit=50"
+    + (project ? `&project=${project}` : "") + (cursor ? `&cursor=${cursor}` : "");
+  const reads = (target) => app.requests.filter((item) => item === target).length;
+  const shown = () => app.element("queue-body").children[0].dataset.jobId;
+  const down = { id: "gpu02", online: false, error: "worker offline" };
+  const up = { id: "gpu01", online: true };
+  let lastServers = [up, down];
+  const page = (id, next, servers = () => [up]) => () => response({
+    updated_at: "2026-09-20T12:00:00Z", items: [queueItem(id)], servers: servers(),
+    projects: ["a"], next_cursor: next,
+  });
+  app.routes.set(url(), page("one", "p2"));
+  app.routes.set(url("p2"), page("two", "p3"));
+  app.routes.set(url("p3"), page("three", null, () => lastServers));
+  app.routes.set(url("", "a"), page("a-one", null));
+
+  await app.context.setQueueMode("history");
+  await app.context.showNextHistoryPage();
+  await app.context.showPreviousHistoryPage();
+  assert.equal(shown(), "one");
+  assert.equal(app.element("history-page-label").textContent, "第 1 页");
+  assert.equal(app.element("history-previous").disabled, true);
+  await app.context.showNextHistoryPage();
+  assert.equal(shown(), "two");
+  assert.deepEqual([reads(url()), reads(url("p2"))], [1, 1]);
+
+  // A page missing a server is shown with its warning but read again next time.
+  await app.context.showNextHistoryPage();
+  assert.match(texts(app.element("queue-errors")), /历史记录不完整/);
+  await app.context.showPreviousHistoryPage();
+  assert.equal(app.element("queue-errors").children.length, 0);
+  lastServers = [up];
+  await app.context.showNextHistoryPage();
+  assert.equal(reads(url("p3")), 2);
+  assert.equal(app.element("queue-errors").children.length, 0);
+
+  // A failed page keeps the one on screen and is not remembered either.
+  await app.context.showPreviousHistoryPage();
+  await app.context.refresh({ manual: true });
+  assert.equal(reads(url("p2")), 2);
+  app.routes.set(url("p3"), () => { throw new Error("history unavailable"); });
+  await app.context.showNextHistoryPage();
+  assert.equal(shown(), "two");
+  assert.equal(app.element("history-page-label").textContent, "第 2 页");
+  assert.match(texts(app.element("queue-errors")), /history unavailable/);
+  app.routes.set(url("p3"), page("three", null));
+  await app.context.showNextHistoryPage();
+  assert.equal(shown(), "three");
+
+  // The manual refresh above forgot the first page, so it is read again.
+  await app.context.showPreviousHistoryPage();
+  await app.context.showPreviousHistoryPage();
+  assert.equal(reads(url()), 2);
+
+  // Another main view, another project and leaving history all start afresh.
+  await app.context.showNextHistoryPage();
+  const before = reads(url("p2"));
+  app.run("setView('overview')");
+  app.run("setView('queue')");
+  await new Promise(setImmediate);
+  assert.equal(reads(url("p2")), before + 1);
+  assert.equal(app.element("history-page-label").textContent, "第 2 页");
+  await app.context.showPreviousHistoryPage();
+  assert.equal(reads(url()), 3);
+  app.element("history-project").value = "a";
+  await app.context.changeHistoryProject();
+  assert.equal(shown(), "a-one");
+  app.element("history-project").value = "";
+  await app.context.changeHistoryProject();
+  assert.equal(reads(url()), 4);
+  await app.context.setQueueMode("active");
+  await app.context.setQueueMode("history");
+  assert.equal(reads(url()), 5);
+});
+
+test("a history page read before a refresh cannot come back as a reused page", async () => {
+  const app = await dashboard();
+  const first = "/api/v1/history?limit=50";
+  const slow = deferred();
+  const page = (id) => response({ items: [queueItem(id)], servers: [], projects: [], next_cursor: null });
+  app.routes.set(first, () => slow.promise);
+  const loading = app.context.setQueueMode("history");
+  await app.context.setQueueMode("active");
+  app.routes.set(first, () => page("fresh"));
+  await app.context.setQueueMode("history");
+  slow.resolve(page("late"));
+  await loading;
+  assert.equal(app.element("queue-body").children[0].dataset.jobId, "fresh");
+  assert.equal(app.run("state.historyPages.get(null).items[0].id"), "fresh");
+  assert.equal(app.element("queue-region").attributes["aria-busy"], "false");
+});
+
+test("the fleet map separates free cards from reserved ones and leads to their rows", async () => {
+  const app = await dashboard();
+  const card = (index, extra = {}) => ({
+    index, status: "idle", processes: [], memory_used_mib: 12288, memory_total_mib: 24576,
+    name: "NVIDIA GeForce RTX 3090", ...extra,
+  });
+  app.routes.set("/api/v1/snapshot", () => response({ summary: { idle: 2, total: 3 }, servers: [
+    server("gpu01", { gpus: [
+      card(0), card(1, { capacity: { jobs: [{ run_id: "next", exclusive: true, memory_mib: 1024 }] } }),
+      card(2, { status: "busy" }),
+    ] }),
+  ] }));
+  await app.poll();
+  assert.equal(app.element("summary-total").textContent, 3);
+  assert.equal(app.element("summary-busy").dataset.zero, "true");
+  const cells = app.element("fleet-map").querySelectorAll(".fleet-cell");
+  assert.deepEqual(cells.map((cell) => cell.className), [
+    "fleet-cell gpu-idle", "fleet-cell gpu-idle is-reserved", "fleet-cell gpu-busy",
+  ]);
+  assert.match(cells[1].title, /空闲，已有预留/);
+  assert.equal(cells[2].children[0].style.height, "50%");
+  assert.match(texts(app.element("server-list")), /3 × RTX 3090/);
+  const button = app.element("fleet-map").querySelector(".fleet-server");
+  assert.equal(button.attributes["aria-label"], "跳到 GPU01，空闲 2，占用 1");
+  button.onclick({});
+  assert.deepEqual({ ...app.element("server-list").children[0].scrolledIntoView }, { block: "start" });
+});
+
+test("grouping the job panel keeps every reported field", async () => {
+  const app = await dashboard();
+  const current = job("run-a", "log", {
+    project: "study", server: "gpu01", gpus: [0], batch_id: "b", purpose: "p", variant: "v", seed: "1",
+    code_revision: "c", workload: "training", working_directory: "/w", command: "run", failure_reason: "bad",
+    cancel_requested_at: "2026-12-26T08:44:00Z", cancel_reason: "r", console_incomplete: true,
+    exclusive: false, memory_mib: 1024,
+    eta: { source_kind: "logs", scope: "phase", end_at: "2099-01-01T00:00:00Z", basis: "3/4" },
+    explanation: { message: "m", next_action: "retry", details: {
+      progress: { phase: "train", current: 3, total: 4 },
+      queue_wait: { wait_seconds: 5, blocker_seconds: {} },
+      failure: { category: "disk_full", evidence: "ENOSPC" },
+      memory_peaks: [{ gpu_index: 0, observed_peak_mib: 1, samples: 1, max_gap_seconds: 1 }],
+      output_disk: { directory: "/out", free_bytes: 1, required_mib: 1 },
+      gpus: [{ allocated_index: 0, jobs: [{ run_id: "peer", exclusive: false, memory_mib: 1 }] }],
+      observation: {
+        health: { status: "active", message: "h", last_activity_at: "2026-12-26T08:44:00Z" },
+        result: { status: "stale", path: "/r", message: "s", modified_at: "2026-12-26T08:44:00Z" },
+        health_history: [{ status: "active", message: "x", observed_at: "2026-12-26T08:44:00Z" }],
+      },
+    } },
+  });
+  app.routes.set("/api/v1/jobs/run-a", () => response(current));
+  await app.context.selectJob("run-a");
+  const expected = app.context.jobDetailLines(current).map(([label]) => label).sort();
+  assert.ok(expected.length > 30, `${expected.length} fields`);
+  assert.deepEqual(app.detailLines().map((line) => line.label).sort(), [...expected]);
+  assert.equal(app.detailLines()[0].label, "失败线索");
+  assert.equal(app.detail().querySelector(".job-progress").children[0].style.width, "75%");
+});
+
+test("the panel stacks under the list at the same width in the script and the stylesheet", () => {
+  const css = readFileSync(resolve(__dirname, "../src/gpuops/web/static/styles.css"), "utf8");
+  const width = script.match(/const STACKED_LAYOUT = "\(max-width: (\d+)px\)"/)[1];
+  const rules = css.split(`@media (max-width: ${width}px) {`)[1].split("@media")[0];
+  assert.match(rules, /\.queue-layout \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+});
+
+test("a redraw returns focus to the same control", async () => {
+  const app = await dashboard();
+  let line = 0;
+  app.routes.set("/api/v1/jobs/run-a", () => response(job("run-a", `line ${++line}`)));
+  await app.context.selectJob("run-a");
+  const button = app.detail().querySelector(".danger-button");
+  app.context.document.activeElement = Object.assign(button, { closest: () => null });
+  await app.poll();
+  const next = app.detail().querySelector(".danger-button");
+  assert.notEqual(next, button);
+  assert.deepEqual({ ...next.focusOptions }, { preventScroll: true });
 });
 
 test("job reports throughput and MFU with the correct scope and missing data", async () => {
@@ -1377,6 +1755,8 @@ test("job reports throughput and MFU with the correct scope and missing data", a
   const lines = compute => Object.fromEntries(app.context.jobDetailLines(
     job("r", "", {workload:"training", explanation: {details:{compute}}})));
   assert.equal(lines()["算力上报"], "未上报");
+  const partial = job("r", "", {explanation: {details: {report_status: "partial"}}});
+  assert.match(Object.fromEntries(app.context.jobDetailLines(partial))["算力上报"], /日志不完整/);
   const offline = app.context.jobDetailLines(job("r", "", {detail_error:"explanation unavailable"}));
   assert.match(Object.fromEntries(offline)["算力上报"], /读取失败，无法判断/);
   assert.match(lines({issue:"invalid_record"})["算力上报"], /记录无效/);
@@ -1387,4 +1767,45 @@ test("job reports throughput and MFU with the correct scope and missing data", a
   assert.match(values["阶段平均吞吐"], /160 TFLOP\/s · 2 卡平均 80/);
   assert.match(values.MFU, /112.7%.*142.*允许共享.*高于理论峰值/);
   assert.equal(lines({...report, issue:"peak_unknown"}).MFU, "该型号或精度暂无理论峰值");
+  const unknown = { ...report, issue: "peak_unknown" };
+  assert.match(lines({ ...unknown, issue_detail: "unknown_precision" }).MFU, /未识别上报的精度/);
+  assert.match(lines({ ...unknown, issue_detail: "unknown_model" }).MFU, /显卡型号暂无理论峰值/);
+  const invalid = lines({ issue: "invalid_record", rejected_records: 2, issue_detail: "extra_fields" });
+  assert.match(invalid["上报提示"], /忽略 2 条.*多余字段/);
+  assert.equal(invalid.MFU, undefined);
+});
+
+test("job details separate the latest count from phase totals and flag incomplete coverage", async () => {
+  const app = await dashboard();
+  const latest = {
+    phase: "eval", precision: "bf16", elapsed_seconds: 20, flops: 5e13,
+    tflops_per_second: 2.5, mfu_percent: 3.521, peak_tflops: 71, gpu_count: 1,
+    observed_at: "2026-12-30T00:00:00Z",
+  };
+  const single = { ...latest, segments: 1 };
+  const details = (phases) => Object.fromEntries(app.context.computeLines({ ...latest, phases }));
+  const one = details([single]);
+  assert.match(one["算力上报"], /50 TFLOPs/);
+  assert.equal(one["分阶段汇总"], undefined);
+  const repeated = { ...single, segments: 2, elapsed_seconds: 40, flops: 1e14 };
+  assert.match(details([repeated])["分阶段汇总"], /eval.*2 段.*100 TFLOPs/);
+
+  const training = {
+    phase: "training", precision: "bf16", segments: 3, elapsed_seconds: 300, flops: 2.4e16,
+    tflops_per_second: 80, mfu_percent: 112.7, issue: "above_peak",
+  };
+  const compute = {
+    ...latest, phases: [training, single], allows_sharing: true,
+    possibly_incomplete: true, rejected_records: 1, last_rejection: "elapsed_exceeds_job_age",
+  };
+  app.routes.set("/api/v1/jobs/run-a", () => response(job("run-a", "", { explanation: { details: { compute } } })));
+  await app.context.selectJob("run-a");
+  const fields = Object.fromEntries(app.detailLines().map(({ label, value }) => [label, value]));
+  assert.match(fields["算力上报"], /最近一段.*eval.*50 TFLOPs/);
+  assert.match(fields.MFU, /^3.521%.*允许共享/);
+  assert.match(fields["上报提示"], /可能不完整.*忽略 1 条.*累计计时超过作业运行时间/);
+  const summaries = fields["分阶段汇总"].split("\n");
+  assert.equal(summaries.length, 2);
+  assert.match(summaries[0], /training.*bf16.*3 段.*5分.*24 PFLOPs.*80 TFLOP\/s.*MFU 112.7%.*高于理论峰值/);
+  assert.match(summaries[1], /eval.*bf16.*1 段.*50 TFLOPs.*2.5 TFLOP\/s.*MFU 3.521%/);
 });

@@ -6,7 +6,7 @@ import ipaddress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -75,9 +75,12 @@ def create_app(provider: DashboardProvider | None = None) -> FastAPI:
         return await dashboard.get_queue(fresh=fresh)
 
     @app.get("/api/v1/recap")
-    async def recap(since: str = "24h", project: str | None = Query(None, min_length=1)):  # type: ignore[no-untyped-def]
+    async def recap(
+        since: str = "24h", project: str | None = Query(None, min_length=1)
+    ) -> JSONResponse:
         try:
-            return await dashboard.get_recap(since=since, project=project)
+            # Recap is already JSON-ready. Avoid walking thousands of rows a second time.
+            return JSONResponse(await dashboard.get_recap(since=since, project=project))
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 

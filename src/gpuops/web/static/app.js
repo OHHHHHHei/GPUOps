@@ -16,6 +16,7 @@ const STATUS_LABELS = {
   cancelled: "已取消",
   cancel_requested: "取消中",
 };
+const PRIORITY_LABELS = { urgent: "紧急", high: "高", normal: "普通", low: "低" };
 
 const COLLECTION_ERROR_LABELS = {
   telemetry_stale: "GPU 采样延迟",
@@ -97,6 +98,8 @@ const DETAIL_POLLING_STATES = new Set([
   "cancel_requested",
 ]);
 const HISTORY_PAGE_SIZE = 50;
+// Below this width the job panel sits under the list; styles.css uses the same value.
+const STACKED_LAYOUT = "(max-width: 1200px)";
 const NEXT_ACTION_LABELS = {
   wait: "继续等待",
   adjust_schedule: "调整调度设置",
@@ -107,6 +110,8 @@ const NEXT_ACTION_LABELS = {
   adjust_resources: "调整资源请求",
   inspect_gpu_status: "检查 GPU 状态",
   inspect_logs: "查看作业日志",
+  read_result: "读取并检查作业结果",
+  verify_result: "核对结果位置、内容和修改时间",
   review_gpu_memory: "核对显存占用与训练配置",
   check_disk_space: "检查可用磁盘空间",
   check_quota: "检查存储配额",
@@ -149,6 +154,7 @@ const QUEUE_REASONS = {
 const state = {
   selectedJobId: null,
   selectedJobServer: null,
+  selectedFromRecap: false,
   renderKeys: {},
   selectedJobAutoRefresh: false,
   polls: {},
@@ -161,14 +167,23 @@ const state = {
   queueMode: "active",
   activeQueue: null,
   historyPage: null,
+  historyPages: new Map(),
   historyProject: "",
   historyCursor: null,
   historyPreviousCursors: [],
   historyRequestId: 0,
   historyLoading: false,
-  recapRequestId: 0,
   recap: null,
+  recapSince: "24h",
+  recapShown: null,
+  recapCache: new Map(),
+  recapPending: new Map(),
+  recapRequestId: 0,
+  recapBatches: new Map(),
+  recapExpanded: new Set(),
+  recapMethodOpen: false,
   view: "overview",
+  scroll: {},
 };
 
 const byId = (id) => document.getElementById(id);
@@ -186,18 +201,37 @@ function setConnection(status, label) {
   byId("connection-label").textContent = label;
 }
 
+const DATE_TIME = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
 function formatDate(value) {
   if (!value) return "-";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(date);
+  return Number.isNaN(date.getTime()) ? value : DATE_TIME.format(date);
+}
+
+function formatMinute(value) {
+  const text = formatDate(value);
+  return /\d:\d\d:\d\d$/.test(text) ? text.slice(0, -3) : text;
+}
+
+// Sampling times are nearly always from today; the date appears only when it is not.
+function formatClock(value) {
+  const text = formatDate(value);
+  const [today] = formatDate(Date.now()).split(" ");
+  return text.startsWith(`${today} `) ? text.slice(today.length + 1) : text;
+}
+
+const HOURS = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function formatHours(value) {
+  return HOURS.format(value || 0);
 }
 
 function formatDuration(totalSeconds) {
@@ -241,6 +275,23 @@ function forget(area) {
   delete state.renderKeys[area];
 }
 
+// A redraw replaces the focused control; hand focus to its successor.
+function replaceKeepingFocus(container, nodes) {
+  const active = document.activeElement;
+  const key = active?.dataset?.focusKey;
+  const inside = key && container.contains(active);
+  container.replaceChildren(...nodes);
+  if (!inside) return;
+  Array.from(container.querySelectorAll("[data-focus-key]"))
+    .find((node) => node.dataset.focusKey === key)?.focus({ preventScroll: true });
+}
+
+// "outdated" also dims what is on screen, because it answers an earlier question.
+function setBusy(node, busy, outdated = false) {
+  node.setAttribute("aria-busy", String(busy));
+  node.classList.toggle("is-outdated", busy && outdated);
+}
+
 function statusPill(status) {
   return element("span", `status-pill status-${status}`, STATUS_LABELS[status] || status);
 }
@@ -254,23 +305,75 @@ function valueCell(label, value, className) {
   return cell;
 }
 
+function meterTrack(ratio) {
+  const track = element("span", "meter-track");
+  const fill = element("span", "meter-fill");
+  fill.style.width = `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`;
+  track.appendChild(fill);
+  return track;
+}
+
 // Text over a thin bar; without a usable ratio only the text is shown.
 function meter(text, ratio, { warnAt = Infinity } = {}) {
   if (!Number.isFinite(ratio)) return text;
   const wrap = element("div", `meter${ratio >= warnAt ? " is-high" : ""}`);
   wrap.appendChild(element("span", "meter-value", text));
-  const track = element("span", "meter-track");
-  const fill = element("span", "meter-fill");
-  fill.style.width = `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`;
-  track.appendChild(fill);
-  wrap.appendChild(track);
+  wrap.appendChild(meterTrack(ratio));
   return wrap;
 }
 
 function renderSummary(summary) {
-  ["idle", "busy", "residual", "unknown", "offline"].forEach((key) => {
-    byId(`summary-${key}`).textContent = summary?.[key] ?? "-";
+  ["idle", "busy", "residual", "unknown", "offline", "total"].forEach((key) => {
+    const node = byId(`summary-${key}`);
+    node.textContent = summary?.[key] ?? "-";
+    node.dataset.zero = String(!summary?.[key]);
   });
+}
+
+function memoryRatio(gpu) {
+  return Number.isFinite(gpu.memory_used_mib) && gpu.memory_total_mib > 0
+    ? gpu.memory_used_mib / gpu.memory_total_mib : NaN;
+}
+
+// The whole fleet at a glance: one cell per card, leading to its row below.
+function renderFleetServer(server) {
+  const button = element("button", "fleet-server");
+  button.type = "button";
+  button.dataset.focusKey = `fleet:${server.id}`;
+  button.appendChild(element("span", "fleet-name", server.label));
+  const cells = element("span", "fleet-cells");
+  const counts = new Map();
+  server.gpus.forEach((gpu) => {
+    const label = STATUS_LABELS[gpu.status] || gpu.status;
+    counts.set(label, (counts.get(label) || 0) + 1);
+    const reserved = gpu.capacity?.jobs?.length || (gpu.hold && gpu.hold.status !== "failed");
+    const cell = element("span", `fleet-cell gpu-${gpu.status}${reserved ? " is-reserved" : ""}`);
+    cell.dataset.gpu = gpu.index;
+    cell.title = [
+      `GPU ${gpu.index}`,
+      label + (gpu.status === "idle" && reserved ? "，已有预留" : ""),
+      Number.isFinite(memoryRatio(gpu)) && formatMemory(gpu.memory_used_mib, gpu.memory_total_mib),
+      Number.isFinite(gpu.utilization_percent) && `利用率 ${gpu.utilization_percent}%`,
+    ].filter(Boolean).join(" · ");
+    if (gpu.status !== "idle" && Number.isFinite(memoryRatio(gpu))) {
+      const fill = element("span", "fleet-fill");
+      fill.style.height = `${Math.round(Math.min(1, memoryRatio(gpu)) * 100)}%`;
+      cell.appendChild(fill);
+    }
+    cells.appendChild(cell);
+  });
+  button.appendChild(cells);
+  button.setAttribute("aria-label", `跳到 ${server.label}，${
+    Array.from(counts, ([label, count]) => `${label} ${count}`).join("，") || "暂无 GPU 数据"}`);
+  button.addEventListener("click", (event) => {
+    const section = Array.from(byId("server-list").children)
+      .find((child) => child.dataset.serverId === server.id);
+    const index = event.target?.closest?.(".fleet-cell")?.dataset.gpu;
+    const row = index !== undefined && section?.querySelector(`[data-gpu="${index}"]`);
+    if (row) row.classList.add("is-target");
+    (row || section)?.scrollIntoView({ block: row ? "center" : "start" });
+  });
+  return button;
 }
 
 function renderProcesses(gpu) {
@@ -393,6 +496,7 @@ function renderHold(server, gpu, stack) {
   if (!action) return;
   const button = element("button", "hold-button", action);
   button.type = "button";
+  button.dataset.focusKey = `hold:${server.id}:${gpu.index}`;
   button.setAttribute("aria-label", `${server.label} GPU ${gpu.index} ${action}`);
   button.addEventListener("click", () => openHoldDialog(server, gpu, action));
   line.appendChild(button);
@@ -516,16 +620,16 @@ function renderCapacity(gpu, server) {
 
 function renderGpuRow(gpu, server) {
   const row = element("tr", `gpu-row gpu-${gpu.status}`);
+  row.dataset.gpu = gpu.index;
   const process = renderProcesses(gpu);
-  row.appendChild(valueCell("GPU", String(gpu.index), "gpu-index"));
-  row.appendChild(valueCell("实测状态", statusPill(gpu.status)));
+  row.appendChild(valueCell("GPU", element("span", "gpu-tile", gpu.index), "gpu-index"));
+  row.appendChild(valueCell("实测状态", statusPill(gpu.status), "status-cell"));
   const utilization = gpu.utilization_percent;
   row.appendChild(valueCell("利用率", Number.isFinite(utilization)
     ? meter(`${utilization}%`, utilization / 100) : "-", "numeric"));
   row.appendChild(valueCell("显存", meter(
     formatMemory(gpu.memory_used_mib, gpu.memory_total_mib),
-    Number.isFinite(gpu.memory_used_mib) && gpu.memory_total_mib > 0
-      ? gpu.memory_used_mib / gpu.memory_total_mib : NaN,
+    memoryRatio(gpu),
     { warnAt: 0.9 },
   ), "numeric memory-cell"));
   row.appendChild(valueCell("作业预留", renderCapacity(gpu, server), "capacity-cell"));
@@ -538,6 +642,16 @@ function renderGpuRow(gpu, server) {
   row.appendChild(valueCell("运行", process.elapsed, "duration-cell"));
   row.appendChild(valueCell("预计结束", process.eta, "eta-cell"));
   return row;
+}
+
+function gpuModels(gpus) {
+  const counts = new Map();
+  gpus.forEach(({ name }) => {
+    if (!name || name === "Unknown") return;
+    const model = name.replace(/NVIDIA |GeForce /g, "");
+    counts.set(model, (counts.get(model) || 0) + 1);
+  });
+  return Array.from(counts, ([model, count]) => `${count} × ${model}`).join("，");
 }
 
 function renderServer(server) {
@@ -554,6 +668,8 @@ function renderServer(server) {
   const name = element("div", "server-title-line");
   name.appendChild(element("h3", "", server.label));
   name.appendChild(statusPill(server.status));
+  const models = gpuModels(server.gpus);
+  if (models) name.appendChild(element("span", "server-model", models));
   heading.appendChild(name);
   const meta = element(
     "span",
@@ -564,7 +680,7 @@ function renderServer(server) {
         : "采样延迟"
       : server.stale
         ? `陈旧数据 · ${formatDate(server.last_seen)}`
-      : formatDate(server.last_seen),
+      : formatClock(server.last_seen),
   );
   meta.title = "最近一次成功采集";
   heading.appendChild(meta);
@@ -622,19 +738,20 @@ function renderGpuServers(snapshot) {
       ?.scrollLeft,
   ]));
   const sections = servers.map(renderServer);
-  list.replaceChildren(...sections);
+  replaceKeepingFocus(list, sections);
   sections.forEach((section) => {
     const left = scrollLeft.get(section.dataset.serverId);
     const wrap = Array.from(section.children).find((child) => child.className === "table-scroll");
     if (wrap && left) wrap.scrollLeft = left;
   });
+  replaceKeepingFocus(byId("fleet-map"), servers.map(renderFleetServer));
 }
 
 function renderProcessEtas(payload) {
   state.processEtas = new Map(payload.servers.flatMap((server) =>
     server.processes.map((process) => [`${server.id}:${process.pid}`, process])));
   const etaUpdate = byId("eta-update");
-  etaUpdate.textContent = `估时 ${formatDate(payload.updated_at)}`;
+  etaUpdate.textContent = `估时 ${formatClock(payload.updated_at)}`;
   etaUpdate.title = "日志估时检查时间；每条估时的日志采样时间见悬停说明";
   if (state.snapshot) renderGpuServers(state.snapshot);
 }
@@ -642,7 +759,7 @@ function renderProcessEtas(payload) {
 function renderSnapshot(snapshot) {
   state.snapshot = snapshot;
   renderSummary(snapshot.summary);
-  byId("snapshot-time").textContent = `采集 ${formatDate(snapshot.generated_at)}`;
+  byId("snapshot-time").textContent = `采集 ${formatClock(snapshot.generated_at)}`;
   renderGpuServers(snapshot);
   const messages = snapshot.servers.length
     ? snapshot.servers.map(serverProblem).filter(Boolean)
@@ -668,6 +785,7 @@ function queueRow(item, queueMode) {
 
   const jobCell = valueCell("作业", "", "queue-name-cell");
   jobCell.appendChild(element("strong", "", item.name));
+  jobCell.title = `${item.name}\n${item.id}`;
   jobCell.appendChild(element("span", "subdued mono", item.id));
   row.appendChild(jobCell);
 
@@ -678,23 +796,33 @@ function queueRow(item, queueMode) {
   const mode = placementMode(item);
   if (mode) placementCell.appendChild(element("span", "subdued placement-mode", mode));
   row.appendChild(placementCell);
+  const priority = item.priority && element(
+    "span", `priority-${item.priority}`, PRIORITY_LABELS[item.priority] || item.priority,
+  );
   if (queueMode === "history") {
     row.appendChild(valueCell("项目", item.project, "history-project-cell"));
-    row.appendChild(valueCell("优先级", item.priority));
-    row.appendChild(valueCell("完成", formatDate(item.finished_at)));
+    row.appendChild(valueCell("优先级", priority));
+    const finished = valueCell("完成", formatMinute(item.finished_at));
+    finished.title = formatDate(item.finished_at);
+    row.appendChild(finished);
   } else {
-    row.appendChild(valueCell("优先级", item.priority));
+    row.appendChild(valueCell("优先级", priority));
     row.appendChild(valueCell("开始", item.estimated_start
-      ? formatDate(item.estimated_start) : "等待调度"));
-    const end = valueCell("预计结束", formatJobEta(item));
-    const progress = item.eta?.source_kind === "submitted" && formatStructuredProgress(item.eta);
-    end.title = [processEtaDetails(item), progress].filter(Boolean).join("\n");
+      ? formatMinute(item.estimated_start) : "等待调度"));
+    const eta = formatJobEta(item);
+    const end = valueCell("预计结束", !item.estimated_start && eta === "等待调度" ? "-" : eta);
+    const progress = structuredProgress(item.eta);
+    if (progress?.total) end.appendChild(meterTrack(progress.current / progress.total));
+    end.title = [
+      processEtaDetails(item), progress && formatStructuredProgress(item.eta),
+    ].filter(Boolean).join("\n");
     row.appendChild(end);
   }
 
   const select = () => selectJob(item.id, {
     autoRefresh: queueMode === "active",
     server: item.server,
+    reveal: true,
   });
   row.addEventListener("click", select);
   row.addEventListener("keydown", (event) => {
@@ -729,7 +857,7 @@ function renderQueueHead(mode) {
 function renderQueuePage(queue, mode) {
   const items = queue.items || [];
   renderQueueHead(mode);
-  byId("queue-time").textContent = `更新 ${formatDate(queue.updated_at)}`;
+  byId("queue-time").textContent = `更新 ${formatClock(queue.updated_at)}`;
   const errors = queueServerErrors(queue.servers, mode);
   byId("queue-errors").replaceChildren(
     ...errors.map((message) => element("div", "error-banner", message)),
@@ -764,6 +892,7 @@ function renderQueue(queue) {
 function clearJobSelection() {
   state.selectedJobId = null;
   state.selectedJobServer = null;
+  state.selectedFromRecap = false;
   state.selectedJobAutoRefresh = false;
   forget("job");
   state.detailRequestId += 1;
@@ -806,42 +935,64 @@ function updateHistoryControls() {
   byId("history-page-label").textContent = `第 ${state.historyPreviousCursors.length + 1} 页`;
 }
 
-function renderHistoryLoading() {
+// Without a page to keep on screen, or when it belongs to another project, say so instead.
+function renderHistoryLoading(previousPage) {
+  setBusy(byId("queue-region"), true, true);
+  if (previousPage) {
+    renderQueuePage(previousPage, "history");
+    return;
+  }
   forget("queue");
   renderQueueHead("history");
   byId("queue-time").textContent = "";
   byId("queue-errors").replaceChildren();
   const row = document.createElement("tr");
-  const cell = valueCell("", "加载中…", "loading-row");
+  const cell = valueCell("", "正在读取历史记录…", "loading-row");
   cell.colSpan = 6;
   row.appendChild(cell);
   byId("queue-body").replaceChildren(row);
 }
 
+function showHistoryPage(history, cursor, previousCursors) {
+  state.historyPage = history;
+  state.historyCursor = cursor;
+  state.historyPreviousCursors = previousCursors;
+  renderHistoryProjectOptions(history.projects);
+  renderQueuePage(history, "history");
+}
+
+// Pages seen since history was opened, or last refreshed, are reused while turning
+// pages. A page missing any server is never kept.
 async function loadHistory({
   cursor = null,
   previousCursors = [],
   resetSelection = true,
   preservePageOnError = true,
+  reuse = false,
 } = {}) {
   const requestId = ++state.historyRequestId;
+  if (!reuse) state.historyPages.clear();
+  if (resetSelection) clearJobSelection();
+  const seen = state.historyPages.get(cursor);
+  if (seen) {
+    showHistoryPage(seen, cursor, previousCursors);
+    updateHistoryControls();
+    return;
+  }
   const previousPage = preservePageOnError ? state.historyPage : null;
   state.historyLoading = true;
-  if (resetSelection) clearJobSelection();
-  renderHistoryLoading();
+  renderHistoryLoading(previousPage);
   updateHistoryControls();
   try {
     const history = await fetchJson(historyUrl(state.historyProject, cursor));
     if (requestId !== state.historyRequestId || state.queueMode !== "history") return;
-    state.historyPage = history;
-    state.historyCursor = cursor;
-    state.historyPreviousCursors = previousCursors;
-    renderHistoryProjectOptions(history.projects);
-    renderQueuePage(history, "history");
+    if ((history.servers || []).every((server) => server.online)) {
+      state.historyPages.set(cursor, history);
+    }
+    showHistoryPage(history, cursor, previousCursors);
   } catch (error) {
     if (requestId !== state.historyRequestId || state.queueMode !== "history") return;
-    if (previousPage) renderQueuePage(previousPage, "history");
-    else {
+    if (!previousPage) {
       state.historyPage = null;
       state.historyCursor = null;
       state.historyPreviousCursors = [];
@@ -858,6 +1009,7 @@ async function loadHistory({
   } finally {
     if (requestId === state.historyRequestId) {
       state.historyLoading = false;
+      setBusy(byId("queue-region"), false);
       updateHistoryControls();
     }
   }
@@ -879,6 +1031,7 @@ async function setQueueMode(mode) {
   } else {
     state.historyRequestId += 1;
     state.historyLoading = false;
+    setBusy(byId("queue-region"), false);
     if (state.activeQueue) renderQueuePage(state.activeQueue, "active");
   }
 }
@@ -894,6 +1047,7 @@ async function showNextHistoryPage() {
   await loadHistory({
     cursor: nextCursor,
     previousCursors: [...state.historyPreviousCursors, state.historyCursor],
+    reuse: true,
   });
 }
 
@@ -903,6 +1057,7 @@ async function showPreviousHistoryPage() {
   await loadHistory({
     cursor: state.historyPreviousCursors[state.historyPreviousCursors.length - 1],
     previousCursors,
+    reuse: true,
   });
 }
 
@@ -916,7 +1071,7 @@ function detailLine(label, value, className) {
 function formatJobEta(job) {
   if (["queued", "leased", "starting"].includes(job.raw_state)) return "等待调度";
   if (job.raw_state === "cancel_requested") return "取消中";
-  return job.eta ? formatProcessEta(job) : formatDate(job.estimated_end);
+  return job.eta ? formatProcessEta(job) : formatMinute(job.estimated_end);
 }
 
 const HEALTH_LABELS = {
@@ -936,14 +1091,48 @@ const RESULT_LABELS = {
   unavailable: "无法检查结果",
 };
 
+const WORKLOADS = { training: "训练", evaluation: "评测", inference: "推理", other: "其他", unlabeled: "未标记" };
+const RECAP_STATUS = {
+  running: "运行中", starting: "启动中", leased: "已分配", queued: "排队中",
+  cancel_requested: "取消中", succeeded: "成功", failed: "失败", cancelled: "已取消",
+};
+const ISSUE_LABELS = {
+  failed: "失败",
+  console_incomplete: "日志不完整",
+  unobserved: "详情不可用",
+  result_path_reused: "多次使用同一路径",
+};
+const RECAP_PERIODS = { "6h": "近 6 小时", "24h": "近 24 小时", "7d": "近 7 天", "30d": "近 30 天" };
+// A month can hold thousands of jobs. Rows are built when a batch opens, a page at a time.
+const RECAP_OPEN_ROWS = 40;
+const RECAP_FIRST_ROWS = 10;
+const RECAP_MORE_ROWS = 50;
+const RECAP_BATCHES = 8;
+const RECAP_NOTES = 3;
+const RECAP_FRESH_MS = 60_000;
+
+function issueLabel(issue) {
+  return ISSUE_LABELS[issue] || HEALTH_LABELS[issue] || RESULT_LABELS[issue.replace("result_", "")] || issue;
+}
+
 function recapJob(job) {
   const row = element("button", "recap-job");
   row.type = "button";
-  const status = { succeeded: "已成功", starting: "启动中", leased: "已分配" }[job.status]
-    || STATUS_LABELS[job.status] || "未知";
+  row.dataset.focusKey = `job:${job.server_id}:${job.run_id}`;
   const health = job.observation?.health;
   const result = job.observation?.result;
-  const flags = [status];
+  const path = result?.path || job.result_path;
+  const pill = statusPill(job.status);
+  pill.textContent = RECAP_STATUS[job.status] || "未知";
+  row.appendChild(pill);
+
+  const identity = element("span", "recap-identity");
+  identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
+  const about = [WORKLOADS[job.workload], job.purpose, job.code_revision && `版本 ${job.code_revision}`];
+  if (about.some(Boolean)) identity.appendChild(element("small", "", about.filter(Boolean).join(" · ")));
+  row.appendChild(identity);
+
+  const flags = [];
   if (health) flags.push(HEALTH_LABELS[health.status] || "无法判断");
   if (result) flags.push(RESULT_LABELS[result.status] || "结果未知");
   if (job.observation?.health_history?.length) flags.push("曾疑似异常");
@@ -951,193 +1140,507 @@ function recapJob(job) {
   if (job.console_incomplete) flags.push("日志不完整");
   if (job.observation_error) flags.push("详情不可用");
   if (job.supervisor_exited_at) flags.push("进程已退出，等待队列确认");
-  const identity = element("span", "recap-identity");
-  identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
-  if (job.workload) identity.appendChild(element("span", "", WORKLOADS[job.workload]));
-  if (job.purpose) identity.appendChild(element("span", "", job.purpose));
-  if (job.code_revision) identity.appendChild(element("span", "mono wrap-anywhere", "版本 " + job.code_revision));
-  if (result?.path || job.result_path) identity.appendChild(element("span", "mono", result?.path || job.result_path));
-  row.appendChild(identity);
-  const signals = element("span", job.issues.length ? "recap-caution" : "");
-  signals.appendChild(element("span", "", flags.join(" · ")));
-  if (health?.message) signals.appendChild(element("small", "", health.message));
-  if (job.cancel_reason) signals.appendChild(element("small", "", `取消原因 · ${job.cancel_reason}`));
+  const resultIssue = job.issues.some((issue) => issue.startsWith("result_"));
+  const evidence = [
+    job.status === "failed" && job.exit_code != null && `退出码 ${job.exit_code}`,
+    health?.message,
+    job.cancel_reason && `取消原因 · ${job.cancel_reason}`,
+    resultIssue && path,
+  ].filter(Boolean).join(" · ");
+  const signals = element("span", `recap-signals${job.issues.length ? " recap-caution" : ""}`);
+  if (flags.length) signals.appendChild(element("span", "", flags.join(" · ")));
+  if (evidence) signals.appendChild(element("small", "", evidence));
   row.appendChild(signals);
-  row.appendChild(element("span", "recap-server", `${job.server_id} · ${(job.gpu_seconds / 3600).toFixed(2)} 卡时`));
-  row.title = job.run_id;
+
+  row.appendChild(element("span", "recap-server", job.server_id));
+  row.appendChild(element("span", "recap-finished", job.finished_at ? formatMinute(job.finished_at) : ""));
+  row.appendChild(element("span", "recap-hours", `${formatHours(job.gpu_seconds / 3600)} 卡时`));
+  row.title = [job.run_id, job.server_id, evidence, path].filter(Boolean).join("\n");
   row.addEventListener("click", () => openRecapJob(job));
   return row;
 }
 
-const WORKLOADS = { training: "训练", evaluation: "评测", inference: "推理", other: "其他", unlabeled: "未标记" };
-
 function openRecapJob(job) {
   setView("queue");
-  selectJob(job.run_id, { autoRefresh: !job.finished_at && job.status !== "failed", server: job.server_id });
-  byId("job-detail").scrollIntoView({ block: "nearest" });
+  selectJob(job.run_id, {
+    autoRefresh: !job.finished_at && job.status !== "failed",
+    server: job.server_id,
+    reveal: true,
+    fromRecap: true,
+  });
+}
+
+function usageRank(tag, label, value, ratio, className = "") {
+  const row = element(tag, `usage-rank ${className}`.trim());
+  row.appendChild(element("span", "", label));
+  row.appendChild(element("strong", "", formatHours(value)));
+  row.appendChild(meterTrack(ratio || 0));
+  return row;
+}
+
+// Round the axis up to a value whose half is also easy to read.
+function axisMax(value) {
+  const unit = 10 ** Math.floor(Math.log10(value));
+  return ([1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10].find((step) => step * unit >= value) ?? 20) * unit;
+}
+
+function renderTrend(points, training) {
+  const plot = element("div", "usage-plot");
+  const max = axisMax(Math.max(...points.map((point) => point.card_hours)));
+  const scale = element("div", "usage-scale");
+  scale.setAttribute("aria-hidden", "true");
+  [max, max / 2, 0].forEach((tick) => scale.appendChild(element("span", "", Number(tick.toPrecision(3)))));
+  plot.appendChild(scale);
+
+  const span = `${formatMinute(points[0].from)} – ${formatMinute(points.at(-1).to)}`;
+  const readout = element("div", "usage-readout usage-caption", span);
+  const bars = element("div", "usage-bars");
+  bars.setAttribute("role", "group");
+  bars.setAttribute("aria-label", "各时段去重卡时，用左右方向键查看");
+  const bins = points.map((point, index) => {
+    const bin = element("div", "usage-bin");
+    const split = point.training_card_hours > 0 && point.training_card_hours < point.card_hours;
+    const bar = element("span", `usage-bar${split ? " is-split" : ""}`);
+    bar.style.height = `${100 * point.card_hours / max}%`;
+    if (point.card_hours > 0) bar.style.minHeight = "2px";
+    const train = element("span", "usage-training");
+    train.style.height = `${point.card_hours ? 100 * point.training_card_hours / point.card_hours : 0}%`;
+    bar.appendChild(train);
+    bin.appendChild(bar);
+    const text = `${formatMinute(point.from)} – ${formatMinute(point.to)} · 合计 ${formatHours(point.card_hours)} 卡时`
+      + (training ? ` · 训练 ${formatHours(point.training_card_hours)}` : "");
+    bin.setAttribute("role", "img");
+    bin.setAttribute("aria-label", text);
+    // One tab stop for the chart; arrow keys move between periods.
+    bin.tabIndex = index === points.length - 1 ? 0 : -1;
+    const show = () => { readout.textContent = text; readout.className = "usage-readout is-point"; };
+    const reset = () => { readout.textContent = span; readout.className = "usage-readout usage-caption"; };
+    bin.addEventListener("mouseenter", show);
+    bin.addEventListener("mouseleave", reset);
+    bin.addEventListener("blur", reset);
+    bin.addEventListener("focus", () => {
+      bins.forEach((other) => { other.tabIndex = other === bin ? 0 : -1; });
+      show();
+    });
+    bin.addEventListener("keydown", (event) => {
+      const target = {
+        ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: points.length - 1,
+      }[event.key];
+      if (target === undefined) return;
+      event.preventDefault();
+      bins[target]?.focus();
+    });
+    bars.appendChild(bin);
+    return bin;
+  });
+  plot.appendChild(bars);
+
+  const middle = points[Math.floor(points.length / 2)];
+  const daily = new Date(middle.to) - new Date(middle.from) > 3_600_000;
+  const axis = element("div", "usage-axis");
+  axis.setAttribute("aria-hidden", "true");
+  const ticks = points.length > 2 ? [points[0].from, middle.from, points.at(-1).to] : [points[0].from, points.at(-1).to];
+  ticks.forEach((time) => axis.appendChild(element("span", "", daily ? formatDate(time).slice(0, 5) : formatMinute(time))));
+  plot.appendChild(axis);
+  return [readout, plot];
+}
+
+function renderUsageMethod(points, training) {
+  const method = element("details", "usage-method");
+  method.appendChild(element("summary", "", "数据与统计口径"));
+  const body = element("div");
+  method.appendChild(body);
+  const fill = () => {
+    if (body.children.length) return;
+    body.appendChild(element("p", "", "作业卡时按任务分别累计。总量、各类别和各项目分别去重，不能相加。首尾时段只计窗口内的时间。类别横条以总去重卡时为满格，失败横条以失败作业卡时为满格。"));
+    if (!points.length) return;
+    const wrap = element("div", "usage-table");
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-label", "各时段去重卡时");
+    const table = element("table");
+    const head = element("thead");
+    const rows = element("tbody");
+    const addRow = (parent, tag, values) => {
+      const row = element("tr");
+      values.forEach((value) => row.appendChild(element(tag, "", value)));
+      parent.appendChild(row);
+    };
+    addRow(head, "th", ["时段开始", "去重卡时", ...(training ? ["训练"] : [])]);
+    points.forEach((point) => addRow(rows, "td", [
+      formatMinute(point.from), formatHours(point.card_hours),
+      ...(training ? [formatHours(point.training_card_hours)] : []),
+    ]));
+    table.appendChild(head);
+    table.appendChild(rows);
+    wrap.appendChild(table);
+    body.appendChild(wrap);
+  };
+  method.addEventListener("toggle", () => {
+    state.recapMethodOpen = method.open;
+    if (method.open) fill();
+  });
+  method.open = state.recapMethodOpen;
+  if (method.open) fill();
+  return method;
 }
 
 function renderUsage(totals, trend, failures) {
-  const block = element("div", "card recap-usage");
-  const chart = element("div", "usage-chart");
+  const block = element("section", "card recap-usage");
   const groups = totals.by_workload || {};
   const training = groups.training;
   const coverage = totals.labeled_percent;
-  const label = coverage == null ? "暂无卡时" : `已标记 ${coverage}% 的作业卡时`;
-  const total = coverage == null ? "—" : training?.job_gpu_hours > 0 ? training.card_hours.toFixed(2) :
+  const total = coverage == null ? "—" : training?.job_gpu_hours > 0 ? formatHours(training.card_hours) :
     groups.unlabeled?.job_gpu_hours > 0 || coverage < 100 ? "未见标记" : "0.00";
+
+  const chart = element("div", "usage-chart");
   const heading = element("div", "usage-heading");
-  heading.appendChild(element("strong", "", "训练去重卡时  " + total));
-  heading.appendChild(element("span", "", label));
-  chart.appendChild(heading);
+  heading.appendChild(element("strong", "", `训练去重卡时  ${total}`));
   const points = trend || [];
-  const max = Math.max(...points.map(p => p.card_hours), 0);
-  if (max > 0) {
-    const bars = element("div", "usage-bars");
-    const readout = element("div", "usage-caption");
-    const period = `${formatDate(points[0].from).slice(0, 11)} – ${formatDate(points.at(-1).to).slice(0, 11)}`;
-    const legend = `${period} · 各时段去重卡时${training ? "，深色为训练" : ""} · 最高 ${max.toFixed(2)}`;
-    readout.textContent = legend;
-    for (const point of points) {
-      const segment = element("div", "usage-bin");
-      const bar = element("span", "usage-bar");
-      bar.style.height = (100 * point.card_hours / max) + "%";
-      const train = element("span", "usage-training");
-      train.style.height = (point.card_hours ? 100 * point.training_card_hours / point.card_hours : 0) + "%";
-      bar.appendChild(train);
-      segment.appendChild(bar);
-      const tip = `${formatDate(point.from).slice(0, 11)} – ${formatDate(point.to).slice(0, 11)} · 合计 ${point.card_hours.toFixed(2)} 卡时`
-        + (training ? ` · 训练 ${point.training_card_hours.toFixed(2)} 卡时` : "");
-      segment.setAttribute("aria-label", tip);
-      segment.tabIndex = 0;
-      const show = () => { readout.textContent = tip; };
-      const reset = () => { readout.textContent = legend; };
-      segment.addEventListener("mouseenter", show);
-      segment.addEventListener("focus", show);
-      segment.addEventListener("mouseleave", reset);
-      segment.addEventListener("blur", reset);
-      bars.appendChild(segment);
-    }
-    chart.appendChild(bars);
-    chart.appendChild(readout);
+  const drawn = points.some((point) => point.card_hours > 0);
+  if (drawn && training) {
+    const legend = element("span", "usage-legend");
+    legend.appendChild(element("span", "is-main", "训练"));
+    legend.appendChild(element("span", "", "其余"));
+    heading.appendChild(legend);
   }
-  const labels = Object.keys(WORKLOADS).filter(key => groups[key])
-    .map(key => `${WORKLOADS[key]} ${groups[key].card_hours.toFixed(2)}`);
-  if (labels.length) chart.appendChild(element("span", "usage-category", labels.join("  ·  ") + " 卡时"));
+  chart.appendChild(heading);
+  if (drawn) renderTrend(points, training).forEach((node) => chart.appendChild(node));
+  else chart.appendChild(element("div", "usage-caption", "该时段没有卡时"));
   block.appendChild(chart);
-  const list = element("div", "usage-losses");
-  const failed = totals.gpu_hours_by_status?.failed || 0;
-  list.appendChild(element("strong", "", `失败作业卡时  ${failed.toFixed(2)}`));
-  if (failures?.length) {
-    list.appendChild(element("span", "usage-caption", "消耗最高的失败作业 · 点击查看详情"));
-    for (const job of failures) {
-      const button = element("button", "usage-link");
-      button.type = "button";
-      button.title = job.server_id + " · " + job.run_id;
-      button.appendChild(element("span", "", job.project + " · " + job.run_id));
-      button.appendChild(element("strong", "", job.job_gpu_hours.toFixed(2)));
-      button.addEventListener("click", () => openRecapJob({...job, status: "failed"}));
-      list.appendChild(button);
-    }
-  } else {
-    list.appendChild(element("span", "usage-caption", "该时段没有消耗卡时的失败作业"));
+
+  const categories = Object.keys(WORKLOADS).filter((key) => groups[key]);
+  if (categories.length) {
+    const breakdown = element("div", "usage-breakdown");
+    const title = element("div", "usage-heading");
+    title.appendChild(element("strong", "", "各类别去重卡时"));
+    if (coverage != null) title.appendChild(element("span", "", `已标记 ${coverage}%`));
+    breakdown.appendChild(title);
+    const list = element("div", "usage-list");
+    categories.forEach((key) => list.appendChild(usageRank(
+      "div", WORKLOADS[key], groups[key].card_hours, groups[key].card_hours / totals.card_hours,
+      key === "training" ? "is-main" : "",
+    )));
+    breakdown.appendChild(list);
+    block.appendChild(breakdown);
   }
-  block.appendChild(list);
+
+  const losses = element("div", "usage-losses");
+  const failed = totals.gpu_hours_by_status?.failed || 0;
+  const title = element("div", "usage-heading");
+  title.appendChild(element("strong", "", `失败作业卡时  ${formatHours(failed)}`));
+  if (failures?.length) title.appendChild(element("span", "", `消耗最高 ${failures.length} 项`));
+  losses.appendChild(title);
+  if (failures?.length) {
+    const list = element("div", "usage-list");
+    for (const job of failures) {
+      const share = job.job_gpu_hours / failed;
+      const link = usageRank("button", `${job.project} · ${job.run_id}`, job.job_gpu_hours, share, "usage-link");
+      link.type = "button";
+      link.title = `${job.run_id}\n${job.server_id} · 占失败作业卡时 ${Math.round(100 * share)}%`;
+      link.addEventListener("click", () => openRecapJob({ ...job, status: "failed" }));
+      list.appendChild(link);
+    }
+    losses.appendChild(list);
+  } else {
+    losses.appendChild(element("div", "usage-caption", "该时段没有消耗卡时的失败作业"));
+  }
+  block.appendChild(losses);
+  block.appendChild(renderUsageMethod(points, training));
   return block;
+}
+
+function recapNote(note, project) {
+  const line = element("div", `recap-note${note.needs_user ? " recap-decision" : ""}`);
+  line.appendChild(element("strong", "", note.needs_user ? "待你决定" : "结论"));
+  line.appendChild(element("span", "", note.summary));
+  line.appendChild(element("small", "", [project, note.id, note.at && formatMinute(note.at)].filter(Boolean).join(" · ")));
+  return line;
+}
+
+// The newest few, then a button for the rest.
+function recapNotes(notes, className, key) {
+  const list = element("div", className);
+  const add = (entries) => entries.forEach(([note, project]) => list.appendChild(recapNote(note, project)));
+  const limit = state.recapExpanded.has(key) ? notes.length : RECAP_NOTES;
+  add(notes.slice(0, limit));
+  if (notes.length > limit) {
+    const more = element("button", "text-button recap-more is-outer", `再显示 ${notes.length - limit} 条`);
+    more.type = "button";
+    more.addEventListener("click", () => {
+      state.recapExpanded.add(key);
+      more.remove();
+      add(notes.slice(limit));
+    });
+    list.appendChild(more);
+  }
+  return list;
+}
+
+function countIssues(projects) {
+  const counts = new Map();
+  projects.forEach((project) => project.jobs.forEach((job) => job.issues.forEach((issue) => {
+    const label = issueLabel(issue);
+    counts.set(label, (counts.get(label) || 0) + 1);
+  })));
+  return Array.from(counts).sort((a, b) => b[1] - a[1]);
 }
 
 function renderRecapOverview(data, project) {
   const overview = byId("recap-overview");
+  const scope = project || data;
   const totals = project || data.totals;
-  const decisions = project ? project.needs_user : data.projects.reduce((n, p) => n + p.needs_user, 0);
-  const metrics = element("div", "recap-metrics");
-  for (const [label, value] of [["作业数", totals.count], ["待你决定", decisions],
-    ["需查看", totals.issues], ["去重后卡时", totals.card_hours.toFixed(2)]]) {
-    const metric = element("div", "card recap-metric");
+  const projects = project ? [project] : data.projects;
+  const decisions = projects.flatMap((item) =>
+    item.notes.filter((note) => note.needs_user).map((note) => [note, item.project]));
+  const waiting = projects.reduce((count, item) => count + item.needs_user, 0);
+  const statuses = Object.keys(RECAP_STATUS).filter((key) => totals.counts?.[key])
+    .map((key) => `${RECAP_STATUS[key]}\u00a0${totals.counts[key]}`);
+  const issues = countIssues(projects).slice(0, 2).map(([label, count]) => `${label}\u00a0${count}`);
+
+  const metrics = element("div", "card recap-metrics");
+  for (const [label, value, note, warning] of [
+    ["作业数", totals.count, statuses.join(" · ")],
+    ["去重后卡时", formatHours(totals.card_hours), `按作业累计 ${formatHours(totals.job_gpu_hours)}`],
+    ["需查看", totals.issues ?? 0, issues.join(" · "), totals.issues > 0],
+    ["待你决定", waiting, "", waiting > 0],
+  ]) {
+    const metric = element("div", `recap-metric${warning ? " is-warning" : ""}`);
     metric.appendChild(element("span", "", label));
     metric.appendChild(element("strong", "", value));
+    if (note) metric.appendChild(element("small", "", note));
     metrics.appendChild(metric);
   }
-  overview.replaceChildren(metrics);
+  const parts = [metrics];
   if (data.partial) {
-    const hosts = [...new Set(data.errors.map(error => error.server_id))].join("、");
+    const hosts = [...new Set(data.errors.map((error) => error.server_id))].join("、");
     const message = [hosts && `${hosts} 的数据不完整`, data.invalid_local_records && `${data.invalid_local_records} 条本地记录不可读`];
-    overview.appendChild(element("p", "recap-caution", message.filter(Boolean).join("，") || "仅显示部分数据"));
+    const area = element("div", "message-area");
+    area.appendChild(element("div", "warning-banner", message.filter(Boolean).join("，") || "仅显示部分数据"));
+    parts.unshift(area);
   }
-  const scope = project || data;
-  if (totals.count) overview.appendChild(renderUsage(totals, scope.trend, scope.top_failures));
-  overview.appendChild(element("p", "", `截至 ${formatDate(data.to)} · 作业卡时按任务分别累计。总量、各类别和各项目分别去重，不能相加。首尾时段只计窗口内的时间。`));
+  if (decisions.length) parts.push(recapNotes(decisions, "card recap-notes recap-decisions", "decisions"));
+  if (totals.count) parts.push(renderUsage(totals, scope.trend, scope.top_failures));
+  overview.replaceChildren(...parts);
+}
+
+// A batch builds no rows until it is opened, and drops them again when it closes.
+function recapBatch(project, id, jobs, openByDefault) {
+  const key = `${project}\n${id}`;
+  const saved = state.recapBatches.get(key) || {};
+  const section = element("details", "recap-batch");
+  const summary = element("summary");
+  summary.dataset.focusKey = `batch:${key}`;
+  summary.appendChild(element("span", "recap-batch-name", id || "独立作业"));
+  summary.appendChild(element("span", "recap-batch-count", `${jobs.length} 项`));
+  const issues = jobs.filter((job) => job.issues.length).length;
+  if (issues) summary.appendChild(element("span", "recap-batch-issues", `${issues} 项需查看`));
+  section.appendChild(summary);
+  const list = element("div", "recap-rows");
+  section.appendChild(list);
+
+  let shown = 0;
+  const show = (count) => {
+    const rows = jobs.slice(shown, count).map(recapJob);
+    list.querySelector(".recap-more")?.remove();
+    rows.forEach((row) => list.appendChild(row));
+    shown += rows.length;
+    const rest = jobs.length - shown;
+    if (rest > 0) {
+      const more = element("button", "text-button recap-more", `再显示 ${Math.min(rest, RECAP_MORE_ROWS)} 项，剩余 ${rest} 项`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        const next = shown;
+        show(shown + RECAP_MORE_ROWS);
+        state.recapBatches.set(key, { open: true, shown });
+        list.children[next].focus({ preventScroll: true });
+      });
+      list.appendChild(more);
+    }
+  };
+  const sync = () => {
+    if (section.open && !shown) show(saved.shown || RECAP_FIRST_ROWS);
+    if (!section.open && shown) { list.replaceChildren(); shown = 0; }
+  };
+  // Only a click is the reader's choice; opening by default also fires toggle.
+  summary.addEventListener("click", () => state.recapBatches.set(key, { open: !section.open }));
+  section.addEventListener("toggle", sync);
+  section.open = saved.open ?? openByDefault;
+  sync();
+  return { section, rows: shown };
+}
+
+function recapFilter() {
+  const words = (byId("recap-search").value || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const issuesOnly = Boolean(byId("recap-issues").checked);
+  if (!words.length && !issuesOnly) return null;
+  return (job) => {
+    if (issuesOnly && !job.issues.length) return false;
+    const text = [
+      job.name, job.run_id, job.project, job.batch_id, job.purpose, job.variant,
+      job.code_revision, job.server_id, WORKLOADS[job.workload], RECAP_STATUS[job.status],
+    ].filter(Boolean).join("\n").toLowerCase();
+    return words.every((word) => text.includes(word));
+  };
+}
+
+function recapStats(project) {
+  const stats = element("div", "recap-stats");
+  const training = project.by_workload?.training;
+  for (const [value, label, warning] of [
+    [project.count, "个作业"],
+    [formatHours(project.card_hours), "去重卡时"],
+    [formatHours(project.job_gpu_hours), "作业卡时"],
+    training && [formatHours(training.card_hours), "训练去重卡时"],
+    project.wait_hours >= 1 / 60 && [formatDuration(project.wait_hours * 3600), "累计等待"],
+    project.issues > 0 && [project.issues, "项需查看", true],
+  ].filter(Boolean)) {
+    const stat = element("span", warning ? "recap-caution" : "");
+    stat.appendChild(element("strong", "", value));
+    stat.appendChild(document.createTextNode(` ${label}`));
+    stats.appendChild(stat);
+  }
+  return stats;
+}
+
+function recapProject(project, jobs, notes, budget, filtering) {
+  const card = element("article", "card recap-card");
+  const head = element("div", "recap-heading");
+  head.appendChild(element("h3", "", project.project));
+  head.appendChild(recapStats(project));
+  card.appendChild(head);
+  if (notes.length) {
+    card.appendChild(recapNotes(notes.map((note) => [note]), "recap-notes", `notes:${project.project}`));
+  }
+  const batches = new Map();
+  for (const job of jobs) {
+    const id = job.batch_id || "";
+    if (!batches.has(id)) batches.set(id, []);
+    batches.get(id).push(job);
+  }
+  const entries = [...batches];
+  const add = (group) => group.forEach(([id, members]) => {
+    const wanted = filtering || members.length <= 5 || members.some((job) => job.issues.length);
+    const batch = recapBatch(project.project, id, members, wanted && budget.rows > 0);
+    budget.rows -= batch.rows;
+    card.appendChild(batch.section);
+  });
+  const key = `batches:${project.project}`;
+  const limit = state.recapExpanded.has(key) ? entries.length : RECAP_BATCHES;
+  add(entries.slice(0, limit));
+  if (entries.length > limit) {
+    const more = element("button", "text-button recap-more is-outer", `再显示 ${entries.length - limit} 个批次`);
+    more.type = "button";
+    more.addEventListener("click", () => {
+      state.recapExpanded.add(key);
+      more.remove();
+      add(entries.slice(limit));
+      card.children[card.children.length - (entries.length - limit)].children[0].focus({ preventScroll: true });
+    });
+    card.appendChild(more);
+  }
+  return card;
+}
+
+function renderRecapJobs() {
+  const selected = byId("recap-project").value;
+  const matches = recapFilter();
+  const budget = { rows: RECAP_OPEN_ROWS };
+  const cards = [];
+  let found = 0;
+  let any = false;
+  for (const project of state.recap?.projects || []) {
+    if (selected && selected !== project.project) continue;
+    any ||= project.jobs.length > 0;
+    const jobs = matches ? project.jobs.filter(matches) : project.jobs;
+    const notes = matches ? [] : project.notes.filter((note) => !note.needs_user);
+    found += jobs.length;
+    if (jobs.length || notes.length) cards.push(recapProject(project, jobs, notes, budget, Boolean(matches)));
+  }
+  if (!cards.length) {
+    cards.push(element("div", "card empty-state", any ? "没有符合条件的作业" : "该时段暂无作业"));
+  }
+  byId("recap-filters").hidden = !any;
+  byId("recap-matches").textContent = matches ? `找到 ${found} 项` : "";
+  replaceKeepingFocus(byId("recap-projects"), cards);
 }
 
 function renderRecapProjects() {
-  const container = byId("recap-projects");
-  container.replaceChildren();
+  if (!state.recap) return;
   const selected = byId("recap-project").value;
-  if (state.recap) renderRecapOverview(state.recap, state.recap.projects.find(p => p.project === selected));
-  for (const project of state.recap?.projects || []) {
-    if (selected && selected !== project.project) continue;
-    const card = element("article", "card recap-card");
-    const head = element("div", "recap-heading");
-    head.appendChild(element("h3", "", project.project));
-    const stats = [`${project.count} 个作业`, `${project.job_gpu_hours.toFixed(2)} 作业卡时`, `去重后 ${project.card_hours.toFixed(2)} 卡时`,
-      `累计等待 ${formatDuration(project.wait_hours * 3600)}`];
-    if (project.by_workload?.training) stats.push(`训练去重 ${project.by_workload.training.card_hours.toFixed(2)} 卡时`);
-    head.appendChild(element("span", "", stats.join(" · ")));
-    card.appendChild(head);
-    for (const note of project.notes) {
-      const line = element("div", note.needs_user ? "recap-note recap-decision" : "recap-note");
-      line.appendChild(element("strong", "", note.needs_user ? "待你决定" : "结论"));
-      line.appendChild(element("span", "", note.summary));
-      line.appendChild(element("small", "", [note.id, formatDate(note.at)].filter(Boolean).join(" · ")));
-      card.appendChild(line);
-    }
-    const batches = new Map();
-    for (const job of project.jobs) {
-      const id = job.batch_id || "";
-      if (!batches.has(id)) batches.set(id, []);
-      batches.get(id).push(job);
-    }
-    for (const [id, jobs] of batches) {
-      const section = element("details", "recap-batch");
-      const issues = jobs.filter(job => job.issues.length).length;
-      const summary = element("summary", "", `${id ? "批次 " + id : "独立作业"} · ${jobs.length} 项`);
-      if (issues) summary.appendChild(element("strong", "recap-caution", ` · ${issues} 项需查看`));
-      section.open = issues > 0 || jobs.length <= 5;
-      section.appendChild(summary);
-      for (const job of jobs) section.appendChild(recapJob(job));
-      card.appendChild(section);
-    }
-    container.appendChild(card);
-  }
-  if (!container.children.length) container.appendChild(element("div", "empty-state", "该时段暂无可显示的作业"));
+  renderRecapOverview(state.recap, state.recap.projects.find((item) => item.project === selected));
+  renderRecapJobs();
 }
 
-async function loadRecap() {
-  const id = ++state.recapRequestId;
-  const overview = byId("recap-overview");
+function showRecap(data, since) {
   const projects = byId("recap-project");
-  const since = byId("recap-since").value || "24h";
-  projects.disabled = true;
-  overview.replaceChildren(element("p", "", "正在读取队列和历史记录…"));
-  byId("recap-projects").replaceChildren();
+  const selected = projects.value;
+  state.recap = data;
+  state.recapShown = since;
+  byId("recap-error").replaceChildren();
+  const all = element("option", "", "全部项目");
+  all.value = "";
+  projects.replaceChildren(all, ...data.projects.map((project) => {
+    const option = element("option", "", project.project);
+    option.value = project.project;
+    return option;
+  }));
+  projects.value = data.projects.some((item) => item.project === selected) ? selected : "";
+  renderRecapProjects();
+}
+
+// Switching back and forth joins a read already under way instead of starting another.
+function fetchRecap(since) {
+  if (state.recapPending.has(since)) return state.recapPending.get(since);
+  const request = fetchJson(`/api/v1/recap?since=${encodeURIComponent(since)}`).then((data) => {
+    if (data.partial) state.recapCache.delete(since);
+    else state.recapCache.set(since, { data, at: Date.now() });
+    return data;
+  }).finally(() => state.recapPending.delete(since));
+  state.recapPending.set(since, request);
+  return request;
+}
+
+async function loadRecap({ force = false } = {}) {
+  const since = state.recapSince;
+  const id = ++state.recapRequestId;
+  const content = byId("recap-content");
+  const time = byId("recap-time");
+  const cached = state.recapCache.get(since);
+  const settle = () => {
+    setBusy(content, false);
+    byId("recap-project").disabled = !state.recap;
+    time.textContent = state.recap ? `截至 ${formatMinute(state.recap.to)}` : "";
+  };
+  if (cached && state.recap !== cached.data) showRecap(cached.data, since);
+  if (cached && !force && Date.now() - cached.at < RECAP_FRESH_MS) {
+    settle();
+    return;
+  }
+  // An earlier answer stays readable while a slow fleet is paged through.
+  const outdated = state.recapShown !== since;
+  setBusy(content, true, outdated);
+  byId("recap-project").disabled = outdated;
+  time.textContent = `正在读取${RECAP_PERIODS[since] || ""}的记录…`;
+  if (!state.recap) {
+    byId("recap-overview").replaceChildren(element("div", "card loading-row", "正在读取队列和历史记录…"));
+  }
   try {
-    const data = await fetchJson(`/api/v1/recap?since=${encodeURIComponent(since)}`);
+    const data = await fetchRecap(since);
     if (id !== state.recapRequestId) return;
-    state.recap = data;
-    const selected = projects.value;
-    projects.replaceChildren(element("option", "", "全部项目"));
-    projects.children[0].value = "";
-    for (const project of data.projects) {
-      const option = element("option", "", project.project);
-      option.value = project.project;
-      projects.appendChild(option);
-    }
-    projects.value = data.projects.some(p => p.project === selected) ? selected : "";
-    renderRecapProjects();
+    showRecap(data, since);
   } catch (error) {
-    if (id === state.recapRequestId) overview.replaceChildren(element("p", "recap-caution", `项目回顾读取失败 · ${error.message}`));
+    if (id !== state.recapRequestId) return;
+    byId("recap-error").replaceChildren(element("div", "error-banner", `项目回顾读取失败 · ${error.message}`));
+    if (outdated) {
+      state.recap = null;
+      state.recapShown = null;
+      byId("recap-overview").replaceChildren();
+      byId("recap-projects").replaceChildren();
+      byId("recap-filters").hidden = true;
+    }
   } finally {
-    if (id === state.recapRequestId) projects.disabled = false;
+    if (id === state.recapRequestId) settle();
   }
 }
 
@@ -1153,18 +1656,72 @@ function describeQueueWait(wait) {
   return lines.join("\n");
 }
 
+const COMPUTE_ISSUES = {
+  invalid_record: "上报记录无效",
+  no_work_reported: "尚无可计算的工作量",
+  gpu_unknown: "分配卡型号未知",
+  peak_unknown: "该型号或精度暂无理论峰值",
+  unknown_precision: "未识别上报的精度",
+  unknown_model: "该显卡型号暂无理论峰值",
+  above_peak: "高于理论峰值，请核对 FLOPs 口径、精度和计时",
+};
+const COMPUTE_REJECTIONS = {
+  bad_json: "JSON 格式错误",
+  missing_fields: "缺少必填字段",
+  extra_fields: "有多余字段",
+  invalid_phase: "阶段名称无效",
+  invalid_precision: "精度字段无效",
+  invalid_number: "数值无效",
+  invalid_timestamp: "时间戳无效",
+  negative_value: "计算量或计时为负数",
+  before_start: "上报时间早于作业启动",
+  future_record: "上报时间晚于查询或作业结束",
+  elapsed_exceeds_job_age: "累计计时超过作业运行时间",
+  invalid_rate: "无法计算吞吐",
+};
+
+function formatFlops(value) {
+  const units = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index++;
+  }
+  return `${Number(value.toPrecision(4))} ${units[index]}FLOPs`;
+}
+
+function computePhaseParts(report) {
+  const parts = [report.phase, report.precision];
+  if (report.segments) parts.push(`${report.segments} 段`);
+  const seconds = report.elapsed_seconds;
+  parts.push(seconds < 60 ? `${seconds} 秒` : formatDuration(seconds));
+  if (report.flops != null) parts.push(`累计 ${formatFlops(report.flops)}`);
+  return parts;
+}
+
+function computeIssue(report) {
+  return COMPUTE_ISSUES[report.issue_detail] || COMPUTE_ISSUES[report.issue] || report.issue;
+}
+
 function computeLines(compute) {
   if (!compute) return [["算力上报", "未上报"]];
-  const issues = {
-    invalid_record: "上报记录无效",
-    no_work_reported: "尚无可计算的工作量",
-    gpu_unknown: "分配卡型号未知",
-    peak_unknown: "该型号或精度暂无理论峰值",
-    above_peak: "高于理论峰值，请核对 FLOPs 口径、精度和计时",
-  };
-  if (!compute.phase) return [["算力上报", issues[compute.issue] || "未上报"]];
-  const elapsed = compute.elapsed_seconds < 60 ? `${compute.elapsed_seconds} 秒` : formatDuration(compute.elapsed_seconds);
-  const lines = [["算力上报", `${compute.phase} · ${compute.precision} · ${elapsed} · ${formatDate(compute.observed_at)}`]];
+  const lines = [];
+  const notes = [];
+  if (compute.possibly_incomplete) notes.push("算力记录可能不完整");
+  const reason = COMPUTE_REJECTIONS[compute.last_rejection || compute.issue_detail];
+  if (compute.rejected_records) {
+    const detail = reason ? `（最近一条${reason}）` : "";
+    notes.push(`已忽略 ${compute.rejected_records} 条无效上报${detail}`);
+  } else if (reason) notes.push(reason);
+  if (notes.length) lines.push(["上报提示", notes.join(" · ")]);
+  if (!compute.phase) return [["算力上报", computeIssue(compute) || "未上报"], ...lines];
+
+  const phases = compute.phases || [];
+  const multiple = phases.length > 1 || phases[0]?.segments > 1;
+  const latest = computePhaseParts(compute);
+  if (multiple) latest.unshift("最近一段");
+  latest.push(formatDate(compute.observed_at));
+  lines.push(["算力上报", latest.join(" · ")]);
   if (compute.tflops_per_second != null) {
     const average = compute.gpu_count > 1 ? ` · ${compute.gpu_count} 卡平均 ${compute.tflops_per_second_per_gpu} TFLOP/s` : "";
     lines.push(["阶段平均吞吐", `${compute.tflops_per_second} TFLOP/s` + average]);
@@ -1172,11 +1729,21 @@ function computeLines(compute) {
   const parts = [];
   if (compute.mfu_percent != null) {
     parts.push(`${compute.mfu_percent}%`, `稠密峰值合计 ${compute.peak_tflops} TFLOP/s`);
-    if (compute.allows_sharing) parts.push("允许共享，按整卡峰值计算");
   }
+  if (compute.allows_sharing) parts.push("允许共享，按整卡峰值计算");
   if (compute.gpu_models?.length) parts.push(compute.gpu_models.join("、"));
-  if (compute.issue) parts.push(issues[compute.issue]);
+  if (compute.issue) parts.push(computeIssue(compute));
   lines.push(["MFU", parts.join(" · "), "wrap-anywhere"]);
+  if (multiple) {
+    const summaries = phases.map(phase => {
+      const values = computePhaseParts(phase);
+      if (phase.tflops_per_second != null) values.push(`${phase.tflops_per_second} TFLOP/s`);
+      if (phase.mfu_percent != null) values.push(`MFU ${phase.mfu_percent}%`);
+      if (phase.issue) values.push(computeIssue(phase));
+      return values.join(" · ");
+    });
+    lines.push(["分阶段汇总", summaries.join("\n"), "wrap-anywhere"]);
+  }
   return lines;
 }
 
@@ -1194,6 +1761,8 @@ function jobDetailLines(job) {
   if (job.workload) lines.push(["作业类别", WORKLOADS[job.workload]]);
   if (job.state !== "queued") {
     if (job.detail_error) lines.push(["算力上报", "作业说明读取失败，无法判断"]);
+    else if (job.explanation?.details?.report_status === "partial") lines.push(["算力上报", "日志不完整，可见部分没有算力记录"]);
+    else if (job.explanation?.details?.report_status === "unavailable") lines.push(["算力上报", "日志不可用，无法判断"]);
     else lines.push(...computeLines(job.explanation?.details?.compute));
   }
   const {queue_wait: wait, progress: report, failure, memory_peaks: peaks} = job.explanation?.details || {};
@@ -1284,6 +1853,79 @@ function jobDetailLines(job) {
   return lines;
 }
 
+// What happened and why comes first, then the log, then the settings behind it.
+const DETAIL_GROUPS = [
+  ["实验", ["项目", "批次", "作业类别", "实验目的", "实验条件", "随机种子", "代码版本（提交时填写）"]],
+  ["资源", ["服务器", "GPU", "调度方式", "同卡作业", "排队记录", "逐卡显存峰值（观测下界）",
+    "算力上报", "阶段平均吞吐", "MFU", "分阶段汇总", "上报提示", "输出磁盘"]],
+  ["结果", ["结果检查", "检查说明", "结果修改时间", "结果位置"]],
+  ["命令", ["工作目录", "命令"]],
+];
+const DETAIL_FIRST = [
+  "失败线索", "失败原因", "等待原因", "状态说明", "建议操作", "取消原因", "请求取消", "控制台日志",
+  "运行观察", "判断依据", "上次活动", "阶段进度", "最后进度",
+];
+
+function detailGroup(title, lines) {
+  const section = element("section", "detail-group");
+  section.appendChild(element("h4", "", title));
+  const definitions = element("dl", "job-definitions");
+  lines.forEach(([label, value, className]) => {
+    definitions.appendChild(detailLine(label, value, className));
+  });
+  section.appendChild(definitions);
+  return section;
+}
+
+function detailGroups(lines) {
+  const place = new Map(DETAIL_GROUPS.flatMap(([title, labels]) => labels.map((label) => [label, title])));
+  const order = [...DETAIL_FIRST, ...DETAIL_GROUPS.flatMap(([, labels]) => labels)];
+  const rank = (label) => (order.includes(label) ? order.indexOf(label) : DETAIL_FIRST.length - 0.5);
+  const sorted = [...lines].sort((a, b) => rank(a[0]) - rank(b[0]));
+  // A label without a group belongs to the current state, so nothing is dropped.
+  const inGroup = (title) => sorted.filter(([label]) => place.get(label) === title);
+  return {
+    current: detailGroup("现状", inGroup(undefined)),
+    settings: DETAIL_GROUPS.map(([title]) => [title, inGroup(title)])
+      .filter(([, members]) => members.length)
+      .map(([title, members]) => detailGroup(title, members)),
+  };
+}
+
+function detailProgress(job) {
+  const report = job.explanation?.details?.progress;
+  const progress = structuredProgress({ format: "gpuops_progress", progress: report })
+    || structuredProgress(job.eta);
+  if (job.finished_at || !progress?.total) return null;
+  const track = meterTrack(progress.current / progress.total);
+  track.className = "meter-track job-progress";
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-label", "阶段进度");
+  track.setAttribute("aria-valuemax", String(progress.total));
+  track.setAttribute("aria-valuenow", String(progress.current));
+  return track;
+}
+
+// On narrow screens the detail sits below the list, so it needs a way back.
+function detailBack(job) {
+  const back = element(
+    "button", `text-button detail-back${state.selectedFromRecap ? " is-recap" : ""}`,
+    state.selectedFromRecap ? "‹ 返回项目回顾" : "‹ 返回列表",
+  );
+  back.type = "button";
+  back.dataset.focusKey = "back";
+  back.addEventListener("click", () => {
+    if (state.selectedFromRecap) {
+      setView("recap");
+      return;
+    }
+    const row = Array.from(byId("queue-body").children).find((item) => item.dataset.jobId === job.id);
+    (row || byId("queue-region")).scrollIntoView({ block: "center" });
+    row?.focus({ preventScroll: true });
+  });
+  return back;
+}
+
 function renderJob(job) {
   if (state.selectedJobId === job.id) {
     state.selectedJobAutoRefresh = DETAIL_POLLING_STATES.has(job.raw_state);
@@ -1306,6 +1948,7 @@ function renderJob(job) {
   const cancelError = state.cancellationErrors.get(job.id);
   if (!changed("job", [
     job.id, job.name, status, cancellable, cancelling, lines, logText, errors, cancelError,
+    state.selectedFromRecap,
   ])) return;
 
   const detail = byId("job-detail");
@@ -1324,16 +1967,15 @@ function renderJob(job) {
   if (cancellable) {
     const cancelButton = element("button", "danger-button", cancelling ? "正在取消..." : "取消");
     cancelButton.type = "button";
+    cancelButton.dataset.focusKey = "cancel";
     cancelButton.disabled = cancelling;
     cancelButton.addEventListener("click", () => cancelJob(job, cancelButton));
     actions.appendChild(cancelButton);
   }
   header.appendChild(actions);
 
-  const definitions = element("dl", "job-definitions");
-  lines.forEach(([label, value, className]) => {
-    definitions.appendChild(detailLine(label, value, className));
-  });
+  const groups = detailGroups(lines);
+  const progress = detailProgress(job);
 
   const logHeading = element("div", "log-heading");
   logHeading.appendChild(element("h4", "", "日志"));
@@ -1342,7 +1984,10 @@ function renderJob(job) {
   log.dataset.jobId = job.id;
   log.textContent = logText;
 
-  detail.replaceChildren(header, definitions, logHeading, log);
+  replaceKeepingFocus(detail, [
+    detailBack(job), header, ...(progress ? [progress] : []),
+    groups.current, logHeading, log, ...groups.settings,
+  ]);
   log.scrollTop = followLog ? log.scrollHeight : previousScroll;
   if (cancelError) detail.prepend(element("div", "error-banner cancel-error", cancelError));
   errors.forEach((message) => detail.appendChild(element("div", "error-banner", message)));
@@ -1398,14 +2043,20 @@ function jobUrl(jobId, server, suffix = "") {
   return server ? `${path}?server=${encodeURIComponent(server)}` : path;
 }
 
-async function selectJob(jobId, { autoRefresh = true, server = null } = {}) {
+async function selectJob(jobId, {
+  autoRefresh = true, server = null, reveal = false, fromRecap = false,
+} = {}) {
   state.selectedJobId = jobId;
   state.selectedJobServer = server;
   state.selectedJobAutoRefresh = autoRefresh;
+  state.selectedFromRecap = fromRecap;
   document.querySelectorAll(".queue-row").forEach((row) => {
     row.classList.toggle("is-selected", row.dataset.jobId === jobId);
   });
+  // Beside the list the panel is already in view; below it, bring it up once it has content.
+  const stacked = reveal && window.matchMedia(STACKED_LAYOUT).matches;
   await refreshSelectedJob({ showLoading: true });
+  if (stacked && state.selectedJobId === jobId) byId("job-detail").scrollIntoView({ block: "start" });
 }
 
 async function refreshSelectedJob({ showLoading = false } = {}) {
@@ -1417,7 +2068,7 @@ async function refreshSelectedJob({ showLoading = false } = {}) {
   const detail = byId("job-detail");
   if (showLoading) {
     forget("job");
-    detail.replaceChildren(element("div", "loading-row", "加载中…"));
+    detail.replaceChildren(element("div", "loading-row", "正在读取作业详情…"));
   }
   try {
     const job = await fetchJson(jobUrl(jobId, state.selectedJobServer));
@@ -1501,7 +2152,7 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
 
 async function refresh({ manual = false, forceDetails = false } = {}) {
   if (manual || forceDetails || state.selectedJobAutoRefresh) refreshSelectedJob();
-  if (manual && state.view === "recap") loadRecap();
+  if (manual && state.view === "recap") loadRecap({ force: true });
   if (manual && state.view !== "recap" && state.queueMode === "history") {
     loadHistory({
       cursor: state.historyCursor,
@@ -1511,7 +2162,7 @@ async function refresh({ manual = false, forceDetails = false } = {}) {
   }
   // Each stream renders as soon as it returns and has its own overlap guard.
   await Promise.all([
-    refreshStream("snapshot", "/api/v1/snapshot", renderSnapshot, "snapshot-refresh-error", "GPU"),
+    refreshStream("snapshot", "/api/v1/snapshot", renderSnapshot, "snapshot-refresh-error", "GPU 数据"),
     refreshStream(
       "queue",
       manual || forceDetails ? "/api/v1/queue?fresh=true" : "/api/v1/queue",
@@ -1526,8 +2177,9 @@ async function refresh({ manual = false, forceDetails = false } = {}) {
 }
 
 function setView(viewName) {
+  const previous = state.view;
+  if (previous !== viewName) state.scroll[previous] = window.scrollY;
   state.view = viewName;
-  if (viewName === "recap") loadRecap();
   document.querySelectorAll(".tab-button").forEach((button) => {
     const selected = button.dataset.view === viewName;
     button.classList.toggle("is-active", selected);
@@ -1538,6 +2190,17 @@ function setView(viewName) {
     view.classList.toggle("is-active", selected);
     view.hidden = !selected;
   });
+  if (viewName === "recap") loadRecap();
+  if (previous === viewName) return;
+  // Coming back to history reads the current page again; its earlier pages may have moved.
+  if (viewName === "queue" && state.queueMode === "history") {
+    loadHistory({
+      cursor: state.historyCursor,
+      previousCursors: state.historyPreviousCursors,
+      resetSelection: false,
+    });
+  }
+  window.scrollTo(0, state.scroll[viewName] || 0);
 }
 
 document.querySelectorAll(".tab-button").forEach((button) => {
@@ -1546,8 +2209,13 @@ document.querySelectorAll(".tab-button").forEach((button) => {
 document.querySelectorAll(".queue-mode-button").forEach((button) => {
   button.addEventListener("click", () => setQueueMode(button.dataset.queueMode));
 });
-byId("recap-since").addEventListener("change", loadRecap);
+byId("recap-since").addEventListener("change", (event) => {
+  state.recapSince = event.target.value;
+  loadRecap();
+});
 byId("recap-project").addEventListener("change", renderRecapProjects);
+byId("recap-search").addEventListener("input", renderRecapJobs);
+byId("recap-issues").addEventListener("change", renderRecapJobs);
 byId("history-project").addEventListener("change", changeHistoryProject);
 byId("history-previous").addEventListener("click", showPreviousHistoryPage);
 byId("history-next").addEventListener("click", showNextHistoryPage);

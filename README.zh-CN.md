@@ -10,7 +10,7 @@ GPUOps 负责运行已经准备好的实验命令。实验项目负责代码、�
 
 ## 安装
 
-控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.7 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.8 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
@@ -85,9 +85,9 @@ gpuops history --json
 CLI v2 的 `--json` 默认返回摘要。`history` 每页 10 条，沿用 `next_cursor` 翻页。
 `recap`、`batch list` 和 `followup list` 用 `--offset` 传入 `next_offset` 继续查询。
 查命令和环境用 `gpuops job RUN_ID --full --json`，查进程归属用 `gpuops status --server ID --full --json`。
-日志先读最后 4 KiB。如果 `truncated` 为真且缺少关键报错，可加 `--tail-bytes 16384`。
+精简日志先隐藏有效的进度和算力上报，再取最后 4 KiB。用 `gpuops logs RUN_ID --full --json` 查看原文。如果 `truncated` 为真且缺少关键报错，可加 `--tail-bytes 16384`。
 
-保存返回的 `run_id`，并确认 `submission_state` 为 `"accepted"`。后续命令中的 `RUN_ID` 都替换为这个值。提交时会自动验证任务清单；若只想检查而不提交，可以运行 `gpuops validate job.json --json`。
+保存返回的 `run_id`，并确认 `submission_state` 为 `"accepted"`。后续命令中的 `RUN_ID` 都替换为这个值。提交时会自动验证任务清单；若只想检查而不提交，可以运行 `gpuops validate job.json --json`。用 `gpuops schema job --json` 查看清单字段，校验失败时查 `validation_errors`。
 
 一次提交多个清单时，控制端会先保存整批计划，再按顺序提交。标准错误流先显示批次 ID，最后的 JSON 包含 `batch_id` 和每一项的 `submissions[]`。换一个 Agent 也能在同一台控制机上接手。
 
@@ -95,6 +95,7 @@ CLI v2 的 `--json` 默认返回摘要。`history` 每页 10 条，沿用 `next_
 gpuops submit baseline.json candidate.json --json
 gpuops batch list --json
 gpuops batch BATCH_ID --json
+gpuops batch BATCH_ID --metrics --json  # 对比作业卡时、显存峰值、进度和分阶段算力
 gpuops batch resume BATCH_ID --json  # 仅在中断或接收状态不明时使用
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json

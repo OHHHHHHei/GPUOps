@@ -124,40 +124,74 @@ def test_status_hides_process_commands_and_keeps_unknown_capacity():
 
 
 @pytest.mark.parametrize(
-    ("flags", "size"), [([], 4096), (["--full"], 65536), (["--tail-bytes", "17"], 17)]
+    ("flags", "size"),
+    [
+        ([], 65536),
+        (["--json"], 4096),
+        (["--json", "--full"], 65536),
+        (["--json", "--tail-bytes", "17"], 17),
+    ],
 )
 def test_log_budget_and_explicit_range(monkeypatch, capsys, flags, size):
-    class Transport:
-        async def get_logs(self, target, run_id, *, tail_bytes):
-            assert tail_bytes == size
-            return {
-                "run_id": run_id,
-                "content": "故障\n" * 2,
-                "source": "/private",
-                "console_incomplete": True,
-                "truncated": True,
-            }
+    compact = "--json" in flags and "--full" not in flags
 
-    monkeypatch.setattr("gpuops.transport.SshWorkerTransport", Transport)
+    async def rpc(self, target, method, params):
+        expected = {"run_id": "test", "tail_bytes": size}
+        if compact:
+            expected["filter_telemetry"] = True
+        assert method == "logs" and params == expected
+        return {
+            "run_id": "test",
+            "content": "故障\n" * 2,
+            "source": "/private",
+            "console_incomplete": True,
+            "truncated": True,
+            "modified_at": None,
+            "sampled_at": 1,
+            "utc_offset_seconds": 0,
+            **({"hidden_reports": 2} if compact else {}),
+        }
+
+    monkeypatch.setattr("gpuops.transport.SshWorkerTransport._rpc", rpc)
     monkeypatch.setattr(
         "gpuops.cli.select_client_targets", lambda _: [Namespace(id="a", ssh_host="example")]
     )
-    assert main(["logs", "test", "--server", "a", "--json", *flags]) == 0
+    assert main(["logs", "test", "--server", "a", *flags]) == 0
     raw = capsys.readouterr().out
+    if "--json" not in flags:
+        assert raw == "故障\n" * 2
+        return
     assert len(raw.splitlines()) == 1
     result = json.loads(raw)
     assert result["content"] == "故障\n" * 2
     assert result["truncated"] and result["console_incomplete"]
+    assert result.get("hidden_reports") == (2 if compact else None)
     assert ("source" in result) == ("--full" in flags)
 
 
 def test_validation_errors_keep_field_paths_without_echoing_inputs(tmp_path, capsys):
     spec = fixture_job().spec.model_dump(mode="json")
     path = tmp_path / "job.json"
-    path.write_text(json.dumps({**spec, "extra": "sensitive-data" * 300}))
+    invalid = {
+        **spec,
+        "sensitive-key": "sensitive-data" * 300,
+        "resources": {"gpus": [0, "sensitive-input"], "sensitive-option": 1},
+        "runtime": {"environment": {"sensitive-name": "sensitive-value"}},
+        "metadata": {"sensitive-label": 10},
+    }
+    path.write_text(json.dumps(invalid))
     assert main(["validate", str(path), "--json"]) == 2
     raw = capsys.readouterr().out
-    assert "extra" in json.loads(raw)["error"] and "sensitive-data" not in raw
+    result = json.loads(raw)
+    assert "sensitive" not in raw
+    assert "resources.gpus.1" in result["error"]
+    assert {(tuple(e["loc"]), e["type"]) for e in result["validation_errors"]} == {
+        ((), "extra_forbidden"),
+        (("resources",), "extra_forbidden"),
+        (("resources", "gpus", 1), "int_parsing"),
+        (("metadata",), "string_type"),
+        (("runtime", "environment"), "value_error"),
+    }
     del spec["command"][1:]
     path.write_text(json.dumps(spec))
     assert main(["validate", str(path), "--json"]) == 0

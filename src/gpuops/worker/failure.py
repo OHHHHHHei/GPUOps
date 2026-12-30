@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from gpuops.models import JobRecord
 from gpuops.progress import ANSI
+from gpuops.worker.console import filter_reports
 
 
 class FailureHint(NamedTuple):
@@ -82,7 +83,17 @@ def failure_hint(record: JobRecord, tail: bytes) -> FailureHint:
 
     # Ignore earlier handled exceptions, mentions in user output and distributed
     # shutdown noise. A wrapper traceback alone does not establish a root cause.
-    lines = ANSI.sub("", tail[-65536:].decode("utf-8", errors="replace")).splitlines()
+    # A reporter may flush one final sample after the traceback. Keep ordinary
+    # retry messages and malformed records as evidence against a final error.
+    content = tail[-65536:]
+    if record.launch and record.finished_at:
+        content, _ = filter_reports(
+            content,
+            truncated=len(content) == 65536,
+            started_at=record.launch.started_at.timestamp(),
+            now=record.finished_at.timestamp(),
+        )
+    lines = ANSI.sub("", content.decode("utf-8", errors="replace")).splitlines()
     in_traceback = False
     hint = _UNKNOWN
     for raw in lines:

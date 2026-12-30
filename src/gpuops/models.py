@@ -170,9 +170,8 @@ class RuntimeSpec(StrictModel):
     @field_validator("environment")
     @classmethod
     def validate_environment(cls, value: dict[str, str]) -> dict[str, str]:
-        invalid = [key for key in value if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
-        if invalid:
-            raise ValueError(f"invalid environment variable names: {', '.join(invalid)}")
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in value):
+            raise ValueError("environment variable names must match [A-Za-z_][A-Za-z0-9_]*")
         return value
 
 
@@ -253,20 +252,20 @@ def experiment_fields(spec: JobSpec) -> dict[str, str]:
 class UnsupportedSubmissionOptions(ValueError):
     code = "unsupported_option"
 
+    def __init__(self, key: str, allowed: tuple[str, ...]) -> None:
+        self.key = key
+        self.allowed = allowed
+        super().__init__(f"metadata.{key} must be one of {', '.join(allowed)}")
+
 
 def validate_new_submission(spec: JobSpec) -> None:
     """Reject parsed options that the current submission path cannot honor."""
 
     if "workload" in spec.metadata and spec.metadata["workload"] not in WORKLOADS:
-        raise UnsupportedSubmissionOptions(
-            f"metadata.workload must be one of {', '.join(WORKLOADS)}"
-        )
+        raise UnsupportedSubmissionOptions("workload", WORKLOADS)
     email_policy = spec.metadata.get(JOB_EMAIL_POLICY_KEY, "default")
     if email_policy not in JOB_EMAIL_POLICIES:
-        allowed = ", ".join(repr(value) for value in sorted(JOB_EMAIL_POLICIES))
-        raise UnsupportedSubmissionOptions(
-            f"metadata {JOB_EMAIL_POLICY_KEY!r} must be one of: {allowed}"
-        )
+        raise UnsupportedSubmissionOptions(JOB_EMAIL_POLICY_KEY, tuple(sorted(JOB_EMAIL_POLICIES)))
 
 
 class Allocation(StrictModel):

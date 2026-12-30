@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
@@ -195,6 +196,7 @@ class WorkerRuntime:
         stop_event: threading.Event | None = None,
         sampler_factory: Callable[[], RuntimeSampler] | None = None,
         notifier_factory: Callable[[], RuntimeNotifier] | None = None,
+        on_terminal: Callable[[str], None] | None = None,
     ):
         if not server_id.strip() or not worker_id.strip():
             raise ValueError("server_id and worker_id cannot be empty")
@@ -212,6 +214,14 @@ class WorkerRuntime:
         self.stop_event = stop_event or threading.Event()
         self.sampler_factory = sampler_factory
         self.notifier_factory = notifier_factory
+        self.on_terminal = on_terminal
+
+    def _report(self, run_id: str) -> None:
+        assert self.on_terminal is not None
+        try:
+            self.on_terminal(run_id)
+        except Exception:
+            logger.warning("Could not save reports for %s", run_id, exc_info=True)
 
     def stop(self) -> None:
         """Request loop shutdown without signalling or inspecting any experiment."""
@@ -228,7 +238,8 @@ class WorkerRuntime:
             raise ValueError("max_iterations cannot be negative")
         self._prepare_state_directory()
         lock = WorkerFileLock(self.paths.lock_path)
-        with lock:
+        # Never read a finished job's retained console in the scheduler or training pipe.
+        with lock, ThreadPoolExecutor(max_workers=1, thread_name_prefix="run-reports") as reports:
             pid = self.getpid()
             identity = self.identity_reader(pid)
             if identity is None:
@@ -282,6 +293,13 @@ class WorkerRuntime:
                     except Exception as error:
                         worker_error = self._error_text(error)
                         tick_error = f"{tick_error}; {worker_error}" if tick_error else worker_error
+                    if self.on_terminal and tick_result is not None:
+                        for key in ("completed", "cancelled"):
+                            for run_id in getattr(tick_result, key, []):
+                                try:
+                                    reports.submit(self._report, run_id)
+                                except RuntimeError:
+                                    logger.warning("Could not schedule run summary", exc_info=True)
                     tick_finished_at = self.clock()
                     heartbeat = heartbeat.model_copy(
                         update={

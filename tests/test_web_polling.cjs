@@ -453,6 +453,13 @@ test("known next actions are labelled and an explained failure is not repeated",
   assert.ok(lines.some((line) => line.label === "建议操作" && line.value === "查看作业日志"));
   assert.equal(lines.filter((line) => line.label === "失败原因").length, 0);
   assert.equal(lines.filter((line) => line.value.includes(failureReason)).length, 1);
+  for (const [action, label] of [
+    ["read_result", "读取并检查作业结果"],
+    ["verify_result", "核对结果位置、内容和修改时间"],
+  ]) {
+    const result = job("result", "", { explanation: { next_action: action } });
+    assert.equal(Object.fromEntries(app.context.jobDetailLines(result))["建议操作"], label);
+  }
 });
 
 test("a low disk warning advises freeing space in the job detail", async () => {
@@ -1748,6 +1755,8 @@ test("job reports throughput and MFU with the correct scope and missing data", a
   const lines = compute => Object.fromEntries(app.context.jobDetailLines(
     job("r", "", {workload:"training", explanation: {details:{compute}}})));
   assert.equal(lines()["算力上报"], "未上报");
+  const partial = job("r", "", {explanation: {details: {report_status: "partial"}}});
+  assert.match(Object.fromEntries(app.context.jobDetailLines(partial))["算力上报"], /日志不完整/);
   const offline = app.context.jobDetailLines(job("r", "", {detail_error:"explanation unavailable"}));
   assert.match(Object.fromEntries(offline)["算力上报"], /读取失败，无法判断/);
   assert.match(lines({issue:"invalid_record"})["算力上报"], /记录无效/);
@@ -1758,4 +1767,45 @@ test("job reports throughput and MFU with the correct scope and missing data", a
   assert.match(values["阶段平均吞吐"], /160 TFLOP\/s · 2 卡平均 80/);
   assert.match(values.MFU, /112.7%.*142.*允许共享.*高于理论峰值/);
   assert.equal(lines({...report, issue:"peak_unknown"}).MFU, "该型号或精度暂无理论峰值");
+  const unknown = { ...report, issue: "peak_unknown" };
+  assert.match(lines({ ...unknown, issue_detail: "unknown_precision" }).MFU, /未识别上报的精度/);
+  assert.match(lines({ ...unknown, issue_detail: "unknown_model" }).MFU, /显卡型号暂无理论峰值/);
+  const invalid = lines({ issue: "invalid_record", rejected_records: 2, issue_detail: "extra_fields" });
+  assert.match(invalid["上报提示"], /忽略 2 条.*多余字段/);
+  assert.equal(invalid.MFU, undefined);
+});
+
+test("job details separate the latest count from phase totals and flag incomplete coverage", async () => {
+  const app = await dashboard();
+  const latest = {
+    phase: "eval", precision: "bf16", elapsed_seconds: 20, flops: 5e13,
+    tflops_per_second: 2.5, mfu_percent: 3.521, peak_tflops: 71, gpu_count: 1,
+    observed_at: "2026-12-30T00:00:00Z",
+  };
+  const single = { ...latest, segments: 1 };
+  const details = (phases) => Object.fromEntries(app.context.computeLines({ ...latest, phases }));
+  const one = details([single]);
+  assert.match(one["算力上报"], /50 TFLOPs/);
+  assert.equal(one["分阶段汇总"], undefined);
+  const repeated = { ...single, segments: 2, elapsed_seconds: 40, flops: 1e14 };
+  assert.match(details([repeated])["分阶段汇总"], /eval.*2 段.*100 TFLOPs/);
+
+  const training = {
+    phase: "training", precision: "bf16", segments: 3, elapsed_seconds: 300, flops: 2.4e16,
+    tflops_per_second: 80, mfu_percent: 112.7, issue: "above_peak",
+  };
+  const compute = {
+    ...latest, phases: [training, single], allows_sharing: true,
+    possibly_incomplete: true, rejected_records: 1, last_rejection: "elapsed_exceeds_job_age",
+  };
+  app.routes.set("/api/v1/jobs/run-a", () => response(job("run-a", "", { explanation: { details: { compute } } })));
+  await app.context.selectJob("run-a");
+  const fields = Object.fromEntries(app.detailLines().map(({ label, value }) => [label, value]));
+  assert.match(fields["算力上报"], /最近一段.*eval.*50 TFLOPs/);
+  assert.match(fields.MFU, /^3.521%.*允许共享/);
+  assert.match(fields["上报提示"], /可能不完整.*忽略 1 条.*累计计时超过作业运行时间/);
+  const summaries = fields["分阶段汇总"].split("\n");
+  assert.equal(summaries.length, 2);
+  assert.match(summaries[0], /training.*bf16.*3 段.*5分.*24 PFLOPs.*80 TFLOP\/s.*MFU 112.7%.*高于理论峰值/);
+  assert.match(summaries[1], /eval.*bf16.*1 段.*50 TFLOPs.*2.5 TFLOP\/s.*MFU 3.521%/);
 });

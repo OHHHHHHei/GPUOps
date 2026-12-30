@@ -88,6 +88,7 @@ def test_running_job_reports_progress_with_an_eta_for_the_current_phase(rpc):
         "current": 20,
         "total": 100,
         "observed_at": NOW.isoformat(),
+        "eta_status": "estimated",
         "eta_seconds": 800.0,
     }
 
@@ -111,11 +112,11 @@ def test_reports_are_joined_across_rotated_logs(rpc):
 @pytest.mark.parametrize(
     "latest,extra",
     [
-        (line(20, None), {}),
-        (line(100), {}),
-        (line(20, 200), {}),
-        (line(20, ago=601), {"stale": True}),
-        (line(100, ago=601), {"stale": True}),
+        (line(20, None), {"eta_status": "unknown_total"}),
+        (line(100), {"eta_status": "complete"}),
+        (line(20, 200), {"eta_status": "too_few_reports"}),
+        (line(20, ago=601), {"stale": True, "eta_status": "stale"}),
+        (line(100, ago=601), {"stale": True, "eta_status": "complete"}),
     ],
 )
 def test_eta_is_omitted_without_reliable_evidence(rpc, latest, extra):
@@ -142,6 +143,7 @@ def test_ended_job_keeps_its_last_valid_progress_without_an_eta(rpc, status):
         "current": 20,
         "total": 100,
         "observed_at": (NOW - timedelta(seconds=800)).isoformat(),
+        "eta_status": "not_running",
     }
 
 
@@ -165,11 +167,32 @@ def test_unusable_records_never_fail_the_query_or_replace_valid_progress(rpc, ba
     assert progress(rpc, line(10, ago=100), line(20, ago=50), bad)["current"] == 20
 
 
+def test_latest_bad_report_explains_missing_eta_and_keeps_last_valid_step(rpc):
+    start(rpc)
+    for last, reason in [
+        (line()[:40], "invalid_record"),
+        (line(ago=4000, elapsed=1), "before_start"),
+        (line(ago=-6), "future_record"),
+    ]:
+        shown = progress(rpc, line(10, ago=100), line(20, ago=50), last)
+        assert shown["current"] == 20 and shown["eta_status"] == reason
+        assert "eta_seconds" not in shown
+
+
+def test_stale_progress_needs_attention_even_if_worker_reports_activity(rpc, monkeypatch):
+    start(rpc)
+    monkeypatch.setattr(rpc, "_job_health", lambda: {"run-001": {"status": "active"}})
+    progress(rpc, line(ago=601))
+    result = rpc.show({"run_id": "run-001", "explain": True})
+    assert result["explanation"]["next_action"] == "inspect_logs"
+
+
 def test_huge_counts_do_not_overflow_the_eta(rpc):
     start(rpc)
     for current in (2, 10**399):
         shown = progress(rpc, line(1, 10**400, ago=100), line(current, 10**400))
         assert shown["total"] == 10**400
+        assert shown["eta_status"] == "invalid_rate"
         assert "eta_seconds" not in shown
 
 
@@ -251,6 +274,7 @@ def test_worker_imports_progress_without_web_dependencies():
         ("TypeError: secret", "python_exception", "TypeError", "inspect_logs"),
         ("PrivateProjectError: secret", "unknown", "inconclusive", "inspect_logs"),
         ("OSError: [Errno 28] secret\nretry succeeded", "unknown", "inconclusive", "inspect_logs"),
+        ("OSError: [Errno 28] secret\n" + line(7), "disk_full", "ENOSPC", "check_disk_space"),
     ],
 )
 def test_failure_hint_shares_progress_read_and_never_quotes_logs(
@@ -273,7 +297,8 @@ def test_failure_hint_shares_progress_read_and_never_quotes_logs(
 
     monkeypatch.setattr(rpc, "_read_console", count)
     response = rpc.show({"run_id": "run-001", "explain": True})
-    assert calls == [("run-001", 1024 * 1024)]
+    # A pre-summary failed job gets one read of its retained console, traceback included.
+    assert calls == [("run-001", 12 * 1024 * 1024)]
     assert "secret" not in json.dumps(response)
     explanation = response["explanation"]
     assert explanation["details"]["progress"]["current"] == 7

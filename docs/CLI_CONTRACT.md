@@ -10,8 +10,8 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.7 server also
-accepts `watch` from 0.7.3 through 0.7.6 to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.8 server also
+accepts `watch` from 0.7.3 through 0.7.7 to preserve in-flight waits. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -69,9 +69,18 @@ external delivery envelope and Worker protocols retain their fields.
   to the next call with the same filters. Offsets address the current list,
   which may change between calls. Use `--full` instead of paging to export
   all details. Long note previews carry `note_truncated` or `summary_truncated`.
-- `logs --json` defaults to the last 4096 bytes. Text and `--full` default
-  to 65536 bytes. An explicit `--tail-bytes` overrides either default.
-  Increase the bound if `truncated` is true and the first error is missing.
+- `logs RUN_ID --json` hides valid progress and compute records for this
+  run before returning up to 4096 bytes. The Worker scans the last 64 KiB
+  or the requested size, whichever is larger (at most 1 MiB).
+  `hidden_reports` counts removed records in the scan. Malformed lines stay
+  visible. `truncated` means the scan or returned tail omitted earlier bytes.
+  Text and `--full --json` return unfiltered output, defaulting to 65536 bytes.
+  Set `--tail-bytes` to change the return limit in either mode.
+- `schema job --json` returns the local manifest schema under `schema`.
+  For invalid manifests, use `validation_errors[].loc`, `type`, `msg` and,
+  when supplied, `allowed`. Map locations can stop at the parent field.
+  A valid manifest without a workload label gets the nonblocking
+  `warnings: ["workload_unset"]` in `validate --json`.
 
 ### Exit codes
 
@@ -446,7 +455,13 @@ last reported step in `explanation.details.progress`, even on failure.
 See [job progress](PROGRESS.md#job-query) for freshness and phase ETA.
 When the program emits [compute records](COMPUTE.md), `explanation.details.compute`
 gives the phase average in TFLOP/s, the per-card mean and, for known peaks, MFU.
-These values are local to one job. Recap never reads training logs.
+Use `compute.phases` to compare cumulative work by phase and precision.
+Check `possibly_incomplete` before quoting totals. Recap never reads training logs.
+
+For successful jobs with result evidence, `explanation.next_action` is
+`read_result` for an updated result and `verify_result` for other result
+states. Verify the actual artifact before using it. A healthy running job
+can suggest `wait`. These hints do not change the job or retry anything.
 
 `cancel RUN_ID --reason TEXT` saves `cancel_requested_at` and the optional
 `cancel_reason` in the same queue write as the first accepted cancellation.
@@ -550,6 +565,15 @@ create local plans. Use `batch list` to recover a lost ID.
   separate execution `status`. Inspect `incomplete_indices` even on exit 0.
   A remote status with an unknown local receipt still needs reconciliation.
   Observation errors appear in `unavailable_indices` and cause exit 1.
+- `batch ID --metrics --json` adds `jobs[].metrics` on observed runs via the
+  same grouped request. `job_gpu_hours` counts allocated cards times runtime,
+  including overlapping allocations. A job that never started has zero hours.
+  Other fields depend on evidence. Check `memory_peaks`, `progress` and
+  `compute.phases`. Use `--full` to also see the latest compute interval.
+  Active runs use a bounded log tail. Terminal runs use saved summaries only.
+  `report_status: not_saved` can mean an older run, no reports or a pending or
+  failed summary write. Try `job RUN_ID --json` to inspect retained logs.
+  `partial` and `unavailable` signal incomplete or missing evidence.
 - `batch resume ID` uses the saved plan even if input files have changed.
   It returns accepted receipts from the journal, queries pending entries at
   their saved destinations before any retry, and submits unsent entries in

@@ -215,12 +215,12 @@ class SshWorkerTransport:
         run_id: str,
         *,
         tail_bytes: int = 64 * 1024,
+        filter_telemetry: bool = False,
     ) -> dict[str, Any]:
-        result = await self._rpc(
-            target,
-            "logs",
-            {"run_id": run_id, "tail_bytes": tail_bytes},
-        )
+        params: dict[str, Any] = {"run_id": run_id, "tail_bytes": tail_bytes}
+        if filter_telemetry:
+            params["filter_telemetry"] = True
+        result = await self._rpc(target, "logs", params)
         missing = {
             "content",
             "source",
@@ -235,10 +235,15 @@ class SshWorkerTransport:
             )
         return result
 
-    async def watch(self, target: RemoteTarget, run_ids: list[str]) -> dict[str, Any]:
+    async def watch(
+        self, target: RemoteTarget, run_ids: list[str], *, metrics: bool = False
+    ) -> dict[str, Any]:
         """Fetch one host's Worker status and selected jobs in one request."""
 
-        return await self._rpc(target, "watch", {"run_ids": run_ids})
+        params: dict[str, Any] = {"run_ids": run_ids}
+        if metrics:
+            params["metrics"] = True
+        return await self._rpc(target, "watch", params)
 
     async def gpu_hold(
         self, target: RemoteTarget, request: HoldRequest | ReleaseRequest

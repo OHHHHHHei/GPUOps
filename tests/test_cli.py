@@ -27,7 +27,18 @@ def test_validate_job_manifest(capsys, tmp_path) -> None:
     )
 
     assert main(["validate", str(manifest), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["valid"] is True
+    result = json.loads(capsys.readouterr().out)
+    assert result["valid"] and result["warnings"] == ["workload_unset"]
+
+    assert main(["schema", "job", "--json"]) == 0
+    schema = json.loads(capsys.readouterr().out)["schema"]
+    assert "command" in schema["required"]
+    allowed = schema["properties"]["metadata"]["properties"]["workload"]["enum"]
+    assert "training" in allowed
+    spec = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps({**spec, "metadata": {"workload": "training"}}))
+    assert main(["validate", str(manifest), "--json"]) == 0
+    assert "warnings" not in json.loads(capsys.readouterr().out)
 
 
 def test_validate_job_manifest_reports_structured_error(capsys, tmp_path) -> None:

@@ -536,3 +536,29 @@ def test_spawn_detached_worker_uses_no_shell_and_starts_only_worker_pid(
             stdout_path=tmp_path / "rejected.log",
             process_factory=process_factory,
         )
+
+
+def test_terminal_reports_run_off_the_tick_and_failure_does_not_block_next_job(tmp_path, caplog):
+    from threading import get_ident
+
+    main_thread = get_ident()
+    calls = []
+
+    def summarize(run_id):
+        calls.append((run_id, get_ident()))
+        if run_id == "failed":
+            raise OSError("no space for summary")
+
+    runtime = WorkerRuntime(
+        server_id="gpu01",
+        worker_id="test",
+        paths=RuntimePaths.from_state_directory(tmp_path),
+        tick=lambda: WorkerTickResult(completed=["failed"], cancelled=["cancelled"]),
+        identity_reader=lambda pid: ProcessIdentity(pid=pid, start_time_ticks=1, boot_id="boot"),
+        on_terminal=summarize,
+    )
+    runtime.run_foreground(max_iterations=1, install_signal_handlers=False)
+    assert [run_id for run_id, _ in calls] == ["failed", "cancelled"]
+    assert all(thread != main_thread for _, thread in calls)
+    assert "Could not save reports" in caplog.text
+    assert json.loads(runtime.paths.heartbeat_path.read_text())["tick_failures"] == 0

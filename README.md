@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.7 is in development. Install this checkout with the Web
+machine. Version 0.7.8 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -103,12 +103,14 @@ CLI v2 returns compact JSON summaries. Use `next_cursor` for ten-job
 `history` pages. Use `--offset` with `next_offset` for `recap`, `batch list`
 and `followup list`. Inspect commands and environment with
 `gpuops job RUN_ID --full --json`, or process ownership with
-`gpuops status --server ID --full --json`. Log queries start with 4 KiB.
+`gpuops status --server ID --full --json`. Compact logs hide valid reports before
+taking 4 KiB. Use `gpuops logs RUN_ID --full --json` for raw output.
 If `truncated` is true and the first error is missing, try `--tail-bytes 16384`.
 
 Save the returned `run_id` and check `submission_state: "accepted"`. Submission
 validates the manifest automatically. `gpuops validate job.json --json` is
-available when you want to check it without submitting.
+available when you want to check it without submitting. For supported fields
+see `gpuops schema job --json`. Inspect `validation_errors` on rejection.
 
 For a batch, run `gpuops submit baseline.json candidate.json --json`.
 The client saves the whole plan first and prints a batch ID to stderr.
@@ -118,6 +120,7 @@ continue from another chat on the same controller, use the saved ID.
 ```bash
 gpuops batch list --json
 gpuops batch BATCH_ID --json
+gpuops batch BATCH_ID --metrics --json  # compare GPU hours, memory, progress and phase compute
 gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json

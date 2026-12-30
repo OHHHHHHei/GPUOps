@@ -592,6 +592,58 @@ def test_logs_return_bounded_tail_across_console_log_files(tmp_path) -> None:
     }
 
 
+def test_compact_logs_filter_before_tail_and_keep_malformed_reports(tmp_path) -> None:
+    rpc = WorkerRpc(tmp_path, server_id="gpu01", clock=lambda: NOW)
+    rpc.queue.enqueue(
+        JobSpec.model_validate(job_spec()), run_id="train", now=NOW - timedelta(hours=1)
+    )
+    common = {"phase": "train", "elapsed_seconds": 60, "timestamp": NOW.timestamp()}
+    step = "GPUOPS_PROGRESS " + json.dumps({**common, "current": 1, "total": 2})
+    work = "GPUOPS_COMPUTE " + json.dumps({**common, "precision": "bf16", "flops": 1e12})
+    invalid = [
+        step.replace('"total": 2', '"total": 0'),
+        step.replace(str(NOW.timestamp()), str(NOW.timestamp() + 10)),
+        work.replace('"elapsed_seconds": 60', '"elapsed_seconds": 9000'),
+        "logged: " + work,
+        "GPUOPS_COMPUTE {partial",
+    ]
+    visible = ("warning: 梯度\r\n" + "\n".join(invalid) + "\nloss=2.1\n").encode()
+    reports = f"\n\x1b[32m{step}\x1b[0m\r\n\n{work}\n".encode() * 25
+    raw = visible + reports
+    # One compute record straddles the rotation boundary.
+    rpc.storage.prepare_log_file("train/console.log.1").write_bytes(raw[:-20])
+    current = rpc.storage.prepare_log_file("train/console.log")
+    current.write_bytes(raw[-20:])
+    params = {"run_id": "train", "filter_telemetry": True}
+    result = rpc.logs({**params, "tail_bytes": 4096})
+    assert result["content"].encode() == visible
+    assert result["returned_bytes"] == len(visible)
+    assert result["hidden_reports"] == 50 and result["truncated"] is False
+    short = rpc.logs({**params, "tail_bytes": 9})
+    assert short["content"] == "loss=2.1\n" and short["truncated"] is True
+    assert rpc.logs({"run_id": "train"})["content"].encode() == raw
+
+
+def test_compact_logs_limit_scanning_and_keep_partial_first_lines(tmp_path) -> None:
+    row = b'GPUOPS_PROGRESS {"phase":"p","total":2,"current":1,"elapsed_seconds":1,"timestamp":1}\n'
+    rpc = WorkerRpc(tmp_path, server_id="gpu01", clock=lambda: NOW, max_log_tail_bytes=len(row) * 2)
+    rpc.queue.enqueue(
+        JobSpec.model_validate(job_spec()),
+        run_id="train",
+        now=datetime.fromtimestamp(0, timezone.utc),
+    )
+    log = rpc.storage.prepare_log_file("train/console.log")
+    params = {"run_id": "train", "filter_telemetry": True}
+    log.write_bytes(row * 2)
+    result = rpc.logs(params)
+    assert result["content"] == "" and result["returned_bytes"] == 0
+    assert result["hidden_reports"] == 2 and result["truncated"] is False
+    log.write_bytes(b"quoted: " + row * 2)
+    result = rpc.logs(params)
+    assert result["content"].encode() == row
+    assert result["hidden_reports"] == 1 and result["truncated"] is True
+
+
 def test_logs_never_follow_symlinks(tmp_path) -> None:
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
     submit(rpc)
@@ -699,20 +751,24 @@ def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
     assert rpc.queue.list() == [existing]
 
 
-@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5", "0.7.6"])
+@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7"])
 def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
     assert submit(rpc)["ok"]
     request = envelope("watch", {"run_ids": ["run-001"]})
     old = rpc.handle({**request, "release": release})
     assert old["result"]["jobs"] == rpc.handle(request)["result"]["jobs"]
+    advanced = envelope("watch", {"run_ids": ["run-001"], "metrics": True})
+    assert rpc.handle({**advanced, "release": release})["error"]["code"] == "version_mismatch"
     assert rpc.handle({**request, "release": "0.7.2"})["error"]["code"] == "version_mismatch"
     cancel = envelope("cancel", {"run_id": "run-001"})
     assert rpc.handle({**cancel, "release": release})["error"]["code"] == "version_mismatch"
     assert rpc.queue.get("run-001").status == JobStatus.QUEUED
 
 
-@pytest.mark.parametrize("client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", "0.7.6", None])
+@pytest.mark.parametrize(
+    "client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", None]
+)
 def test_rpc_rejects_mismatched_or_unversioned_client_before_dispatch(tmp_path, client_release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", readiness_probe=lambda: (True, "ready"))
     request = envelope("submit", {"run_id": "not-accepted", "job_spec": job_spec()})
@@ -792,6 +848,7 @@ def test_submit_rejects_a_verified_running_worker_on_another_release(tmp_path, w
         ("recap", {"since": NOW.isoformat(), "summary": "false"}),
         ("show", {"run_id": "run-001", "explain": 1}),
         ("logs", {"run_id": "run-001", "tail_bytes": 9}),
+        ("logs", {"run_id": "run-001", "filter_telemetry": 1}),
         ("logs", {"run_id": "../outside", "tail_bytes": 8}),
         ("health", {"unexpected": True}),
     ],

@@ -5,7 +5,6 @@ from __future__ import annotations
 import builtins
 import json
 import os
-import re
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -16,8 +15,6 @@ from typing import Any
 from pydantic import ValidationError
 
 from gpuops import __version__
-from gpuops.compute import PREFIX as COMPUTE_PREFIX
-from gpuops.compute import job_compute
 from gpuops.config import SchedulerSettings
 from gpuops.contracts import is_valid_run_id
 from gpuops.core.capacity import ALLOCATED_STATUSES
@@ -43,7 +40,6 @@ from gpuops.models import (
     utc_now,
     validate_new_submission,
 )
-from gpuops.progress import PREFIX, job_progress
 from gpuops.version import release_mismatch_message
 from gpuops.worker.accounting import supervisor_exit
 from gpuops.worker.app import (
@@ -52,9 +48,11 @@ from gpuops.worker.app import (
     WorkerReadiness,
     worker_readiness,
 )
-from gpuops.worker.explanations import explain_job
+from gpuops.worker.console import filter_reports, read_console
+from gpuops.worker.explanations import add_observation, explain_job
 from gpuops.worker.failure import failure_hint
 from gpuops.worker.memory import memory_peaks
+from gpuops.worker.metrics import RETAINED_BYTES, batch_metrics, reports, saved_reports
 from gpuops.worker.observation import observe_jobs
 from gpuops.worker.runtime import RuntimePaths, WorkerProcessStatus, inspect_worker
 from gpuops.worker.sampling import CachedGpuProbe
@@ -69,16 +67,6 @@ DEFAULT_LOG_TAIL_BYTES = 64 * 1024
 DEFAULT_MAX_LOG_TAIL_BYTES = 1024 * 1024
 # Leaves room for tracebacks after the last report. The open Web detail polls this.
 PROGRESS_TAIL_BYTES = 1024 * 1024
-PROGRESS_MARKER = PREFIX.encode()
-COMPUTE_MARKER = COMPUTE_PREFIX.encode()
-
-
-def _report_lines(content: bytes, marker: bytes) -> list[str]:
-    if marker not in content:
-        return []
-    return [
-        line.decode("utf-8", errors="replace") for line in content.splitlines() if marker in line
-    ]
 
 
 class WorkerRpcError(RuntimeError):
@@ -537,13 +525,10 @@ class WorkerRpc:
             health = self._job_health() if record.status == JobStatus.RUNNING else None
             observation = observe_jobs([record], health, self.runs_directory).get(record.run_id)
             details = result["explanation"]["details"]
+            report, tail = self._reports(record)
+            details.update(report)
             if observation:
-                details["observation"] = observation
-            tail = self._console_tail(record)
-            if progress := self._job_progress(record, tail):
-                details["progress"] = progress
-            if compute := self._job_compute(record, tail):
-                details["compute"] = compute
+                add_observation(result["explanation"], observation)
             if record.status == JobStatus.FAILED:
                 hint = failure_hint(record, tail)
                 details["failure"] = {"category": hint.category, "evidence": hint.evidence}
@@ -569,7 +554,12 @@ class WorkerRpc:
         return {"durable": True, "job": record.model_dump(mode="json")}
 
     def logs(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        self._validate_param_keys(params, required={"run_id"}, optional={"tail_bytes"})
+        self._validate_param_keys(
+            params, required={"run_id"}, optional={"tail_bytes", "filter_telemetry"}
+        )
+        filtered = params.get("filter_telemetry", False)
+        if not isinstance(filtered, bool):
+            raise InvalidParams("filter_telemetry must be a boolean")
         run_id = self._require_run_id(params["run_id"])
         record = self._get_job(run_id)
         tail_bytes = params.get(
@@ -581,7 +571,22 @@ class WorkerRpc:
         if not 1 <= tail_bytes <= self.max_log_tail_bytes:
             raise InvalidParams(f"tail_bytes must be between 1 and {self.max_log_tail_bytes}")
 
-        content, names, modified_at, truncated = self._read_console(run_id, tail_bytes)
+        # Apply the requested byte limit to the remaining text. Bound the scan
+        # even if a training loop produces nothing but structured reports.
+        scan_bytes = tail_bytes
+        if filtered:
+            scan_bytes = min(self.max_log_tail_bytes, max(tail_bytes, DEFAULT_LOG_TAIL_BYTES))
+        content, names, modified_at, truncated = self._read_console(run_id, scan_bytes)
+        if filtered:
+            started_at = record.launch.started_at if record.launch else record.created_at
+            content, hidden = filter_reports(
+                content,
+                truncated=truncated,
+                started_at=started_at.timestamp(),
+                now=(record.finished_at or self.clock()).timestamp(),
+            )
+            truncated = truncated or len(content) > tail_bytes
+            content = content[-tail_bytes:]
         sampled_at = time.time()
         utc_offset = datetime.now().astimezone().utcoffset()
         assert utc_offset is not None
@@ -589,6 +594,7 @@ class WorkerRpc:
             "run_id": run_id,
             "content": content.decode("utf-8", errors="replace"),
             "returned_bytes": len(content),
+            **({"hidden_reports": hidden} if filtered else {}),
             "truncated": truncated,
             "console_incomplete": record.console_incomplete,
             "files": list(reversed(names)),
@@ -601,95 +607,34 @@ class WorkerRpc:
     def _read_console(
         self, run_id: str, tail_bytes: int
     ) -> tuple[bytes, builtins.list[str], float | None, bool]:
-        """Read the end of the rotated console files, naming the newest file first."""
-
-        run_directory = self.logs_directory / run_id
-        expected_directory = run_directory.resolve(strict=False)
-        if self.logs_directory.resolve() not in expected_directory.parents:
-            raise InvalidParams("run_id escapes the log directory")
-        if run_directory.is_symlink() or not run_directory.is_dir():
-            raise LogNotFound(f"no console log exists for {run_id!r}")
-
-        candidates = []
-        # Rotation numbers define the stream order even when several files
-        # were written within the same filesystem clock tick.
-        for path in run_directory.glob("console.log*"):
-            match = re.fullmatch(r"console\.log(?:\.([1-9][0-9]*))?", path.name)
-            if not match or path.is_symlink() or not path.is_file():
-                continue
-            try:
-                if path.resolve().parent != expected_directory:
-                    continue
-                metadata = path.stat()
-            except FileNotFoundError:
-                continue
-            candidates.append((int(match[1] or 0), path.name, path, metadata.st_size))
-        candidates.sort()
-        if not candidates:
-            raise LogNotFound(f"no console log exists for {run_id!r}")
-
-        remaining = tail_bytes
-        chunks: list[bytes] = []
-        selected_names: list[str] = []
-        modified_at: float | None = None
-        total_bytes = sum(item[3] for item in candidates)
-        for _, name, path, size in candidates:
-            if remaining == 0:
-                break
-            try:
-                with path.open("rb") as handle:
-                    modified = os.fstat(handle.fileno()).st_mtime
-                    read_bytes = min(size, remaining)
-                    handle.seek(-read_bytes, os.SEEK_END)
-                    chunk = handle.read(read_bytes)
-                    if chunk:
-                        modified_at = (
-                            max(modified_at, modified) if modified_at is not None else modified
-                        )
-                        chunks.append(chunk)
-                        selected_names.append(name)
-                        remaining -= len(chunk)
-            except FileNotFoundError:
-                continue
-        content = b"".join(reversed(chunks))
-        if not content and total_bytes:
-            raise LogNotFound(f"console logs for {run_id!r} changed while being read")
-        return content, selected_names, modified_at, total_bytes > len(content)
-
-    def _console_tail(self, record: JobRecord) -> bytes:
-        if record.launch is None:
-            return b""
         try:
-            return self._read_console(record.run_id, PROGRESS_TAIL_BYTES)[0]
+            return read_console(self.logs_directory, run_id, tail_bytes)
+        except FileNotFoundError as error:
+            raise LogNotFound(str(error)) from error
+        except ValueError as error:
+            raise InvalidParams(str(error)) from error
+
+    def _reports(self, record: JobRecord) -> tuple[dict[str, Any], bytes]:
+        """Prefer a durable summary. Failed jobs also need a raw traceback."""
+        if not record.launch:
+            return {}, b""
+        saved = saved_reports(record, self.runs_directory)
+        if saved and record.status != JobStatus.FAILED:
+            return saved, b""
+        limit = RETAINED_BYTES if record.status.terminal else PROGRESS_TAIL_BYTES
+        if saved:
+            limit = DEFAULT_LOG_TAIL_BYTES
+        try:
+            tail, names, _, truncated = self._read_console(record.run_id, limit)
         except (WorkerRpcError, OSError):
-            return b""
-
-    def _job_progress(self, record: JobRecord, content: bytes) -> dict[str, Any] | None:
-        if record.launch is None or not content:
-            return None
-        return job_progress(
-            _report_lines(content, PROGRESS_MARKER),
-            started_at=record.launch.started_at.timestamp(),
-            now=(record.finished_at or self.clock()).timestamp(),
-            running=record.status == JobStatus.RUNNING,
-        )
-
-    def _job_compute(self, record: JobRecord, content: bytes) -> dict[str, Any] | None:
-        if record.launch is None or record.allocation is None:
-            return None
-        lines = _report_lines(content, COMPUTE_MARKER)
-        if not lines:
-            return None
+            return saved or {"report_status": "unavailable"}, b""
+        if saved:
+            return saved, tail
         probe = self.resource_probe
-        return job_compute(
-            lines,
-            started_at=record.launch.started_at.timestamp(),
-            now=(record.finished_at or self.clock()).timestamp(),
-            gpu_uuids=list(record.allocation.gpu_uuids.values()),
-            gpu_count=len(record.allocation.gpu_indices),
-            gpu_models=probe.gpu_models() if isinstance(probe, CachedGpuProbe) else {},
-            allows_sharing=not record.spec.resources.exclusive,
-        )
+        models = probe.gpu_models if isinstance(probe, CachedGpuProbe) else dict
+        return reports(
+            record, tail, names, truncated, record.finished_at or self.clock(), models
+        ), tail
 
     def _disk_free_bytes(self) -> int | None:
         try:
@@ -705,7 +650,10 @@ class WorkerRpc:
     def watch(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Read process health and selected records without sampling or storage scans."""
 
-        self._validate_param_keys(params, required={"run_ids"})
+        self._validate_param_keys(params, required={"run_ids"}, optional={"metrics"})
+        metrics = params.get("metrics", False)
+        if not isinstance(metrics, bool):
+            raise InvalidParams("metrics must be a boolean")
         values = params["run_ids"]
         if not isinstance(values, list) or len(values) > MAX_WATCH_JOBS:
             raise InvalidParams(f"run_ids must be a list of at most {MAX_WATCH_JOBS} IDs")
@@ -724,6 +672,15 @@ class WorkerRpc:
                 jobs[run_id] = None
             except (OSError, ValueError) as error:
                 jobs[run_id] = {"error": {"code": "job_read_failed", "message": str(error)}}
+        observations = observe_jobs(
+            records, _heartbeat_health(status, readiness), self.runs_directory
+        )
+        if metrics:
+            now = self.clock()
+            for record in records:
+                observations.setdefault(record.run_id, {})["metrics"] = batch_metrics(
+                    record, self.runs_directory, now, lambda job: self._reports(job)[0]
+                )
         return {
             "server_id": self.server_id,
             "worker": {
@@ -741,9 +698,7 @@ class WorkerRpc:
                 else None,
             },
             "jobs": jobs,
-            "observations": observe_jobs(
-                records, _heartbeat_health(status, readiness), self.runs_directory
-            ),
+            "observations": observations,
         }
 
     def health(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -811,8 +766,10 @@ class WorkerRpc:
         # In-flight waits keep using the unchanged read-only watch schema.
         compatible_watch = (
             method == "watch"
-            and release in ("0.7.3", "0.7.4", "0.7.5", "0.7.6")
-            and __version__ == "0.7.7"
+            and release in ("0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7")
+            and __version__ == "0.7.8"
+            and isinstance(request.get("params"), dict)
+            and "metrics" not in request["params"]
         )
         if release != __version__ and not compatible_watch:
             raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))

@@ -188,6 +188,26 @@ def outcome_view(row: Row) -> Row:
         result.pop("exit_code", None)
     if row.get("submission_state") == "accepted":
         result.pop("file", None)
+    if metrics := row.get("metrics"):
+        compute = metrics.get("compute", {})
+        if compute.get("phases"):
+            # Compare phase totals. Leave the separate latest interval to job and --full.
+            result["metrics"] = {
+                **metrics,
+                "compute": pick(
+                    compute,
+                    "gpu_count",
+                    "gpu_models",
+                    "allows_sharing",
+                    "observed_at",
+                    "phases",
+                    "possibly_incomplete",
+                    "rejected_records",
+                    "last_rejection",
+                    "issue",
+                    "issue_detail",
+                ),
+            }
     if observation := row.get("observation"):
         obs = pick(observation, "health", "result")
         if artifact := observation.get("result"):
@@ -394,6 +414,7 @@ def control_view(args: argparse.Namespace, payload: Row) -> Row:
             "truncated",
             "console_incomplete",
             "returned_bytes",
+            "hidden_reports",
         )
     if command == "fleet":
         servers = []

@@ -32,13 +32,14 @@ Start with the small JSON view. On `gpuops.cli/v2`:
   `followup list`, continue with `--offset` from `next_offset`. Keep filters.
   Check partial results and offline hosts before concluding a job is missing.
 - `job RUN_ID --json` shows status, blockers and next action. Check
-  `explanation.details.progress` for the last step and phase ETA, and
+  `explanation.details.progress` for the last step and `eta_status`, and
   `queue_wait` for past delays. On failure, check `failure` and `next_action`.
   Per-card `memory_peaks` are observed lower bounds. Check samples and gaps.
   A null peak means missing evidence. Never reduce a request from this alone.
   Use `--full` for commands or environment. Queued jobs may have no log.
-  After launch, start with `logs RUN_ID --json`
-  (4 KiB). If truncated and the original error is missing, increase
+  For results, follow `read_result` or `verify_result` and inspect the artifact.
+  `logs RUN_ID --json` hides valid reports before taking 4 KiB. Add `--full`
+  for raw lines. If truncated and the original error is missing, increase
   `--tail-bytes` to 16384, then 65536. Later ranks may only show secondary
   errors. For `console_incomplete`, check artifacts for missing evidence.
 
@@ -46,7 +47,8 @@ Start with the small JSON view. On `gpuops.cli/v2`:
 
 Prepare the experiment's code, environment, data, and checkpoints on the chosen
 server before submitting. Use a `gpuops/v1` manifest with an argv command and an
-absolute remote `working_directory`.
+absolute remote `working_directory`. See `schema job --json` for fields. On
+rejection use `validation_errors[].loc` and any `allowed` choices.
 
 For checkpoints, use [both disk protections](docs/CHECKPOINTS.md).
 When the directory and size are known, set `resources.output_disk.directory`
@@ -121,6 +123,10 @@ does not separate writes to the same absolute path.
   even on exit 1. After interruption, use `batch list --json`, inspect
   `batch ID --json` and recover with `batch resume ID --json`.
   Repeating `submit` adds runs even with the same batch name.
+- For comparisons use `batch ID --metrics --json` once. Check `jobs[].metrics`
+  for job GPU hours, peaks, progress and `compute.phases`. Compare matching
+  phases and precisions. Flag `possibly_incomplete`. For `not_saved`, try
+  `job` on that run. Missing evidence never counts as zero.
 
 `recap --since 7d --project NAME --json` includes jobs without follow-ups.
 Adjust the window to cover the last activity. Investigate [possible

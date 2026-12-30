@@ -102,7 +102,12 @@ run ID. Page `recap`, `batch list` and `followup list` with `--limit` and
 Use `--full` on a specific job, event or server to inspect details.
 For process ownership, use `gpuops status --server ID --full --json`.
 
-The default JSON log tail is 4096 bytes. When `truncated` is true and the
+Use `gpuops schema job --json` for the local manifest schema. On rejection,
+check `validation_errors` for the field location and allowed values.
+
+The default JSON log tail is 4096 bytes after valid progress and compute
+lines are hidden. `hidden_reports` counts them. Use `--full --json` for the raw
+tail. When `truncated` is true and the
 first error is missing, try `--tail-bytes 16384` and then `65536`. The last
 error from a distributed launcher can hide the original exception.
 
@@ -207,7 +212,16 @@ Use the next routine inspection for submit-only requests. In `explanation.detail
 verify `progress` and, when expected, `compute.tflops_per_second`. Check
 `compute.issue` before quoting `compute.mfu_percent`. An unknown hardware peak
 can leave valid throughput without MFU. `eta_seconds` covers the reported phase.
-Check `job.status` and the artifacts before drawing conclusions.
+Check `progress.eta_status` when no estimate appears. After a successful
+run follow `explanation.next_action` and inspect the actual artifacts.
+`read_result` indicates an updated output. `verify_result` needs closer review.
+
+Compare a batch with `gpuops batch ID --metrics --json`. Each observed
+`jobs[].metrics` can include job GPU hours, memory peaks, progress and
+`compute.phases`. Compare like phases and precisions. Check
+`possibly_incomplete`, sample gaps and report status. For a completed run
+without a saved report, try `job RUN_ID --json` before assuming it emitted
+nothing. Routine status checks can omit `--metrics`.
 
 Missing permissions, counters or reports do not block an authorized submission.
 State the limitation, keep missing metrics unknown and defer instrumentation

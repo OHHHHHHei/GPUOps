@@ -110,6 +110,8 @@ const NEXT_ACTION_LABELS = {
   adjust_resources: "调整资源请求",
   inspect_gpu_status: "检查 GPU 状态",
   inspect_logs: "查看作业日志",
+  read_result: "读取并检查作业结果",
+  verify_result: "核对结果位置、内容和修改时间",
   review_gpu_memory: "核对显存占用与训练配置",
   check_disk_space: "检查可用磁盘空间",
   check_quota: "检查存储配额",
@@ -1654,18 +1656,72 @@ function describeQueueWait(wait) {
   return lines.join("\n");
 }
 
+const COMPUTE_ISSUES = {
+  invalid_record: "上报记录无效",
+  no_work_reported: "尚无可计算的工作量",
+  gpu_unknown: "分配卡型号未知",
+  peak_unknown: "该型号或精度暂无理论峰值",
+  unknown_precision: "未识别上报的精度",
+  unknown_model: "该显卡型号暂无理论峰值",
+  above_peak: "高于理论峰值，请核对 FLOPs 口径、精度和计时",
+};
+const COMPUTE_REJECTIONS = {
+  bad_json: "JSON 格式错误",
+  missing_fields: "缺少必填字段",
+  extra_fields: "有多余字段",
+  invalid_phase: "阶段名称无效",
+  invalid_precision: "精度字段无效",
+  invalid_number: "数值无效",
+  invalid_timestamp: "时间戳无效",
+  negative_value: "计算量或计时为负数",
+  before_start: "上报时间早于作业启动",
+  future_record: "上报时间晚于查询或作业结束",
+  elapsed_exceeds_job_age: "累计计时超过作业运行时间",
+  invalid_rate: "无法计算吞吐",
+};
+
+function formatFlops(value) {
+  const units = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index++;
+  }
+  return `${Number(value.toPrecision(4))} ${units[index]}FLOPs`;
+}
+
+function computePhaseParts(report) {
+  const parts = [report.phase, report.precision];
+  if (report.segments) parts.push(`${report.segments} 段`);
+  const seconds = report.elapsed_seconds;
+  parts.push(seconds < 60 ? `${seconds} 秒` : formatDuration(seconds));
+  if (report.flops != null) parts.push(`累计 ${formatFlops(report.flops)}`);
+  return parts;
+}
+
+function computeIssue(report) {
+  return COMPUTE_ISSUES[report.issue_detail] || COMPUTE_ISSUES[report.issue] || report.issue;
+}
+
 function computeLines(compute) {
   if (!compute) return [["算力上报", "未上报"]];
-  const issues = {
-    invalid_record: "上报记录无效",
-    no_work_reported: "尚无可计算的工作量",
-    gpu_unknown: "分配卡型号未知",
-    peak_unknown: "该型号或精度暂无理论峰值",
-    above_peak: "高于理论峰值，请核对 FLOPs 口径、精度和计时",
-  };
-  if (!compute.phase) return [["算力上报", issues[compute.issue] || "未上报"]];
-  const elapsed = compute.elapsed_seconds < 60 ? `${compute.elapsed_seconds} 秒` : formatDuration(compute.elapsed_seconds);
-  const lines = [["算力上报", `${compute.phase} · ${compute.precision} · ${elapsed} · ${formatDate(compute.observed_at)}`]];
+  const lines = [];
+  const notes = [];
+  if (compute.possibly_incomplete) notes.push("算力记录可能不完整");
+  const reason = COMPUTE_REJECTIONS[compute.last_rejection || compute.issue_detail];
+  if (compute.rejected_records) {
+    const detail = reason ? `（最近一条${reason}）` : "";
+    notes.push(`已忽略 ${compute.rejected_records} 条无效上报${detail}`);
+  } else if (reason) notes.push(reason);
+  if (notes.length) lines.push(["上报提示", notes.join(" · ")]);
+  if (!compute.phase) return [["算力上报", computeIssue(compute) || "未上报"], ...lines];
+
+  const phases = compute.phases || [];
+  const multiple = phases.length > 1 || phases[0]?.segments > 1;
+  const latest = computePhaseParts(compute);
+  if (multiple) latest.unshift("最近一段");
+  latest.push(formatDate(compute.observed_at));
+  lines.push(["算力上报", latest.join(" · ")]);
   if (compute.tflops_per_second != null) {
     const average = compute.gpu_count > 1 ? ` · ${compute.gpu_count} 卡平均 ${compute.tflops_per_second_per_gpu} TFLOP/s` : "";
     lines.push(["阶段平均吞吐", `${compute.tflops_per_second} TFLOP/s` + average]);
@@ -1673,11 +1729,21 @@ function computeLines(compute) {
   const parts = [];
   if (compute.mfu_percent != null) {
     parts.push(`${compute.mfu_percent}%`, `稠密峰值合计 ${compute.peak_tflops} TFLOP/s`);
-    if (compute.allows_sharing) parts.push("允许共享，按整卡峰值计算");
   }
+  if (compute.allows_sharing) parts.push("允许共享，按整卡峰值计算");
   if (compute.gpu_models?.length) parts.push(compute.gpu_models.join("、"));
-  if (compute.issue) parts.push(issues[compute.issue]);
+  if (compute.issue) parts.push(computeIssue(compute));
   lines.push(["MFU", parts.join(" · "), "wrap-anywhere"]);
+  if (multiple) {
+    const summaries = phases.map(phase => {
+      const values = computePhaseParts(phase);
+      if (phase.tflops_per_second != null) values.push(`${phase.tflops_per_second} TFLOP/s`);
+      if (phase.mfu_percent != null) values.push(`MFU ${phase.mfu_percent}%`);
+      if (phase.issue) values.push(computeIssue(phase));
+      return values.join(" · ");
+    });
+    lines.push(["分阶段汇总", summaries.join("\n"), "wrap-anywhere"]);
+  }
   return lines;
 }
 
@@ -1695,6 +1761,8 @@ function jobDetailLines(job) {
   if (job.workload) lines.push(["作业类别", WORKLOADS[job.workload]]);
   if (job.state !== "queued") {
     if (job.detail_error) lines.push(["算力上报", "作业说明读取失败，无法判断"]);
+    else if (job.explanation?.details?.report_status === "partial") lines.push(["算力上报", "日志不完整，可见部分没有算力记录"]);
+    else if (job.explanation?.details?.report_status === "unavailable") lines.push(["算力上报", "日志不可用，无法判断"]);
     else lines.push(...computeLines(job.explanation?.details?.compute));
   }
   const {queue_wait: wait, progress: report, failure, memory_peaks: peaks} = job.explanation?.details || {};
@@ -1789,7 +1857,7 @@ function jobDetailLines(job) {
 const DETAIL_GROUPS = [
   ["实验", ["项目", "批次", "作业类别", "实验目的", "实验条件", "随机种子", "代码版本（提交时填写）"]],
   ["资源", ["服务器", "GPU", "调度方式", "同卡作业", "排队记录", "逐卡显存峰值（观测下界）",
-    "算力上报", "阶段平均吞吐", "MFU", "输出磁盘"]],
+    "算力上报", "阶段平均吞吐", "MFU", "分阶段汇总", "上报提示", "输出磁盘"]],
   ["结果", ["结果检查", "检查说明", "结果修改时间", "结果位置"]],
   ["命令", ["工作目录", "命令"]],
 ];

@@ -19,7 +19,14 @@ from gpuops.cli_errors import CommandError, error_payload, print_error
 from gpuops.cli_output import PAGE_SIZE, add_detail, control_view, monitor, print_json
 from gpuops.config import MONITOR_TIMEOUT_SECONDS, select_client_targets, select_targets
 from gpuops.control import HostSelectionError, RemoteTarget, require_targets
-from gpuops.models import ACTIVE_JOB_STATUSES, JobSpec, validate_new_submission
+from gpuops.models import (
+    ACTIVE_JOB_STATUSES,
+    JOB_EMAIL_POLICIES,
+    JOB_EMAIL_POLICY_KEY,
+    WORKLOADS,
+    JobSpec,
+    validate_new_submission,
+)
 from gpuops.monitor import MonitorService, ServerTarget
 from gpuops.monitor.formatting import format_doctor_table, format_status_table
 
@@ -77,6 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="emit machine-readable JSON",
     )
+
+    schema = subparsers.add_parser("schema", help="print the local JSON Schema for job manifests")
+    schema.add_argument("kind", choices=("job",))
+    schema.add_argument("--json", action="store_true", dest="as_json")
 
     validate = subparsers.add_parser("validate", help="validate a gpuops/v1 JSON job manifest")
     add_detail(validate)
@@ -174,6 +185,9 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("action", metavar="ID|list|resume|note")
     batch.add_argument("batch_id", nargs="?", metavar="ID")
     batch.add_argument("--project", help="filter batch list by exact project")
+    batch.add_argument(
+        "--metrics", action="store_true", help="include per-run GPU hours, memory and reports"
+    )
     batch.add_argument("--summary", help="replace the note on a batch")
     batch.add_argument("--needs-user", action="store_true", help="flag a decision in the note")
     batch.add_argument("--json", action="store_true", dest="as_json")
@@ -313,6 +327,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.job_files.count("-") > 1:
                 raise CommandError("invalid_argument", "stdin can supply only one job file")
         if args.command == "batch":
+            if args.metrics and args.action in {"list", "resume", "note"}:
+                raise CommandError("invalid_argument", "--metrics requires a batch ID")
             if (args.action in {"resume", "note"}) != (args.batch_id is not None):
                 raise CommandError(
                     "invalid_argument", "use batch ID, batch list, batch resume ID or batch note ID"
@@ -409,6 +425,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run_control_command(args))
     if args.command == "web":
         return _run_web(args.host, args.port, args.demo, args.timeout)
+    if args.command == "schema":
+        schema = JobSpec.model_json_schema()
+        schema["properties"]["metadata"]["properties"] = {
+            "workload": {"enum": list(WORKLOADS)},
+            JOB_EMAIL_POLICY_KEY: {"enum": sorted(JOB_EMAIL_POLICIES)},
+        }
+        print_json({"ok": True, "schema": schema}, pretty=not args.as_json)
+        return 0
     if args.command == "validate":
         return _validate_job(args.job_file, args.as_json, full=args.full)
     try:
@@ -650,7 +674,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
             elif args.action == "note":
                 payload = store.note(args.batch_id, args.summary, args.needs_user).summary()
             else:
-                payload = await store.inspect(args.action, transport)
+                payload = await store.inspect(args.action, transport, metrics=args.metrics)
                 if payload["unavailable_indices"]:
                     outcome = "partial"
         elif args.command == "reconcile":
@@ -756,6 +780,7 @@ async def _run_control_command(args: argparse.Namespace) -> int:
                         target,
                         args.run_id,
                         tail_bytes=args.tail_bytes,
+                        filter_telemetry=args.as_json and not args.full,
                     ),
                 }
     except (OSError, RuntimeError, ValidationError, ValueError) as error:
@@ -981,7 +1006,10 @@ def _validate_job(path: str, as_json: bool, *, full: bool = False) -> int:
                 mode="json", include={"id", "project", "resources"}, exclude_none=True
             )
         )
-        print_json({"valid": True, "job": job})
+        result: dict[str, Any] = {"valid": True, "job": job}
+        if "workload" not in spec.metadata:
+            result["warnings"] = ["workload_unset"]
+        print_json(result)
     else:
         print(f"valid gpuops/v1 job: {spec.id}")
     return 0

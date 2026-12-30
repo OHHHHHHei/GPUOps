@@ -1,5 +1,22 @@
 # Release Validation
 
+## 0.7.8 agent metrics and diagnostics
+
+- Run `pytest tests/test_agent_replay.py tests/test_compute.py tests/test_progress.py
+  tests/test_worker_rpc.py tests/test_worker_runtime.py tests/test_cli.py`.
+  Use the eight-run comparison to check one watch per server and the same
+  phase totals as individual queries without rereading terminal logs.
+- Check resets of a repeated phase, duplicate totals, mixed precision, counter
+  conflicts, missing peaks and invalid records. Split a record across rotated
+  files. Remove logs and device cache after saving the terminal summary.
+  Simulate failed writes and verify normal queue completion.
+- Compare compact and raw logs for report-heavy output, malformed records,
+  a traceback followed by telemetry and a byte limit. Check ETA status,
+  result actions and invalid manifest locations. Run
+  `node --test tests/test_web_polling.cjs` for display behavior.
+- The fixtures use simulated devices and transport. They cannot validate
+  the training program's FLOP counts or real storage and SSH latency.
+
 ## 0.7.7 long-window history
 
 - Check indexed reads at the exact lower time bound, across equal completion

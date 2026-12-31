@@ -25,6 +25,7 @@ from gpuops.queries import collect_history
 from gpuops.recap import RecapTransport, collect_recap
 from gpuops.ssh import SSHError
 from gpuops.transport import JobDetail, JobHistory, RemoteWorkerError, unknown_job_explanation
+from gpuops.watch import WatchTransport
 from gpuops.web.job_eta import job_estimate, managed_log_estimate
 from gpuops.web.log_eta import JOB_LOG_MAX_AGE_SECONDS, LogEtaCollector
 from gpuops.web.provider import (
@@ -34,9 +35,10 @@ from gpuops.web.provider import (
     ProviderConflict,
     ProviderUnavailable,
 )
+from gpuops.web.running import RunningServer
 
 
-class QueueTransport(RecapTransport, Protocol):
+class QueueTransport(RecapTransport, WatchTransport, Protocol):
     async def list_summaries(
         self, target: RemoteTarget, *, statuses: set[JobStatus]
     ) -> list[JobSummary]: ...
@@ -68,6 +70,7 @@ class QueueTransport(RecapTransport, Protocol):
 class _HostJobs:
     target: RemoteTarget
     jobs: tuple[JobSummary, ...]
+    received: float
     error: str | None = None
 
     @property
@@ -106,13 +109,9 @@ class ControlDashboardProvider:
         self.overview_logs = overview_logs
         self.log_tail_bytes = log_tail_bytes
         self._log_samples: dict[tuple[str, str], tuple[JobRecord, dict]] = {}
-        # Browser polls every 5 s; GPU samples are cached for 15 s, and so is the queue.
-        self._hosts_lock = asyncio.Lock()
-        # Bumped by cancellation so a queue read already in flight cannot be cached.
-        self._hosts_generation = 0
-        self._hosts_cache: tuple[float, tuple[RemoteTarget, ...], tuple[_HostJobs, ...]] | None = (
-            None
-        )
+        # Each host shares its in-flight summary read between queue and overview.
+        self._rosters: dict[RemoteTarget, asyncio.Task[_HostJobs]] = {}
+        self._running: dict[RemoteTarget, RunningServer] = {}
 
     @property
     def targets(self) -> tuple[RemoteTarget, ...]:
@@ -125,13 +124,28 @@ class ControlDashboardProvider:
         return await self.snapshot_provider.get_snapshot()
 
     async def get_process_etas(self) -> JsonObject:
-        return await self.snapshot_provider.get_process_etas()
+        data = await self.snapshot_provider.get_process_etas()
+        if not self.overview_logs or not self._running:
+            return data
+        now = self.clock()
+        panels = {target.server_id: panel for target, panel in self._running.items()}
+        for server in data["servers"]:
+            panel = panels.get(server["id"])
+            if not panel or not panel.online:
+                continue
+            ids = self.overview_logs.managed_processes(panel.target)
+            for process in server["processes"]:
+                job = panel.jobs.get(ids.get((process["pid"], process["start_time_ticks"]), ""))
+                if job and (eta := job.phase_eta(now)):
+                    process["eta"] = eta
+        return data
 
     async def health(self) -> JsonObject:
         return await self.snapshot_provider.health()
 
     async def get_queue(self, *, fresh: bool = False) -> JsonObject:
-        hosts = await self._active_hosts(fresh=fresh)
+        rosters = self._roster_tasks(fresh=fresh)
+        hosts = await asyncio.gather(*(asyncio.shield(task) for task in rosters.values()))
         now = self.clock()
         items: list[JsonObject] = []
         for host in hosts:
@@ -335,8 +349,8 @@ class ControlDashboardProvider:
             ) from error
         if cancelled.run_id != job_id:
             raise ProviderConflict("remote cancellation returned a different run id")
-        self._hosts_generation += 1
-        self._hosts_cache = None
+        self._rosters.clear()
+        self._running.pop(target, None)
         return {
             "id": cancelled.run_id,
             "server": target.server_id,
@@ -348,35 +362,64 @@ class ControlDashboardProvider:
     def _target(self, server_id: str) -> RemoteTarget | None:
         return next((target for target in self.targets if target.server_id == server_id), None)
 
-    async def _active_hosts(self, *, fresh: bool) -> tuple[_HostJobs, ...]:
-        targets = self.targets
-        async with self._hosts_lock:
-            cached = self._hosts_cache
+    def _roster_tasks(self, *, fresh: bool) -> dict[RemoteTarget, asyncio.Task[_HostJobs]]:
+        tasks = {}
+        for target in self.targets:
+            task = self._rosters.get(target)
             if (
-                not fresh
-                and cached is not None
-                and cached[1] == targets
-                and self.monotonic() - cached[0] < self.queue_cache_seconds
+                task is None
+                or task.cancelled()
+                or (
+                    task.done()
+                    and (
+                        fresh
+                        or not task.result().online
+                        or self.monotonic() - task.result().received >= self.queue_cache_seconds
+                    )
+                )
             ):
-                return cached[2]
-            generation = self._hosts_generation
-            hosts = await self._collect_hosts(targets)
-            # A failed Worker is retried on the next poll instead of being cached.
-            if generation == self._hosts_generation and all(host.online for host in hosts):
-                self._hosts_cache = (self.monotonic(), targets, hosts)
-            else:
-                self._hosts_cache = None
-            return hosts
+                task = asyncio.create_task(self._collect_host(target))
+            tasks[target] = task
+        self._rosters = tasks
+        return tasks
 
-    async def _collect_hosts(self, targets: tuple[RemoteTarget, ...]) -> tuple[_HostJobs, ...]:
-        async def collect(target: RemoteTarget) -> _HostJobs:
-            try:
-                jobs = await self.transport.list_summaries(target, statuses=ACTIVE_JOB_STATUSES)
-                return _HostJobs(target, tuple(jobs))
-            except Exception as error:
-                return _HostJobs(target, (), _error_text(error))
+    async def _collect_host(self, target: RemoteTarget) -> _HostJobs:
+        try:
+            jobs = await self.transport.list_summaries(target, statuses=ACTIVE_JOB_STATUSES)
+            return _HostJobs(target, tuple(jobs), self.monotonic())
+        except Exception as error:
+            return _HostJobs(target, (), self.monotonic(), _error_text(error))
 
-        return tuple(await asyncio.gather(*(collect(target) for target in targets)))
+    async def get_running(self) -> JsonObject:
+        rosters = self._roster_tasks(fresh=False)
+        panels = {}
+        tasks = []
+        for target, roster in rosters.items():
+            panel = self._running.get(target) or RunningServer(target)
+            panels[target] = panel
+            if panel.task is None or panel.task.done():
+                panel.task = asyncio.create_task(self._sample_running(panel, roster))
+            tasks.append(panel.task)
+        self._running = panels
+        if tasks:
+            # Give the first paint a short head start. A slow SSH connection
+            # continues independently and its rows appear on the next poll.
+            cold = all(panel.online is None for panel in panels.values())
+            await asyncio.wait(tasks, timeout=1.75 if cold else 0.01)
+        now = self.clock()
+        return {
+            "updated_at": _iso(now),
+            "servers": [
+                panel.view(now, self._estimate, self.overview_logs) for panel in panels.values()
+            ],
+        }
+
+    async def _sample_running(self, panel: RunningServer, roster: asyncio.Task[_HostJobs]) -> None:
+        host = await asyncio.shield(roster)
+        if not host.online:
+            panel.online = False
+            return
+        await panel.update(host.jobs, self.transport, self.clock, self.monotonic)
 
     async def _locate(self, job_id: str) -> tuple[RemoteTarget, JobRecord] | None:
         async def locate(target: RemoteTarget) -> tuple[RemoteTarget, JobRecord | None, str | None]:

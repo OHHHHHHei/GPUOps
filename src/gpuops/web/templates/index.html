@@ -64,6 +64,15 @@
         </div>
         <div id="snapshot-refresh-error" class="message-area" aria-live="polite"></div>
         <div id="overview-errors" class="message-area" aria-live="polite"></div>
+        <section class="card running" aria-labelledby="running-heading">
+          <div class="running-heading">
+            <h3 id="running-heading"><button class="running-toggle" id="running-toggle" type="button" aria-expanded="true" aria-controls="running-body"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.75 6 7.75 9 4.75"></path></svg>正在运行</button></h3>
+            <span class="running-counts" id="running-counts"></span>
+            <span class="running-alerts" id="running-alerts" hidden></span>
+          </div>
+          <div id="running-refresh-error" class="running-error" aria-live="polite"></div>
+          <div id="running-body"><p class="running-none">加载中…</p></div>
+        </section>
         <div id="server-list" class="server-list">
           <div class="loading-row">加载中…</div>
         </div>

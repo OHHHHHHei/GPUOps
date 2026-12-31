@@ -582,6 +582,177 @@ main {
   text-align: right;
 }
 
+/* Running jobs ------------------------------------------------------------- */
+
+.running { margin-bottom: 14px; }
+
+.running-heading {
+  min-height: 46px;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  padding: 11px 20px;
+}
+
+.running-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: -3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.running-toggle svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 140ms ease;
+}
+
+.running-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+
+.running-counts {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.running-alerts { margin-left: auto; color: var(--warning); font-size: 12px; font-weight: 600; }
+.running-alerts[hidden] { display: none; }
+
+.running-error > .error-banner { border-top: 1px solid var(--error-line); }
+.running-error:not(:empty) + div { opacity: 0.6; }
+
+.running-none,
+.running-footnote {
+  padding: 14px 20px;
+  border-top: 1px solid var(--divider);
+  color: var(--muted);
+}
+
+.running-footnote { padding-block: 8px; font-size: 12px; }
+
+.running-more {
+  display: block;
+  width: 100%;
+  padding: 9px 20px;
+  border-top: 1px solid var(--divider);
+  text-align: left;
+}
+
+.running-more:hover { background: var(--hover); text-decoration: none; }
+
+.running-table { font-variant-numeric: tabular-nums; }
+.running-table th:nth-child(2) { width: 17%; }
+.running-table th:nth-child(3) { width: 18%; }
+.running-table th:nth-child(4) { width: 12%; }
+.running-table th:nth-child(5) { width: 212px; }
+.running-table th:nth-child(6) { width: 136px; }
+.running-table th small { margin-left: 5px; font-size: 11px; font-weight: 400; }
+.running-table td { height: 50px; padding-block: 7px; }
+.running-table tr:hover td { background: var(--hover); }
+.running-table tr.needs-look td:first-child { box-shadow: inset 3px 0 0 var(--caution); }
+
+.running-table small { color: var(--muted); font-size: 12px; }
+
+/* Old values stay for reference, but step back behind current ones. */
+.running-table .is-dim > td:not(.running-job) { opacity: 0.7; }
+
+.running-identity { display: grid; justify-items: start; gap: 2px; min-width: 0; }
+
+.running-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.running-name:hover { color: var(--accent); }
+
+.running-about {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.running-about small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.running-tag { font-size: 12px; font-weight: 600; }
+.running-tag.is-warning { color: var(--warning); }
+.running-tag.is-error { color: var(--error); }
+
+.running-cards { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+.running-server { margin-right: 5px; color: var(--text-2); }
+
+.running-cards .gpu-tile {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  color: var(--accent);
+  background: var(--accent-soft);
+  cursor: pointer;
+}
+
+.running-cards .gpu-tile:hover { color: var(--on-accent); background: var(--accent); }
+.running-shared { margin-left: 4px; color: var(--muted); font-size: 12px; }
+
+.progress-head { display: flex; align-items: baseline; gap: 8px; }
+.progress-head strong { margin-left: auto; }
+.progress-head small { white-space: nowrap; }
+.progress-phase { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-head strong { font-weight: 600; }
+.running-progress .meter-track { display: block; margin-top: 4px; }
+.progress-note { display: block; margin-top: 2px; line-height: 1.35; }
+.running-progress.is-stale .meter-fill { background: var(--faint); }
+.running-progress.is-stale .progress-note,
+.rate-text.is-stale small { color: var(--warning); }
+.running-progress.is-stale .progress-head,
+.rate-text.is-stale .rate-main { color: var(--muted); }
+
+.running-eta > *,
+.rate-text > * { display: block; }
+
+.running-table .is-missing { color: var(--muted); font-weight: 400; }
+.running-table .running-eta.is-empty { color: var(--faint); }
+
+.rate { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rate-text { min-width: 0; }
+.rate-text small { overflow-wrap: anywhere; line-height: 1.35; }
+.rate-main { font-weight: 600; white-space: nowrap; }
+.running-average .rate-main:not(.is-missing) { font-weight: 400; color: var(--text-2); }
+.rate-drop { margin-left: 6px; color: var(--warning); font-size: 12px; }
+.rate-text .is-high { color: var(--warning); }
+
+.sparkline { flex: 0 0 auto; width: 64px; height: 24px; }
+.sparkline polyline { fill: none; stroke: var(--chart-main); stroke-width: 1.5; stroke-linejoin: round; }
+.sparkline polygon { fill: var(--chart-main); opacity: 0.12; }
+.sparkline circle { fill: var(--chart-main); }
+.sparkline.is-down :is(polygon, circle) { fill: var(--caution); }
+.sparkline.is-down polyline { stroke: var(--caution); }
+
 /* Servers ----------------------------------------------------------------- */
 
 .server-list { display: grid; gap: 14px; }
@@ -1080,7 +1251,7 @@ main {
 
 .job-detail > .error-banner { border-bottom: 1px solid var(--divider); }
 .detail-back { display: none; padding: 0; }
-.detail-back.is-recap { display: inline-block; margin: 14px 20px 0; }
+.detail-back.is-return { display: inline-block; margin: 14px 20px 0; }
 
 /* Project recap ----------------------------------------------------------- */
 
@@ -1415,6 +1586,61 @@ details[open] > summary::before { transform: translate(0, -2px) rotate(45deg); }
   .job-detail-header { position: static; }
   .job-detail:has(> .empty-state) { display: none; }
   .detail-back { display: inline-block; margin: 14px 20px 0; }
+}
+
+/* Too narrow for six columns: each job becomes a short block. */
+@media (max-width: 980px) {
+  .running-heading { padding-inline: 16px; }
+  .running-alerts { margin-left: 0; }
+  .running-table,
+  .running-table tbody { display: block; }
+  .running-table thead { display: none; }
+
+  .running-table tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px 16px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--divider);
+  }
+
+  .running-table tr.needs-look { box-shadow: inset 3px 0 0 var(--caution); }
+  .running-table tr.needs-look td:first-child { box-shadow: none; }
+  .running-table tr:hover td { background: none; }
+
+  .running-table td,
+  .running-table td:first-child,
+  .running-table td:last-child { height: auto; padding: 0; border: 0; }
+
+  .running-table :is(.running-job, .running-progress) { flex: 0 0 100%; }
+  .running-table .running-place { flex: 1 1 110px; min-width: 0; }
+  .running-table .running-progress { order: 1; }
+  .running-table :is(.running-recent, .running-average) { flex: 1 1 calc(50% - 8px); min-width: 0; max-width: calc(50% - 8px); order: 2; }
+  .running-cards .gpu-tile { min-width: 28px; height: 28px; }
+
+  .running-table .running-eta { align-self: center; }
+  .running-table .running-eta.is-empty { display: none; }
+  .running-table .running-eta > * { display: inline; }
+  .running-table .running-eta small { margin-left: 6px; }
+
+  .running-table :is(.running-recent, .running-average)::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+  }
+
+  .rate { justify-content: flex-start; }
+  .sparkline { width: 56px; }
+
+  /* Without any report both notes share one line. */
+  .running-table .is-empty:is(.running-recent, .running-progress) { flex: 0 0 auto; max-width: none; align-self: center; display: flex; gap: 6px; }
+  .running-table .running-progress.is-empty::before { content: "进度"; color: var(--muted); }
+  .running-table .running-recent.is-empty::before { content: "算力"; font-size: inherit; }
+  .running-table .is-blank,
+  .running-table :is(.is-empty, .is-blank) + .running-average { display: none; }
+  .running-none, .running-footnote, .running-more { padding-inline: 16px; }
 }
 
 @media (max-width: 1060px) {

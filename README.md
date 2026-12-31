@@ -245,6 +245,17 @@ paginated history, job explanations, and bounded logs.
 `gpuops web --demo` shows deterministic example data. The server accepts
 loopback binds only. Use a trusted tunnel for remote access.
 
+**GPU 总览** lists managed experiments across hosts above the hardware tables.
+Click a GPU index to locate its card or a job name to open the details. Each
+multi-GPU run appears once. Jobs on the same card have separate rows. A phase
+ETA covers only that phase.
+
+With [compute reports](docs/COMPUTE.md), compare the phase average to recent
+TFLOP/s and MFU. Recent throughput uses two to five minutes of continuous
+reports. A drop of at least 30% from the preceding window appears on the page.
+Throughput covers all assigned cards together. Even for shared jobs, MFU uses
+the full peak of each allocated card.
+
 In **项目回顾**, choose a time window and project. Search jobs, batches, purpose
 or code revisions, or show only jobs needing attention. Search applies to the
 whole list, including collapsed batches. Totals still describe the selected

@@ -1,5 +1,20 @@
 # Release Validation
 
+## Running experiments in the GPU overview
+
+- Compare a two-card job with its Worker explanation. Check phase ETA, stage
+  average throughput, recent throughput and MFU. Keep shared runs separate.
+- Exercise a warm ETA sample, a cold start, duplicate reports, irregular
+  intervals, a long gap, a changed phase, and a restart with the same name.
+  Confirm a sustained 50% slowdown appears even when the phase average hardly moves.
+- Open concurrent views, delay one host and disconnect it. Check the other
+  host still updates, offline rows retain a timestamp, and a fresh sample
+  clears the warning. Count list and watch calls. Check for command, path
+  or environment data in the new response.
+- Test row links, collapse and expansion, focus, page visibility, narrow
+  screens and the demo. Confirm no training or worker restart is needed
+  when updating from 0.7.8.
+
 ## 0.7.8 agent metrics and diagnostics
 
 - Run `pytest tests/test_agent_replay.py tests/test_compute.py tests/test_progress.py

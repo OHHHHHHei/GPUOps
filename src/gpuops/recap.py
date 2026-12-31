@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from math import ceil, fsum
 from pathlib import Path
@@ -106,12 +106,14 @@ def _job_row(target: RemoteTarget, item: RecapItem, since: datetime, now: dateti
         gpu_seconds=seconds * len(summary.allocated_gpus),
         wait_seconds=wait,
     )
-    # Assign whole runs to disjoint finish-time windows. GPU hours above
-    # still measure the portion of a run that overlaps the selected window.
-    if started and summary.finished_at and since <= summary.finished_at < now:
+    # The Worker can observe an exit after the controller started its query.
+    # Use that terminal snapshot, even if the two clocks disagree.
+    if started and summary.finished_at and since <= summary.finished_at:
         row["compute"] = (
             item.compute.model_dump(exclude_none=True) if item.compute else {"status": "not_saved"}
         )
+        if started < since:
+            row["compute"]["started_before_window"] = True
     issues = []
     if summary.status == JobStatus.FAILED:
         issues.append("failed")
@@ -209,6 +211,13 @@ def _top_failures(rows: list[Row]) -> list[Row]:
     ]
 
 
+def _sum_flops(values: Iterable[float]) -> float | None:
+    try:
+        return fsum(values)
+    except OverflowError:
+        return None
+
+
 def _compute_account(rows: list[Row]) -> Row:
     counts = dict.fromkeys(("reported", "incomplete", "none", "not_saved", "implausible"), 0)
     by_workload: dict[str, list[float]] = defaultdict(list)
@@ -231,7 +240,7 @@ def _compute_account(rows: list[Row]) -> Row:
         # Coverage weights the whole job, even when it started before the window.
         cost = max(0.0, duration.total_seconds()) * len(row["_cards"])
         total += cost
-        if cost > row["gpu_seconds"]:
+        if report.get("started_before_window"):
             earlier += 1
         if report["status"] in ("reported", "incomplete"):
             covered += cost
@@ -239,13 +248,15 @@ def _compute_account(rows: list[Row]) -> Row:
             by_workload[workload if workload in WORKLOADS else "unlabeled"].append(report["flops"])
             by_status[row["status"]].append(report["flops"])
     return {
-        "flops": fsum(v for group in by_status.values() for v in group) if by_status else None,
+        "flops": _sum_flops(v for group in by_status.values() for v in group)
+        if by_status
+        else None,
         "coverage_percent": round(100 * covered / total, 2) if total else None,
         "jobs": counts,
         "started_before_window": earlier,
         "running_excluded": running,
-        "by_workload": {key: fsum(group) for key, group in by_workload.items()},
-        "by_status": {key: fsum(group) for key, group in by_status.items()},
+        "by_workload": {key: _sum_flops(group) for key, group in by_workload.items()},
+        "by_status": {key: _sum_flops(group) for key, group in by_status.items()},
     }
 
 

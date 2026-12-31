@@ -120,11 +120,23 @@ def backfill_reports(
 ) -> Iterator[None]:
     """Walk the terminal index once per Worker start, newest first, in short slices."""
     before = None
+    retrying = False
     while True:
-        while shutil.disk_usage(logs).free < LOW_DISK_BYTES:
+        try:
+            if shutil.disk_usage(logs).free < LOW_DISK_BYTES:
+                yield
+                continue
+            deadline = time.monotonic() + BACKFILL_SECONDS
+            page = queue.history(server_id=server_id, before=before, limit=BACKFILL_PAGE_SIZE)
+        except (OSError, RuntimeError, ValueError):
+            if not retrying:
+                logger.warning(
+                    "Could not read history for report backfill, will retry", exc_info=True
+                )
+            retrying = True
             yield
-        deadline = time.monotonic() + BACKFILL_SECONDS
-        page = queue.history(server_id=server_id, before=before, limit=BACKFILL_PAGE_SIZE)
+            continue
+        retrying = False
         if not page:
             return
         for item in page:

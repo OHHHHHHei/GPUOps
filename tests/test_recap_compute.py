@@ -135,6 +135,30 @@ def test_absent_and_rejected_reports_never_look_like_zero(tmp_path, data, status
     assert info["flops"] is None and info["jobs"][status] == 1 and info["coverage_percent"] == 0
 
 
+def test_finished_during_read_or_on_a_faster_server_is_already_settled(tmp_path):
+    member = job("faster", start=1, finish=-0.1)
+    fleet = Fleet({A: [member]}, tmp_path)
+    save(fleet, A, member, compute={"phases": [{"flops": 1e18}]})
+    for summary in (False, True):
+        info = read(fleet, tmp_path, summary=summary)["totals"]["compute"]
+        assert info["flops"] == 1e18
+        assert info["jobs"]["reported"] == 1
+        assert info["coverage_percent"] == 100
+        assert info["started_before_window"] == info["running_excluded"] == 0
+
+
+def test_out_of_range_sum_does_not_break_the_rest_of_the_recap(tmp_path):
+    members = [job("first"), job("second")]
+    fleet = Fleet({A: members}, tmp_path)
+    for member in members:
+        save(fleet, A, member, compute={"phases": [{"flops": 1e308}]})
+    info = read(fleet, tmp_path)["totals"]["compute"]
+    assert info["jobs"]["reported"] == 2
+    assert info["flops"] is None
+    assert info["by_workload"] == {"unlabeled": None}
+    assert info["by_status"] == {"succeeded": None}
+
+
 def test_all_history_pages_projects_and_disjoint_windows(tmp_path, monkeypatch):
     monkeypatch.setattr("gpuops.worker.rpc.RECAP_PAGE_SIZE", 1)
     records = [
@@ -146,7 +170,10 @@ def test_all_history_pages_projects_and_disjoint_windows(tmp_path, monkeypatch):
     for i, r in enumerate(records):
         save(fleet, A, r, compute={"phases": [{"flops": 10**i}]})
     fleet.offline.add(B)
-    left = read(fleet, tmp_path, now=NOW - timedelta(days=1))
+    # At the earlier read only the first job had reached a terminal state.
+    earlier = Fleet({A: records[:1]}, tmp_path / "earlier")
+    save(earlier, A, records[0], compute={"phases": [{"flops": 1}]})
+    left = read(earlier, tmp_path, now=NOW - timedelta(days=1))
     right = read(fleet, tmp_path)
     assert left["totals"]["compute"]["flops"] == 1
     assert right["totals"]["compute"]["flops"] == 110

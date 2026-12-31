@@ -1540,7 +1540,7 @@ const ISSUE_LABELS = {
 };
 const RECAP_PERIODS = { "6h": "近 6 小时", "24h": "近 24 小时", "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
 const REPORT_LABELS = {
-  reported: "正常计入", incomplete: "可能不完整", none: "未上报", not_saved: "汇总未保存", implausible: "数值异常",
+  reported: "已计入", incomplete: "可能不完整", none: "未上报", not_saved: "无可用汇总", implausible: "数值异常",
 };
 
 function computeMetric(compute) {
@@ -1555,6 +1555,8 @@ function computeMetric(compute) {
     if (Number.isFinite(coverage)) notes.push(`覆盖已结束作业卡时 ${coverage}%`);
     if (jobs.incomplete) notes.push(`${jobs.incomplete} 项可能不完整`);
     if (jobs.implausible) notes.push(`排除 ${jobs.implausible} 项异常`);
+  } else if (jobs.reported || jobs.incomplete) {
+    value = "数值超出范围";
   } else if (missing.length === 1) {
     value = REPORT_LABELS[missing[0]];
     notes.push(`${jobs[missing[0]]} 项未计入`);

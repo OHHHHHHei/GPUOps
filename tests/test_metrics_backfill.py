@@ -88,6 +88,37 @@ def test_backfill_pages_newest_first_and_restart_skips_saved_or_removed_logs(tmp
     assert not (rpc.runs_directory / "run" / "metrics.json").exists()  # Still running.
 
 
+def test_backfill_retries_same_page_after_transient_read_errors(tmp_path, monkeypatch, caplog):
+    rpc = Host(tmp_path).rpc
+    older = history(rpc, "earlier", age=20)
+    latest = history(rpc, "newer")
+    monkeypatch.setattr(metrics, "BACKFILL_PAGE_SIZE", 1)
+    iterator = scan(rpc)
+    next(iterator)
+    assert latest.exists() and not older.exists()
+    pages = []
+    read = rpc.queue.history
+
+    def read_page(**kwargs):
+        pages.append(kwargs["before"])
+        if len(pages) == 1:
+            raise OSError("history unavailable")
+        return read(**kwargs)
+
+    def disk_error(_):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(rpc.queue, "history", read_page)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(metrics, "shutil", SimpleNamespace(disk_usage=disk_error))
+        next(iterator)
+        next(iterator)
+    next(iterator)
+    assert not older.exists() and len(caplog.records) == 1
+    list(iterator)
+    assert older.exists() and pages[0] == pages[1] and pages[0] is not None
+
+
 def test_low_space_pauses_and_a_failed_save_does_not_block_the_next_run(tmp_path, monkeypatch):
     rpc = Host(tmp_path).rpc
     failed = history(rpc, "failed-write")

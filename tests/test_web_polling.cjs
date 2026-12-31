@@ -1454,7 +1454,7 @@ test("all-time recap follows project selection and explains reported FLOPs separ
   details.ontoggle();
   assert.match(texts(details), /按作业类别 训练 2 EFLOPs 评测 118 PFLOPs/);
   assert.match(texts(details), /按结束状态 成功 118 PFLOPs 失败 2 EFLOPs/);
-  assert.match(texts(details), /未上报 1 项 汇总未保存 1 项 数值异常 1 项/);
+  assert.match(texts(details), /未上报 1 项 无可用汇总 1 项 数值异常 1 项/);
   assert.match(texts(details), /1 项仍在运行，暂未计入/);
   app.element("recap-project").value = "study";
   app.element("recap-project").onchange();
@@ -1474,7 +1474,8 @@ test("recap distinguishes unavailable compute from zero and identifies partial c
   };
   assert.doesNotMatch(draw(undefined), /已上报模型计算量/);
   for (const [jobs, expected] of [
-    [{}, "暂无已结算作业"], [{ none: 1 }, "未上报"], [{ not_saved: 2 }, "汇总未保存"],
+    [{}, "暂无已结算作业"], [{ none: 1 }, "未上报"], [{ not_saved: 2 }, "无可用汇总"],
+    [{ reported: 2 }, "数值超出范围"],
     [{ implausible: 1 }, "数值异常"], [{ none: 1, not_saved: 1 }, "无可用上报"],
   ]) {
     const text = draw({ jobs, flops: null, coverage_percent: 0 });

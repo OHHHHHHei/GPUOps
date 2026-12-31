@@ -670,9 +670,11 @@ and available in both normal and summary views. The Worker sends only a
 status and an optional count per eligible run. Recap never parses logs.
 
 - `flops` sums saved phase counters for jobs that started and finished.
-  A window includes exits at or after its start and before the query time.
+  A window includes exits at or after its start confirmed by each Worker
+  when it reads the records. This includes jobs that finish during the request.
   Each run contributes its entire count once, including failed, cancelled,
-  retried and shared runs. The total is `null` when no count is usable.
+  retried and shared runs. A sum is `null` when no count is usable or
+  the result exceeds the numeric range.
 - `by_workload` and `by_status` break this sum down by job label and terminal
   status. A training job can include evaluation. Values are operation counts
   over all ranks.

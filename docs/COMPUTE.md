@@ -44,6 +44,8 @@ for step, batch in enumerate(loader, 1):
 - **Totals cover every rank.** Multiply by the world size when ranks do equal
   work, otherwise sum the counts across ranks. Identical reports count once.
   Reporting different per-rank counters on separate lines gives invalid totals.
+- Count each operation in just one phase and precision. Avoid reporting both
+  a parent total and its parts. A change of precision starts a new counter.
 - **Start both totals at zero after a resume.** Never restore `flops` or
   `elapsed_seconds` from a checkpoint, and do not derive `flops` from a restored
   `GPUOPS_PROGRESS` counter. Either would claim work this run did not do.
@@ -148,7 +150,15 @@ that misses a phase entirely leaves no evidence of that phase.
 - Compact job and batch output includes up to 32 phase rows per run, ordered
   by last report time. If `omitted_phases` is present, use `--full` to include
   the earlier rows. The stored summary retains every phase.
-- Ordinary batch queries, waits and recaps skip these reports. Use
+- On Worker startup, a background pass recovers missing terminal summaries
+  from retained logs, newest first. It skips existing files and jobs without
+  output. A retained rotation during recovery signals possible earlier loss.
+  New exits have priority. Recovery pauses under low disk space and a restart
+  can resume missing work. Deleted output cannot be reconstructed.
+- [Project recaps](CLI_CONTRACT.md#reported-model-flops) sum the saved phase
+  counters by job exit time. Unreported work remains unknown. A summary
+  flagged as incomplete may include counter conflicts and is an estimate.
+- Ordinary batch queries and waits skip these reports. Use
   `logs RUN_ID --full --json` to inspect the original console tail.
 
 ## Peak Performance

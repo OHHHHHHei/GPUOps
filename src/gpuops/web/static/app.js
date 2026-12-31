@@ -1538,8 +1538,36 @@ const ISSUE_LABELS = {
   unobserved: "详情不可用",
   result_path_reused: "多次使用同一路径",
 };
-const RECAP_PERIODS = { "6h": "近 6 小时", "24h": "近 24 小时", "7d": "近 7 天", "30d": "近 30 天" };
-// A month can hold thousands of jobs. Rows are built when a batch opens, a page at a time.
+const RECAP_PERIODS = { "6h": "近 6 小时", "24h": "近 24 小时", "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
+const REPORT_LABELS = {
+  reported: "正常计入", incomplete: "可能不完整", none: "未上报", not_saved: "汇总未保存", implausible: "数值异常",
+};
+
+function computeMetric(compute) {
+  if (!compute) return null;
+  const { flops, coverage_percent: coverage, jobs } = compute;
+  const missing = ["none", "not_saved", "implausible"].filter((key) => jobs[key]);
+  const warning = Boolean(jobs.incomplete || jobs.implausible);
+  const notes = [];
+  let value = "—";
+  if (Number.isFinite(flops)) {
+    value = formatFlops(flops);
+    if (Number.isFinite(coverage)) notes.push(`覆盖已结束作业卡时 ${coverage}%`);
+    if (jobs.incomplete) notes.push(`${jobs.incomplete} 项可能不完整`);
+    if (jobs.implausible) notes.push(`排除 ${jobs.implausible} 项异常`);
+  } else if (missing.length === 1) {
+    value = REPORT_LABELS[missing[0]];
+    notes.push(`${jobs[missing[0]]} 项未计入`);
+  } else if (missing.length) {
+    value = "无可用上报";
+    missing.forEach((key) => notes.push(`${REPORT_LABELS[key]} ${jobs[key]}`));
+  } else {
+    notes.push(compute.running_excluded ? `${compute.running_excluded} 项尚未结算` : "暂无已结算作业");
+  }
+  return { value, note: notes.join(" · "), warning };
+}
+
+// Build rows when a batch opens, a page at a time.
 const RECAP_OPEN_ROWS = 40;
 const RECAP_FIRST_ROWS = 10;
 const RECAP_MORE_ROWS = 50;
@@ -1565,6 +1593,7 @@ function recapJob(job) {
   const identity = element("span", "recap-identity");
   identity.appendChild(element("strong", "", [job.name, job.variant, job.seed && `seed ${job.seed}`].filter(Boolean).join(" · ")));
   const about = [WORKLOADS[job.workload], job.purpose, job.code_revision && `版本 ${job.code_revision}`];
+  if (Number.isFinite(job.compute?.flops)) about.unshift(formatFlops(job.compute.flops));
   if (about.some(Boolean)) identity.appendChild(element("small", "", about.filter(Boolean).join(" · ")));
   row.appendChild(identity);
 
@@ -1575,6 +1604,8 @@ function recapJob(job) {
   if (job.result_path_reused) flags.push("多次使用同一路径");
   if (job.console_incomplete) flags.push("日志不完整");
   if (job.observation_error) flags.push("详情不可用");
+  if (job.compute?.status === "incomplete") flags.push("计算量可能不完整");
+  if (job.compute?.status === "implausible") flags.push("计算量异常，未计入");
   if (job.supervisor_exited_at) flags.push("进程已退出，等待队列确认");
   const resultIssue = job.issues.some((issue) => issue.startsWith("result_"));
   const evidence = [
@@ -1619,6 +1650,15 @@ function axisMax(value) {
   return ([1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10].find((step) => step * unit >= value) ?? 20) * unit;
 }
 
+function trendFormatter(points) {
+  const year = (time) => new Date(time).getFullYear();
+  const crossYear = year(points[0].from) !== year(points.at(-1).to);
+  return (value, dayOnly = false) => {
+    const text = dayOnly ? formatDate(value).slice(0, 5) : formatMinute(value);
+    return crossYear ? `${year(value)}/${text}` : text;
+  };
+}
+
 function renderTrend(points, training) {
   const plot = element("div", "usage-plot");
   const max = axisMax(Math.max(...points.map((point) => point.card_hours)));
@@ -1627,7 +1667,8 @@ function renderTrend(points, training) {
   [max, max / 2, 0].forEach((tick) => scale.appendChild(element("span", "", Number(tick.toPrecision(3)))));
   plot.appendChild(scale);
 
-  const span = `${formatMinute(points[0].from)} – ${formatMinute(points.at(-1).to)}`;
+  const timeLabel = trendFormatter(points);
+  const span = `${timeLabel(points[0].from)} – ${timeLabel(points.at(-1).to)}`;
   const readout = element("div", "usage-readout usage-caption", span);
   const bars = element("div", "usage-bars");
   bars.setAttribute("role", "group");
@@ -1642,7 +1683,7 @@ function renderTrend(points, training) {
     train.style.height = `${point.card_hours ? 100 * point.training_card_hours / point.card_hours : 0}%`;
     bar.appendChild(train);
     bin.appendChild(bar);
-    const text = `${formatMinute(point.from)} – ${formatMinute(point.to)} · 合计 ${formatHours(point.card_hours)} 卡时`
+    const text = `${timeLabel(point.from)} – ${timeLabel(point.to)} · 合计 ${formatHours(point.card_hours)} 卡时`
       + (training ? ` · 训练 ${formatHours(point.training_card_hours)}` : "");
     bin.setAttribute("role", "img");
     bin.setAttribute("aria-label", text);
@@ -1675,18 +1716,44 @@ function renderTrend(points, training) {
   const axis = element("div", "usage-axis");
   axis.setAttribute("aria-hidden", "true");
   const ticks = points.length > 2 ? [points[0].from, middle.from, points.at(-1).to] : [points[0].from, points.at(-1).to];
-  ticks.forEach((time) => axis.appendChild(element("span", "", daily ? formatDate(time).slice(0, 5) : formatMinute(time))));
+  ticks.forEach((time) => axis.appendChild(element("span", "", daily ? timeLabel(time, true) : formatMinute(time))));
   plot.appendChild(axis);
   return [readout, plot];
 }
 
-function renderUsageMethod(points, training) {
+function computeBreakdown(compute) {
+  const group = element("div", "usage-compute");
+  const add = (label, items) => {
+    if (!items.length) return;
+    const line = element("div");
+    line.appendChild(element("strong", "", label));
+    for (const text of items) line.appendChild(element("span", "", text));
+    group.appendChild(line);
+  };
+  const values = (labels, by) => Object.keys(labels)
+    .filter((key) => Number.isFinite(by?.[key]))
+    .map((key) => `${labels[key]} ${formatFlops(by[key])}`);
+  add("按作业类别", values(WORKLOADS, compute.by_workload));
+  add("按结束状态", values(RECAP_STATUS, compute.by_status));
+  add("上报情况", Object.keys(REPORT_LABELS).filter((key) => compute.jobs[key])
+    .map((key) => `${REPORT_LABELS[key]} ${compute.jobs[key]} 项`));
+  const limits = [];
+  if (compute.started_before_window) limits.push(`${compute.started_before_window} 项在时段前启动`);
+  if (compute.running_excluded) limits.push(`${compute.running_excluded} 项仍在运行，暂未计入`);
+  add("时间范围", limits);
+  group.appendChild(element("p", "", "计算量按作业结束时间归属，累计各阶段上报的全卡 FLOPs。失败、取消、重试和上报可能不完整的作业也计入，数值异常的作业单独列出。"));
+  group.appendChild(element("p", "", "覆盖率按已启动且在此时段结束的作业计算，用计入计算量的作业全程卡时除以全部这类作业的全程卡时。覆盖率为 100% 时仍可能缺少部分阶段。"));
+  return group;
+}
+
+function renderUsageMethod(points, training, compute) {
   const method = element("details", "usage-method");
   method.appendChild(element("summary", "", "数据与统计口径"));
   const body = element("div");
   method.appendChild(body);
   const fill = () => {
     if (body.children.length) return;
+    if (compute) body.appendChild(computeBreakdown(compute));
     body.appendChild(element("p", "", "作业卡时按任务分别累计。总量、各类别和各项目分别去重，不能相加。首尾时段只计窗口内的时间。类别横条以总去重卡时为满格，失败横条以失败作业卡时为满格。"));
     if (!points.length) return;
     const wrap = element("div", "usage-table");
@@ -1702,8 +1769,9 @@ function renderUsageMethod(points, training) {
       parent.appendChild(row);
     };
     addRow(head, "th", ["时段开始", "去重卡时", ...(training ? ["训练"] : [])]);
+    const timeLabel = trendFormatter(points);
     points.forEach((point) => addRow(rows, "td", [
-      formatMinute(point.from), formatHours(point.card_hours),
+      timeLabel(point.from), formatHours(point.card_hours),
       ...(training ? [formatHours(point.training_card_hours)] : []),
     ]));
     table.appendChild(head);
@@ -1781,7 +1849,7 @@ function renderUsage(totals, trend, failures) {
     losses.appendChild(element("div", "usage-caption", "该时段没有消耗卡时的失败作业"));
   }
   block.appendChild(losses);
-  block.appendChild(renderUsageMethod(points, training));
+  block.appendChild(renderUsageMethod(points, training, totals.compute));
   return block;
 }
 
@@ -1833,13 +1901,15 @@ function renderRecapOverview(data, project) {
     .map((key) => `${RECAP_STATUS[key]}\u00a0${totals.counts[key]}`);
   const issues = countIssues(projects).slice(0, 2).map(([label, count]) => `${label}\u00a0${count}`);
 
-  const metrics = element("div", "card recap-metrics");
+  const compute = computeMetric(totals.compute);
+  const metrics = element("div", `card recap-metrics${compute ? " has-compute" : ""}`);
   for (const [label, value, note, warning] of [
     ["作业数", totals.count, statuses.join(" · ")],
     ["去重后卡时", formatHours(totals.card_hours), `按作业累计 ${formatHours(totals.job_gpu_hours)}`],
+    compute && ["已上报模型计算量", compute.value, compute.note, compute.warning],
     ["需查看", totals.issues ?? 0, issues.join(" · "), totals.issues > 0],
     ["待你决定", waiting, "", waiting > 0],
-  ]) {
+  ].filter(Boolean)) {
     const metric = element("div", `recap-metric${warning ? " is-warning" : ""}`);
     metric.appendChild(element("span", "", label));
     metric.appendChild(element("strong", "", value));
@@ -1922,8 +1992,10 @@ function recapFilter() {
 function recapStats(project) {
   const stats = element("div", "recap-stats");
   const training = project.by_workload?.training;
+  const compute = computeMetric(project.compute);
   for (const [value, label, warning] of [
     [project.count, "个作业"],
+    compute && [compute.value, ["模型计算量", compute.note].filter(Boolean).join(" · "), compute.warning],
     [formatHours(project.card_hours), "去重卡时"],
     [formatHours(project.job_gpu_hours), "作业卡时"],
     training && [formatHours(training.card_hours), "训练去重卡时"],
@@ -2045,7 +2117,9 @@ async function loadRecap({ force = false } = {}) {
   const settle = () => {
     setBusy(content, false);
     byId("recap-project").disabled = !state.recap;
-    time.textContent = state.recap ? `截至 ${formatMinute(state.recap.to)}` : "";
+    const start = state.recap?.totals.count && since === "all"
+      ? `可查记录自 ${new Date(state.recap.from).toLocaleDateString("zh-CN")} · ` : "";
+    time.textContent = state.recap ? `${start}截至 ${formatMinute(state.recap.to)}` : "";
   };
   if (cached && state.recap !== cached.data) showRecap(cached.data, since);
   if (cached && !force && Date.now() - cached.at < RECAP_FRESH_MS) {
@@ -2118,6 +2192,8 @@ const COMPUTE_REJECTIONS = {
 function formatFlops(value) {
   const units = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"];
   let index = 0;
+  // Select the unit after rounding, so 999.99 PFLOPs displays as 1 EFLOPs.
+  value = Number(value.toPrecision(4));
   while (value >= 1000 && index < units.length - 1) {
     value /= 1000;
     index++;

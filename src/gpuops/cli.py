@@ -192,8 +192,14 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--needs-user", action="store_true", help="flag a decision in the note")
     batch.add_argument("--json", action="store_true", dest="as_json")
 
-    recap = subparsers.add_parser("recap", help="review project activity and allocated GPU hours")
-    recap.add_argument("--since", default="24h", help="lookback duration such as 24h or 7d")
+    recap = subparsers.add_parser(
+        "recap", help="review project activity, GPU hours and reported model FLOPs"
+    )
+    recap.add_argument(
+        "--since",
+        default="24h",
+        help="lookback duration such as 24h, 7d or all retained history (all)",
+    )
     recap.add_argument(
         "--summary", action="store_true", help="GPU accounting without jobs or notes"
     )

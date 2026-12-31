@@ -26,7 +26,7 @@ from gpuops.version import release_mismatch_message
 from gpuops.worker.cuda_readiness import CudaReadiness
 from gpuops.worker.health import JobHealthObserver
 from gpuops.worker.holds import HoldManager
-from gpuops.worker.metrics import save_reports
+from gpuops.worker.metrics import backfill_reports, save_reports
 from gpuops.worker.runtime import (
     RuntimePaths,
     WorkerHeartbeat,
@@ -151,6 +151,9 @@ def build_worker_runtime(
         tick=worker.tick,
         on_terminal=lambda run_id: save_reports(
             store.get(run_id), runs_directory, storage.logs_directory, cached_probe.gpu_models
+        ),
+        report_backfill=backfill_reports(
+            store, server_id, runs_directory, storage.logs_directory, cached_probe.gpu_models
         ),
         interval_seconds=interval_seconds,
         sampler_factory=lambda: AsyncGpuSampler(

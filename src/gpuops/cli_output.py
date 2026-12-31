@@ -293,7 +293,7 @@ def recap_summary_view(payload: Row) -> Row:
     for project in payload["projects"]:
         if not project["count"]:
             continue
-        entry = pick(project, "project", "count", "card_hours", "job_gpu_hours")
+        entry = pick(project, "project", "count", "card_hours", "job_gpu_hours", "compute")
         if training := project["by_workload"].get("training"):
             entry["training_card_hours"] = training["card_hours"]
         if project["labeled_percent"] is not None:
@@ -315,6 +315,7 @@ def recap_summary_view(payload: Row) -> Row:
             "labeled_percent",
             "gpu_hours_by_status",
             "gpu_hours_by_server",
+            "compute",
         ),
         "projects": projects,
     }
@@ -336,6 +337,7 @@ def recap_view(payload: Row, offset: int, limit: int) -> Row:
             "needs_user",
             "job_gpu_hours",
             "card_hours",
+            "compute",
         )
         group.update(jobs=[], notes=[], note_count=len(project["notes"]))
         if project["jobs"]:
@@ -367,6 +369,7 @@ def recap_view(payload: Row, offset: int, limit: int) -> Row:
             "variant",
             "code_revision",
             "workload",
+            "compute",
             "supervisor_exited_at",
             "status",
             "exit_code",

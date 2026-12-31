@@ -1414,6 +1414,86 @@ function recapPayload(projects, extra = {}) {
   };
 }
 
+test("all-time recap follows project selection and explains reported FLOPs separately from hours", async () => {
+  const app = await dashboard();
+  const template = readFileSync(resolve(__dirname, "../src/gpuops/web/templates/index.html"), "utf8");
+  assert.match(template, /name="recap-since" value="all"[^>]*><span>全部时间/);
+  const data = recapPayload([
+    ["study", recapJobs(2, (n) => ({ compute: n
+      ? { status: "implausible" } : { status: "incomplete", flops: 118e15 } }))],
+    ["baseline", recapJobs(4)],
+  ]);
+  data.from = "2024-12-29T16:00:00Z";
+  data.trend = [{ from: data.from, to: data.to, card_hours: 6, training_card_hours: 3 }];
+  data.totals.compute = {
+    flops: 2.118e18, jobs: { reported: 1, incomplete: 1, none: 1, not_saved: 1, implausible: 1 },
+    coverage_percent: 62.5, running_excluded: 1, started_before_window: 0,
+    by_workload: { training: 2e18, evaluation: 118e15 },
+    by_status: { succeeded: 118e15, failed: 2e18 },
+  };
+  data.projects[0].compute = {
+    flops: 118e15, jobs: { incomplete: 1, implausible: 1 }, coverage_percent: 80,
+    by_workload: { evaluation: 118e15 }, by_status: { succeeded: 118e15 },
+  };
+  const pending = deferred();
+  app.routes.set("/api/v1/recap?since=all", () => pending.promise);
+  app.element("recap-since").onchange({ target: { value: "all" } });
+  assert.match(app.element("recap-time").textContent, /正在读取全部时间/);
+  pending.resolve(response(data));
+  await new Promise(setImmediate);
+  assert.match(app.element("recap-time").textContent, /可查记录自 2024/);
+  const overview = app.element("recap-overview");
+  const projects = app.element("recap-projects");
+  assert.match(texts(overview.querySelector(".usage-axis")), /2024\/.*2026\//);
+  assert.match(texts(overview), /已上报模型计算量 2.118 EFLOPs 覆盖已结束作业卡时 62.5%/);
+  assert.match(texts(overview), /1 项可能不完整 · 排除 1 项异常/);
+  assert.match(texts(projects.querySelector(".recap-stats")), /118 PFLOPs.*80%.*可能不完整/);
+  assert.match(texts(projects), /计算量异常，未计入/);
+  const details = overview.querySelector(".usage-method");
+  details.open = true;
+  details.ontoggle();
+  assert.match(texts(details), /按作业类别 训练 2 EFLOPs 评测 118 PFLOPs/);
+  assert.match(texts(details), /按结束状态 成功 118 PFLOPs 失败 2 EFLOPs/);
+  assert.match(texts(details), /未上报 1 项 汇总未保存 1 项 数值异常 1 项/);
+  assert.match(texts(details), /1 项仍在运行，暂未计入/);
+  app.element("recap-project").value = "study";
+  app.element("recap-project").onchange();
+  assert.match(texts(overview), /已上报模型计算量 118 PFLOPs 覆盖已结束作业卡时 80%/);
+  assert.match(texts(overview), /按作业类别 评测 118 PFLOPs/);
+  assert.doesNotMatch(texts(overview), /EFLOPs|FLOP\/s|仍在运行/);
+  assert.equal(app.requests.filter((url) => url.includes("/recap?")).length, 1);
+});
+
+test("recap distinguishes unavailable compute from zero and identifies partial coverage", async () => {
+  const app = await dashboard();
+  const data = recapPayload([["study", recapJobs(2)]], { partial: true, errors: [{ server_id: "gpu02" }] });
+  const draw = (compute) => {
+    data.totals.compute = compute;
+    app.context.renderRecapOverview(data);
+    return texts(app.element("recap-overview"));
+  };
+  assert.doesNotMatch(draw(undefined), /已上报模型计算量/);
+  for (const [jobs, expected] of [
+    [{}, "暂无已结算作业"], [{ none: 1 }, "未上报"], [{ not_saved: 2 }, "汇总未保存"],
+    [{ implausible: 1 }, "数值异常"], [{ none: 1, not_saved: 1 }, "无可用上报"],
+  ]) {
+    const text = draw({ jobs, flops: null, coverage_percent: 0 });
+    assert.ok(text.includes(expected));
+    assert.doesNotMatch(text, /0 FLOPs/);
+  }
+  assert.match(draw({ jobs: {}, running_excluded: 2, flops: null }), /2 项尚未结算/);
+  const partial = draw({ jobs: { reported: 1 }, flops: 1e21, coverage_percent: 100, started_before_window: 1 });
+  assert.match(partial, /gpu02 的数据不完整.*1 ZFLOPs/);
+  const details = app.element("recap-overview").querySelector(".usage-method");
+  details.open = true;
+  details.ontoggle();
+  assert.match(texts(details), /1 项在时段前启动/);
+  assert.match(texts(details), /按作业结束时间归属/);
+  assert.equal(app.context.formatFlops(1e12), "1 TFLOPs");
+  assert.equal(app.context.formatFlops(999.99e15), "1 EFLOPs");
+  assert.equal(app.context.formatFlops(512), "512 FLOPs");
+});
+
 function countNodes(node) {
   return 1 + node.children.reduce((total, child) => total + countNodes(child), 0);
 }

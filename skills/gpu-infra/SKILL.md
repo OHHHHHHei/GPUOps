@@ -70,8 +70,8 @@ add missing reports by default. Only global rank 0 writes them to stdout.
   Use `None` for an unknown total.
 - [`GPUOPS_COMPUTE`](docs/COMPUTE.md) — when useful model FLOPs can be counted
   reliably, use [ComputeEmitter](examples/compute.example.py) alongside progress.
-  Count all ranks once, report the actual precision and restart both FLOPs and
-  elapsed time at zero on resume. Never infer FLOPs or MFU from GPU utilization.
+  Count all ranks once. Assign each operation to one phase and precision.
+  Reset FLOPs and elapsed time on resume. Never infer FLOPs or MFU from GPU utilization.
 
 **After launch**, check `gpuops job RUN_ID --json` once after the first work
 interval. For a batch, sample one run per training entry point.
@@ -107,6 +107,9 @@ Set `metadata.workload` by primary purpose (`training`, `evaluation`, `inference
 or `other`). For GPU hours use `recap --since 30d --summary --json`.
 Check `partial` and `labeled_percent` before quoting training hours.
 `card_hours` deduplicates overlapping allocations. Do not add category totals.
+For cumulative model FLOPs use `recap --since all --project NAME --summary --json`.
+Quote `totals.compute.flops` with `coverage_percent` and incomplete or excluded
+job counts. Whole runs count at exit, including failures. Missing means unknown.
 
 Describe the comparison with string metadata `purpose`, `variant`, `seed`
 and `result_path`. When known, put the code version in `metadata.revision`

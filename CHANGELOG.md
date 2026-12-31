@@ -2,6 +2,15 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
+## 0.7.9 — Project compute accounting
+
+- Review reported model FLOPs across all retained history or a selected period
+  in the Web console and `recap --since all --summary --json`. Inspect coverage,
+  missing reports and totals by workload and outcome.
+- Recover missing summaries from retained output in short background slices.
+  Live job reports take priority. Recaps read saved summaries only.
+- Keep 0.7.8 watch requests working while upgrading Workers and the controller.
+
 ## Web console update for 0.7.8
 
 - Track running experiments across servers on the GPU overview. Compare the
@@ -10,7 +19,7 @@ See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 - Reuse the 0.7.8 Worker protocol and existing reports. Updating the local
   Web console is sufficient for an existing 0.7.8 fleet.
 
-## 0.7.8 — Development build
+## 0.7.8
 
 - Compare reported compute, progress, memory peaks and job GPU hours with
   `batch ID --metrics --json`. Ordinary batch reads stay small.

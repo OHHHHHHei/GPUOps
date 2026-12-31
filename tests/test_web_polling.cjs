@@ -104,6 +104,7 @@ async function dashboard() {
     ["/api/v1/snapshot", () => response({ summary: {}, servers: [] })],
     ["/api/v1/queue", () => response({ items: [], servers: [] })],
     ["/api/v1/process-etas", () => response({ updated_at: "now", servers: [] })],
+    ["/api/v1/running", () => response({ updated_at: "2026-12-31T04:00:00Z", servers: [] })],
     ["/healthz", () => response({ status: "ok", servers: [] })],
   ]);
   let poll;
@@ -121,6 +122,7 @@ async function dashboard() {
         return elements.get(id);
       },
       createElement: () => new Element(),
+      createElementNS: () => new Element(),
       createTextNode: (text) => Object.assign(new Element(), { textContent: text }),
       querySelectorAll: () => [],
     },
@@ -1808,4 +1810,262 @@ test("job details separate the latest count from phase totals and flag incomplet
   assert.equal(summaries.length, 2);
   assert.match(summaries[0], /training.*bf16.*3 段.*5分.*24 PFLOPs.*80 TFLOP\/s.*MFU 112.7%.*高于理论峰值/);
   assert.match(summaries[1], /eval.*bf16.*1 段.*50 TFLOPs.*2.5 TFLOP\/s.*MFU 3.521%/);
+});
+
+const RUNNING_NOW = "2026-12-31T04:00:00Z";
+const before = (seconds) => new Date(Date.parse(RUNNING_NOW) - seconds * 1000).toISOString();
+
+function runningJob(id, extra = {}) {
+  return {
+    run_id: id, name: id, project: "project-a", status: "running", started_at: before(9000),
+    gpus: [0], gpu_uuids: { 0: "GPU-a" }, exclusive: true, report_status: "ok",
+    health: { status: "active" },
+    eta: { end_at: before(-7800), scope: "phase", source_kind: "logs" },
+    progress: { phase: "training", current: 30, total: 100, observed_at: before(5) },
+    compute: {
+      phase: "training", tflops_per_second: 40, mfu_percent: 56.3, gpu_count: 1,
+      observed_at: before(5),
+    },
+    recent: { tflops_per_second: 38, mfu_percent: 53.5, seconds: 300, trend: [39, 38, 37] },
+    ...extra,
+  };
+}
+
+function runningHost(id, jobs, extra = {}) {
+  return { id, online: true, sampled_at: before(5), error: null, jobs, ...extra };
+}
+
+async function runningPanel(...servers) {
+  const app = await dashboard();
+  const show = async (...hosts) => {
+    app.routes.set("/api/v1/running", () => response({ updated_at: RUNNING_NOW, servers: hosts }));
+    await app.poll();
+  };
+  await show(...servers);
+  const rows = () => app.element("running-body").querySelectorAll(".running-row");
+  return {
+    app,
+    show,
+    rows,
+    row: (id) => rows().find((row) => row.querySelector(".running-name").textContent === id),
+    names: () => rows().map((row) => row.querySelector(".running-name").textContent),
+    counts: () => app.element("running-counts").textContent,
+  };
+}
+
+test("running jobs are read only while the overview is open and fail on their own", async () => {
+  const { app, names, show } = await runningPanel(runningHost("gpu01", [runningJob("run-a")]));
+  const reads = () => app.requests.filter((url) => url === "/api/v1/running").length;
+  app.routes.set("/api/v1/running", () => { throw new Error("running unavailable"); });
+  await app.poll();
+  assert.match(texts(app.element("running-refresh-error")), /running unavailable/);
+  assert.deepEqual(names(), ["run-a"]);
+  assert.equal(app.element("snapshot-refresh-error").children.length, 0);
+
+  app.run('setView("queue")');
+  const seen = reads();
+  await app.poll();
+  assert.equal(reads(), seen);
+  assert.equal(app.element("connection-label").textContent, "已连接");
+
+  app.run('setView("overview")');
+  assert.equal(reads(), seen + 1);
+  await new Promise(setImmediate);
+  await show(runningHost("gpu01", [runningJob("run-b")]));
+  assert.deepEqual(names(), ["run-b"]);
+  assert.equal(app.element("running-refresh-error").children.length, 0);
+});
+
+test("a slow running read neither overlaps itself nor holds back the other panels", async () => {
+  const { app } = await runningPanel();
+  const slow = deferred();
+  let reads = 0;
+  let snapshots = 0;
+  app.routes.set("/api/v1/running", () => { reads += 1; return slow.promise; });
+  app.routes.set("/api/v1/snapshot", () => {
+    snapshots += 1;
+    return response({ summary: {}, servers: [] });
+  });
+  app.poll();
+  await new Promise(setImmediate);
+  app.poll();
+  await new Promise(setImmediate);
+  assert.equal(reads, 1);
+  assert.equal(snapshots, 2);
+  slow.resolve(response({ updated_at: RUNNING_NOW, servers: [] }));
+});
+
+test("the running counts include each card once and only current compute reports", async () => {
+  const { app, counts } = await runningPanel(
+    runningHost("gpu01", [
+      runningJob("shared-1", { exclusive: false }),
+      runningJob("shared-2", { exclusive: false }),
+      runningJob("failed", { report_status: "error", gpus: [1], gpu_uuids: { 1: "GPU-b" } }),
+      runningJob("old", {
+        gpus: [2], gpu_uuids: { 2: "GPU-c" }, recent: undefined,
+        compute: { phase: "training", tflops_per_second: 40, observed_at: before(900), stale: true },
+      }),
+    ]),
+    runningHost("gpu02", [runningJob("lost")], { online: false, sampled_at: before(600) }),
+  );
+  assert.equal(counts(), "4 个作业 · 3 张卡 · 2 个有算力上报 · 另有 1 个状态未知");
+  assert.match(texts(app.element("running-body")), /共享作业的 MFU 按整卡峰值计算/);
+});
+
+test("loading, offline and empty hosts are told apart", async () => {
+  const { app, counts, show } = await runningPanel(
+    runningHost("gpu01", [], { online: false, loading: true, sampled_at: null }),
+  );
+  const body = () => texts(app.element("running-body"));
+  assert.match(body(), /读取中/);
+  assert.equal(counts(), "");
+  await show(
+    runningHost("gpu01", []),
+    runningHost("gpu02", [], { online: false, sampled_at: null }),
+    runningHost("gpu03", [], { online: false, loading: true, sampled_at: null }),
+  );
+  assert.equal(counts(), "0 个作业 · gpu03 读取中 · gpu02 离线，作业未知");
+  const workerError = { online: false, error_kind: "worker", error: "Worker 状态异常，作业未知" };
+  await show(runningHost("gpu01", [], workerError));
+  assert.match(counts(), /gpu01 作业读取失败/);
+  assert.doesNotMatch(body(), /没有正在运行|离线/);
+  await show(runningHost("gpu01", [runningJob("lost")], workerError));
+  assert.match(body(), /作业读取失败 · 数据截至/);
+  assert.doesNotMatch(body(), /离线/);
+  await show(runningHost("gpu01", []), runningHost("gpu02", [], { online: false }));
+  assert.match(body(), /在线机器上没有正在运行的作业/);
+  await show(runningHost("gpu01", []));
+  assert.match(body(), /没有正在运行的作业/);
+  assert.equal(counts(), "0 个作业");
+});
+
+test("jobs that need a look come first and are never folded away", async () => {
+  const normal = Array.from({ length: 13 }, (_, index) => runningJob(`normal-${index}`));
+  const { app, names, show } = await runningPanel(runningHost("gpu01", [
+    ...normal,
+    runningJob("offline-report", { report_status: "error" }),
+    runningJob("dropped", { recent: { tflops_per_second: 20, seconds: 300, trend: [40, 20], drop_percent: 47.6 } }),
+    runningJob("stalled", { health: { status: "possibly_stalled" } }),
+  ]));
+  assert.deepEqual(names().slice(0, 4), ["stalled", "dropped", "offline-report", "normal-0"]);
+  assert.equal(names().length, 12);
+  assert.equal(app.element("running-alerts").textContent, "2 个需要留意");
+  const more = () => app.element("running-body").querySelector(".running-more");
+  assert.equal(more().textContent, "展开其余 4 个");
+
+  app.context.document.activeElement = more();
+  more().onclick();
+  assert.equal(names().length, 16);
+  assert.equal(more().attributes["aria-expanded"], "true");
+  assert.deepEqual({ ...more().focusOptions }, { preventScroll: true });
+  more().onclick();
+  assert.equal(names().length, 12);
+
+  app.media.matches = true;
+  await show(runningHost("gpu01", [
+    ...normal, ...Array.from({ length: 8 }, (_, index) => runningJob(`failed-${index}`, { report_status: "error" })),
+  ]));
+  assert.equal(names().length, 8);
+  assert.ok(names().every((name) => name.startsWith("failed-")));
+});
+
+test("collapsing the running list keeps its counts and survives a poll", async () => {
+  const { app, counts, rows, show } = await runningPanel(runningHost("gpu01", [runningJob("run-a")]));
+  app.element("running-toggle").onclick();
+  assert.equal(app.element("running-body").hidden, true);
+  assert.equal(app.element("running-toggle").attributes["aria-expanded"], "false");
+  await show(runningHost("gpu01", [runningJob("run-a"), runningJob("run-b")]));
+  assert.equal(app.element("running-body").hidden, true);
+  assert.match(counts(), /^2 个作业/);
+  app.element("running-toggle").onclick();
+  assert.equal(app.element("running-body").hidden, false);
+  assert.equal(rows().length, 2);
+});
+
+test("a running row shows progress, remaining time and both rates", async () => {
+  const { row, rows, show } = await runningPanel(runningHost("gpu01", [runningJob("run-a")]));
+  const shown = texts(row("run-a"));
+  assert.match(shown, /training.*30 \/ 100.*30%/);
+  assert.match(shown, /2小时 10分.*阶段 /);
+  assert.match(row("run-a").querySelector(".running-eta").title, /当前阶段/);
+  assert.match(shown, /38\.0.*MFU 53\.5%.*40\.0.*MFU 56\.3%/);
+  assert.ok(row("run-a").querySelector(".rate").children[1].attributes.viewBox);
+  const drawn = rows()[0];
+  await show(runningHost("gpu01", [runningJob("run-a")]));
+  assert.equal(rows()[0], drawn);
+  await show(runningHost("gpu01", [runningJob("run-a", {
+    eta: { end_at: before(-3600), source_kind: "submitted", basis: "实际启动时间 + 提交时填写的预计时长" },
+    progress: { phase: "train", current: 5, total: 8, observed_at: before(2000), stale: true, age_seconds: 720 },
+  })]));
+  assert.match(texts(row("run-a")), /12分前上报.*提交时估计/);
+  assert.match(row("run-a").querySelector(".running-eta").title, /实际启动时间/);
+});
+
+test("running rows explain missing, old, short and implausible measurements", async () => {
+  const compute = runningJob("x").compute;
+  const { app, row } = await runningPanel(
+    runningHost("gpu01", [
+      runningJob("none", { report_status: "none", progress: undefined, compute: undefined, recent: undefined, eta: null }),
+      runningJob("unreadable", { report_status: "unavailable", compute: undefined, recent: undefined }),
+      runningJob("starting", { status: "starting", report_status: undefined, progress: undefined, compute: undefined, recent: undefined, eta: undefined }),
+      runningJob("new-phase", { recent: undefined }),
+      runningJob("short", { recent: { tflops_per_second: 38, seconds: 150, trend: [38, 38] } }),
+      runningJob("high", { recent: { tflops_per_second: 90, mfu_percent: 126.8, seconds: 300, trend: [90, 90] } }),
+      runningJob("other-phase", { compute: { ...compute, phase: "evaluation" } }),
+      runningJob("dropped", { recent: { tflops_per_second: 20, seconds: 300, trend: [40, 20], drop_percent: 47.6 } }),
+      runningJob("old", {
+        recent: undefined, compute: { ...compute, observed_at: before(1500), stale: true },
+        progress: { phase: "training", current: 30, total: 100, observed_at: before(1500), stale: true },
+      }),
+      runningJob("failed", {
+        report_status: "error", recent: undefined, eta: { end_at: null },
+        compute: { ...compute, observed_at: before(420), stale: true },
+        progress: { phase: "training", current: 30, total: 100, observed_at: before(300), stale: true },
+      }),
+      runningJob("never-read", { report_status: "error", recent: undefined, compute: undefined, progress: undefined, eta: { end_at: null } }),
+    ]),
+    runningHost("gpu02", [runningJob("lost", { recent: undefined })], {
+      online: false, sampled_at: before(1900), error: "SSH down",
+    }),
+  );
+  const shown = (id) => texts(row(id));
+  assert.match(shown("none"), /未上报.*未上报/);
+  assert.match(shown("unreadable"), /日志读不到/);
+  assert.match(shown("starting"), /启动中/);
+  assert.match(shown("new-phase"), /近期上报不足.*40\.0/);
+  assert.match(shown("short"), /近 2 分钟 · 暂无 MFU/);
+  assert.match(shown("high"), /MFU 127% 需核对/);
+  assert.match(shown("other-phase"), /training.*evaluation.*evaluation/);
+  assert.match(shown("dropped"), /↓ 48%/);
+  assert.match(row("dropped").querySelector(".rate-drop").title, /紧邻的前一时段/);
+  assert.match(shown("old"), /25分前上报.*上报已过期.*25分前上报/);
+  assert.doesNotMatch(shown("old"), /2小时 10分/);
+  const cutoff = app.context.formatMinute(app.context.formatClock(before(300)));
+  assert.ok(shown("failed").includes(`采样失败 · 数据截至 ${cutoff}`));
+  assert.match(shown("failed"), /暂时无法更新/);
+  assert.match(shown("never-read"), /采样失败 · 暂无数据/);
+  assert.doesNotMatch(shown("failed"), /前上报|已过期/);
+  assert.match(shown("lost"), /离线 · 数据截至/);
+  assert.doesNotMatch(shown("lost"), /2小时 10分/);
+});
+
+test("a running job opens its details and the way back returns to the overview", async () => {
+  const { app, row } = await runningPanel(runningHost("gpu01", [runningJob("run-a")]));
+  app.routes.set("/api/v1/jobs/run-a?server=gpu01", () => response(job("run-a", "logs", { server: "gpu01" })));
+  await row("run-a").querySelector(".running-name").onclick();
+  assert.equal(app.run("state.view"), "queue");
+  assert.equal(app.log().textContent, "logs");
+  const back = app.detail().querySelector(".detail-back");
+  assert.equal(back.textContent, "‹ 返回总览");
+  // The real view contains the running list; the test document has no page tree.
+  app.context.document.getElementById("view-overview").appendChild(app.element("running-body"));
+  back.onclick();
+  assert.equal(app.run("state.view"), "overview");
+  assert.ok(row("run-a").querySelector(".running-name").focusOptions);
+  const reads = () => app.requests.filter((url) => url.startsWith("/api/v1/jobs/")).length;
+  await app.poll();
+  assert.equal(reads(), 1, "returning to the overview must stop fetching hidden logs");
+  app.run('setView("queue")');
+  await app.poll();
+  assert.equal(reads(), 2, "a visible, active detail panel can resume refreshing");
 });

@@ -70,9 +70,31 @@ removes it.
   to accept a job into its queue.
 - `SubmissionJournal` atomically records `pending` and `accepted` submissions;
   an uncertain response is reconciled against the same host and run ID.
+- `GET /api/v1/running` reads the same per-host queue cache as the queue tab.
+  While the overview is open it collects a `watch` with metrics at most once
+  per active host per 30 seconds, split only at the RPC batch limit. This is
+  a read-only request that also checks declared result paths. No separate
+  job or log RPC is needed. The dashboard projects only display fields. Each
+  host refreshes independently and keeps its last known rows during outages.
+  A manual queue refresh starts a new read even when an earlier one is still
+  pending. After a minute without a fresh roster the overview shows a loading
+  state until that host replies. Worker errors are distinct from SSH failures.
+  The Web host records the receipt time. If a ready Worker's heartbeat differs
+  by more than 20 seconds, the overview uses it to approximate the remote clock
+  for report age. Counter intervals always use the emitter's clock.
+  The overview, queue and matched GPU processes use the phase estimate when
+  available and fall back to an explicitly labeled submitted duration.
+- The Web process keeps the latest ten minutes of compute counters in memory.
+  It can fill a cold window from a verified launch's existing ETA log sample.
+  The Worker supplies the latest interval and its hardware peak. Recent
+  throughput uses the change in FLOPs divided by the change in elapsed time.
+  Require two to five minutes per window, and reset after a gap over 90 seconds,
+  a new launch, phase, precision or counter reset. An adjacent-window decline
+  of at least 30% is a visual hint. It triggers no notification or control action.
+  Reports older than ten minutes are marked stale. Shared-card MFUs cannot be added.
 - FastAPI serves a loopback-only dashboard. It combines shared GPU monitoring with
   remote queue/job/log/cancel data and polls every five seconds. GPU snapshots,
-  queue data, health, and process ETA have independent request guards and render
+  queue data, running experiments, health and process ETA have independent request guards and render
   as they arrive. Slow or failed streams retain their last view with an error.
   The provider shares a response cache across requests. The host validates its
   samples against its own clock with a 15-second freshness limit. Web comparisons

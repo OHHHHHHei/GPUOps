@@ -70,6 +70,10 @@ def create_app(provider: DashboardProvider | None = None) -> FastAPI:
     async def process_etas():  # type: ignore[no-untyped-def]
         return await dashboard.get_process_etas()
 
+    @app.get("/api/v1/running")
+    async def running() -> JSONResponse:
+        return JSONResponse(await dashboard.get_running())
+
     @app.get("/api/v1/queue")
     async def queue(fresh: bool = False):  # type: ignore[no-untyped-def]
         return await dashboard.get_queue(fresh=fresh)

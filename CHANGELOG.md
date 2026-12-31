@@ -2,6 +2,14 @@
 
 See [release validation](docs/VALIDATION.md) for tested behavior and limits.
 
+## Web console update for 0.7.8
+
+- Track running experiments across servers on the GPU overview. Compare the
+  stage average with recent throughput and MFU, inspect the trend, and see
+  phase progress, ETA, health and slowdowns without opening individual jobs.
+- Reuse the 0.7.8 Worker protocol and existing reports. Updating the local
+  Web console is sufficient for an existing 0.7.8 fleet.
+
 ## 0.7.8 — Development build
 
 - Compare reported compute, progress, memory peaks and job GPU hours with

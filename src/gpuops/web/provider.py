@@ -39,6 +39,9 @@ class DashboardProvider(Protocol):
     async def get_process_etas(self) -> JsonObject:
         """Return log estimates separately from live GPU telemetry."""
 
+    async def get_running(self) -> JsonObject:
+        """Return managed experiments with bounded computation samples."""
+
     async def get_queue(self, *, fresh: bool = False) -> JsonObject:
         """Return queued and running jobs; ``fresh`` skips any short-lived cache."""
 
@@ -248,6 +251,9 @@ class LiveProvider:
         remembered["gpus"] = list(remembered_gpus.values())
         self._last_good_data[result.server.id] = remembered
         return replace(result, data=data) if has_card_errors else result
+
+    async def get_running(self) -> JsonObject:
+        return {"updated_at": _now_iso(), "servers": []}
 
     async def get_snapshot(self) -> JsonObject:
         results = await self._results()
@@ -516,6 +522,59 @@ class DemoProvider:
 
     async def get_process_etas(self) -> JsonObject:
         return {"updated_at": self._NOW, "servers": []}
+
+    async def get_running(self) -> JsonObject:
+        servers = []
+        for server in self._snapshot["servers"]:
+            jobs = []
+            for item in self._queue["items"]:
+                if item["server"] != server["id"] or item["state"] != "running":
+                    continue
+                row = {key: item[key] for key in ("name", "project", "gpus", "exclusive")}
+                row.update(
+                    run_id=item["id"],
+                    status="running",
+                    started_at=item["estimated_start"],
+                    gpu_uuids={},
+                    eta={"end_at": item["estimated_end"], "source_kind": "submitted"},
+                    report_status="none",
+                )
+                if item["id"] == "run-ranking-042":
+                    row.update(
+                        progress={
+                            "phase": "train",
+                            "current": 460,
+                            "total": 950,
+                            "observed_at": self._NOW,
+                        },
+                        compute={
+                            "phase": "train",
+                            "precision": "bf16",
+                            "tflops_per_second": 120,
+                            "gpu_count": 4,
+                            "peak_tflops": 284,
+                            "mfu_percent": 42.25,
+                            "observed_at": self._NOW,
+                        },
+                        recent={
+                            "tflops_per_second": 114,
+                            "mfu_percent": 40.14,
+                            "seconds": 300,
+                            "trend": [118, 115, 119, 113, 108, 111, 114, 113, 116, 113],
+                        },
+                        report_status="ok",
+                    )
+                jobs.append(row)
+            servers.append(
+                {
+                    "id": server["id"],
+                    "online": server["status"] != "offline",
+                    "sampled_at": self._NOW,
+                    "jobs": jobs,
+                    "error": None,
+                }
+            )
+        return {"updated_at": self._NOW, "servers": servers}
 
     async def get_queue(self, *, fresh: bool = False) -> JsonObject:
         payload = deepcopy(self._queue)

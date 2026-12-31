@@ -30,15 +30,42 @@ class LogEtaCollector:
             rows = await asyncio.gather(*(self._host(result) for result in results))
         return dict(rows)
 
+    def _current(self, target: RemoteTarget) -> dict | None:
+        cached = self._cache.get(target)
+        if not cached or time.monotonic() - cached[0] > JOB_LOG_MAX_AGE_SECONDS:
+            return None
+        return cached[2]
+
+    def managed_content(self, target: RemoteTarget, run_id: str) -> str | None:
+        """Read the local ETA cache. A verified managed process has one console path."""
+        sample = self._current(target)
+        if sample:
+            for process in sample["processes"]:
+                if (
+                    process.get("run_id") == run_id
+                    and not process.get("error")
+                    and process["paths"]
+                ):
+                    return sample["logs"][process["paths"][0]].get("content")
+        return None
+
+    def managed_processes(self, target: RemoteTarget) -> dict[tuple[int, int], str]:
+        """Only map GPU processes whose launch receipt identified a managed run."""
+        sample = self._current(target)
+        if not sample:
+            return {}
+        return {
+            (p["pid"], p["start_time_ticks"]): p["run_id"]
+            for p in sample["processes"]
+            if p.get("run_id") and not p.get("error") and p.get("start_time_ticks") is not None
+        }
+
     def cached_job_estimate(
         self, target: RemoteTarget, run_id: str, *, now: float, newer_than: float
     ) -> dict | None:
         """Only use rows attributed to a launch receipt by the overview sampler."""
-        cached = self._cache.get(target)
-        if cached is None or time.monotonic() - cached[0] > JOB_LOG_MAX_AGE_SECONDS:
-            return None
-        sample = cached[2]
-        if sample.get("sampled_at", 0) <= newer_than:
+        sample = self._current(target)
+        if not sample or sample.get("sampled_at", 0) <= newer_than:
             return None
         # Multiple GPU processes may belong to one distributed run.
         matches = (

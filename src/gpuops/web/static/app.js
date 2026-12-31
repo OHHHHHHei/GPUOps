@@ -154,7 +154,10 @@ const QUEUE_REASONS = {
 const state = {
   selectedJobId: null,
   selectedJobServer: null,
-  selectedFromRecap: false,
+  selectedFrom: null,
+  running: null,
+  runningOpen: true,
+  runningExpanded: false,
   renderKeys: {},
   selectedJobAutoRefresh: false,
   polls: {},
@@ -282,6 +285,10 @@ function replaceKeepingFocus(container, nodes) {
   const inside = key && container.contains(active);
   container.replaceChildren(...nodes);
   if (!inside) return;
+  focusByKey(container, key);
+}
+
+function focusByKey(container, key) {
   Array.from(container.querySelectorAll("[data-focus-key]"))
     .find((node) => node.dataset.focusKey === key)?.focus({ preventScroll: true });
 }
@@ -366,14 +373,23 @@ function renderFleetServer(server) {
   button.setAttribute("aria-label", `跳到 ${server.label}，${
     Array.from(counts, ([label, count]) => `${label} ${count}`).join("，") || "暂无 GPU 数据"}`);
   button.addEventListener("click", (event) => {
-    const section = Array.from(byId("server-list").children)
-      .find((child) => child.dataset.serverId === server.id);
-    const index = event.target?.closest?.(".fleet-cell")?.dataset.gpu;
-    const row = index !== undefined && section?.querySelector(`[data-gpu="${index}"]`);
-    if (row) row.classList.add("is-target");
-    (row || section)?.scrollIntoView({ block: row ? "center" : "start" });
+    showGpu(server.id, event.target?.closest?.(".fleet-cell")?.dataset.gpu);
   });
   return button;
+}
+
+// Without a card index, or once that card is gone, this leads to its server.
+function showGpu(serverId, index) {
+  const section = Array.from(byId("server-list").children)
+    .find((child) => child.dataset.serverId === serverId);
+  const row = index !== undefined && section?.querySelector(`[data-gpu="${index}"]`);
+  if (row) {
+    document.querySelectorAll(".gpu-row.is-target")
+      .forEach((other) => other.classList.remove("is-target"));
+    row.classList.add("is-target");
+    row.focus({ preventScroll: true });
+  }
+  (row || section)?.scrollIntoView({ block: row ? "center" : "start" });
 }
 
 function renderProcesses(gpu) {
@@ -621,6 +637,9 @@ function renderCapacity(gpu, server) {
 function renderGpuRow(gpu, server) {
   const row = element("tr", `gpu-row gpu-${gpu.status}`);
   row.dataset.gpu = gpu.index;
+  // showGpu moves focus here, and a redraw must be able to put it back.
+  row.tabIndex = -1;
+  row.dataset.focusKey = `gpu:${server?.id}:${gpu.index}`;
   const process = renderProcesses(gpu);
   row.appendChild(valueCell("GPU", element("span", "gpu-tile", gpu.index), "gpu-index"));
   row.appendChild(valueCell("实测状态", statusPill(gpu.status), "status-cell"));
@@ -754,6 +773,423 @@ function renderProcessEtas(payload) {
   etaUpdate.textContent = `估时 ${formatClock(payload.updated_at)}`;
   etaUpdate.title = "日志估时检查时间；每条估时的日志采样时间见悬停说明";
   if (state.snapshot) renderGpuServers(state.snapshot);
+}
+
+const RUNNING_FIRST_ROWS = 12;
+// Below this width each job is a block instead of a table row, so fewer fit before the servers.
+const RUNNING_NARROW = "(max-width: 980px)";
+const RUNNING_FIRST_BLOCKS = 6;
+const RUNNING_OUTDATED_MS = 120_000;
+const RECENT_FULL_SECONDS = 285;
+const HEALTH_ALERTS = new Set(["possibly_stalled", "possibly_not_exiting", "waiting_for_space"]);
+// Why a job has no compute value, in the space of one table cell.
+const COMPUTE_MISSING = {
+  pending: "等待采样",
+  unavailable: "日志读不到",
+  partial: "可见日志中没有",
+  error: "采样失败",
+};
+
+function runningJobKey(server, runId) {
+  return `running:job:${server}:${runId}`;
+}
+
+function formatRate(value) {
+  if (value >= 100) return Math.round(value).toLocaleString("en-US");
+  return value >= 1 ? value.toFixed(1) : String(Number(value.toPrecision(2)));
+}
+
+function formatMfu(value) {
+  return Number.isFinite(value) ? `MFU ${value.toFixed(value < 100 ? 1 : 0)}%` : "暂无 MFU";
+}
+
+function formatAge(report, now) {
+  const seconds = report.age_seconds ?? (now - Date.parse(report.observed_at)) / 1000;
+  return Number.isFinite(seconds) ? `${formatDuration(seconds)}前上报` : "上报已过期";
+}
+
+function runningProgress(job, now) {
+  const report = job.progress || structuredProgress(job.eta);
+  if (!report) {
+    return {
+      text: job.status === "cancel_requested" ? "取消中"
+        : job.status !== "running" ? "启动中"
+          : job.report_status === "ok" ? "未上报"
+            : COMPUTE_MISSING[job.report_status] || "未上报",
+      empty: true,
+    };
+  }
+  const { phase, current, total } = report;
+  const done = total && current >= total;
+  return {
+    phase,
+    percent: total ? `${Math.floor((current / total) * 100)}%` : "",
+    ratio: total ? current / total : null,
+    count: `${current} / ${total ?? "总量未知"}`,
+    note: report.stale ? formatAge(report, now) : done ? "阶段已完成" : "",
+    stale: Boolean(report.stale),
+  };
+}
+
+function runningEta(job, now, outdated) {
+  const { eta } = job;
+  const submitted = eta?.source_kind === "submitted";
+  const end = Date.parse(eta?.end_at);
+  // An estimate from an old report or a lost server no longer describes the remaining time.
+  if (job.status !== "running" || !Number.isFinite(end) || outdated
+      || (job.progress?.stale && !submitted)) return { text: "-" };
+  const at = formatMinute(formatClock(eta.end_at));
+  if (end <= now) return { text: "已超预计", note: at };
+  const remaining = (end - now) / 1000;
+  return {
+    text: remaining < 60 ? "不到 1 分" : formatDuration(remaining),
+    note: `${submitted ? "提交时估计" : eta.scope === "phase" ? "阶段" : "约"} ${at}`,
+    title: eta.basis || eta.reason || eta.observed_at ? processEtaDetails(job)
+      : submitted ? "提交时填写的预计时长" : eta.scope === "phase" ? "仅估计当前阶段的剩余时间" : "日志估计",
+  };
+}
+
+function runningCompute(job, now) {
+  const { compute, recent } = job;
+  if (!Number.isFinite(compute?.tflops_per_second)) {
+    const text = compute?.issue ? computeIssue(compute)
+      : job.status !== "running" ? "-"
+        : COMPUTE_MISSING[job.report_status] || "未上报";
+    return { average: { text: "-" }, recent: { text, empty: true } };
+  }
+  // The two reports can describe different phases, for example training and its evaluation.
+  const phase = job.progress && job.progress.phase !== compute.phase ? compute.phase : "";
+  const why = (value) => [
+    compute.phase && `阶段 ${compute.phase}`,
+    compute.observed_at && `上报于 ${formatDate(compute.observed_at)}`,
+    compute.gpu_count > 1 && `${compute.gpu_count} 卡合计`,
+    value.mfu_percent > 100 ? COMPUTE_ISSUES.above_peak : compute.issue && computeIssue(compute),
+  ].filter(Boolean).join("\n");
+  const cell = (value) => ({
+    text: formatRate(value.tflops_per_second),
+    note: formatMfu(value.mfu_percent) + (value.mfu_percent > 100 ? " 需核对" : ""),
+    high: value.mfu_percent > 100,
+    phase,
+    title: why(value),
+  });
+  const average = cell(compute);
+  if (compute.stale) {
+    return {
+      average: { ...average, note: formatAge(compute, now), stale: true },
+      recent: { text: "-", note: "上报已过期" },
+    };
+  }
+  if (!Number.isFinite(recent?.tflops_per_second)) {
+    return { average, recent: { text: "-", note: "近期上报不足", title: "需要同一段内至少 2 分钟的连续上报" } };
+  }
+  return {
+    average,
+    recent: {
+      ...cell(recent),
+      window: recent.seconds < RECENT_FULL_SECONDS
+        ? `近 ${Math.max(1, Math.floor(recent.seconds / 60))} 分钟` : "",
+      trend: recent.trend || [],
+      drop: recent.drop_percent > 0 ? Math.round(recent.drop_percent) : 0,
+    },
+  };
+}
+
+// Everything shown for one job, so an unchanged poll leaves the row alone.
+function runningRow(job, server, now) {
+  const lost = !server.online;
+  const late = now - Date.parse(server.sampled_at) > RUNNING_OUTDATED_MS;
+  const failed = job.report_status === "error";
+  const outdated = lost || late || failed;
+  const compute = runningCompute(job, now);
+  const alert = !outdated && HEALTH_ALERTS.has(job.health?.status) ? job.health.status : "";
+  const stale = Boolean(job.progress?.stale || job.compute?.stale);
+  // One failed job does not hold back its host's sample time, so it uses its own last report.
+  const seen = failed && !lost
+    ? [job.progress?.observed_at, job.compute?.observed_at].filter(Boolean)
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0]
+    : server.sampled_at;
+  const cutoff = seen ? `数据截至 ${formatMinute(formatClock(seen))}` : "暂无数据";
+  let tag = null;
+  const unavailable = server.error_kind === "worker" ? "作业读取失败" : "离线";
+  if (lost) tag = { tone: "error", text: `${unavailable} · ${cutoff}` };
+  else if (failed) tag = { tone: "warning", text: `采样失败 · ${cutoff}` };
+  else if (late) tag = { tone: "warning", text: cutoff };
+  else if (alert) tag = { tone: "warning", text: HEALTH_LABELS[alert] };
+  const progress = runningProgress(job, now);
+  if (outdated) {
+    // The tag already tells how old these values are.
+    if (progress.stale) progress.note = "";
+    if (compute.average.stale) {
+      Object.assign(compute.average, { note: formatMfu(job.compute.mfu_percent), stale: false });
+    }
+    compute.recent = { ...compute.recent, drop: 0 };
+    if (compute.recent.text === "-" && compute.recent.note) compute.recent.note = "暂时无法更新";
+  }
+  return {
+    server: server.id,
+    id: job.run_id,
+    name: job.name,
+    project: job.project,
+    status: job.status,
+    gpus: job.gpus,
+    shared: job.exclusive === false,
+    lost,
+    outdated,
+    tag: tag && { ...tag, title: server.error || job.health?.message || "" },
+    progress,
+    eta: runningEta(job, now, lost || late),
+    ...compute,
+    rank: alert ? 0 : compute.recent.drop ? 1 : outdated || stale ? 2 : 3,
+    reported: !outdated && job.report_status === "ok" && !job.compute?.stale
+      && Number.isFinite(job.compute?.tflops_per_second),
+  };
+}
+
+function runningModel(payload) {
+  const now = Date.parse(payload.updated_at) || Date.now();
+  const rows = payload.servers.flatMap((server) =>
+    server.jobs.map((job) => runningRow(job, server, now)));
+  // Sorting is stable: within a level, jobs keep their server order.
+  rows.sort((a, b) => a.rank - b.rank);
+  const cards = new Set(payload.servers.filter((server) => server.online)
+    .flatMap((server) => server.jobs.flatMap((job) => job.gpus
+      .map((index) => `${server.id}:${job.gpu_uuids?.[index] || index}`))));
+  const known = rows.filter((row) => !row.lost);
+  const unavailable = payload.servers.filter((server) => !server.online && !server.loading && !server.jobs.length);
+  return {
+    rows,
+    jobs: known.length,
+    cards: cards.size,
+    reported: known.filter((row) => row.reported).length,
+    unknown: rows.length - known.length,
+    loading: payload.servers.filter((server) => server.loading).map((server) => server.id),
+    offline: unavailable.filter((server) => server.error_kind !== "worker").map((server) => server.id),
+    workerErrors: unavailable.filter((server) => server.error_kind === "worker").map((server) => server.id),
+    alerts: rows.filter((row) => row.rank < 2).length,
+  };
+}
+
+function runningCell(label, className, nodes) {
+  const cell = element("td", className);
+  cell.setAttribute("role", "cell");
+  cell.dataset.label = label;
+  nodes.filter(Boolean).forEach((node) => cell.appendChild(node));
+  return cell;
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+
+// The scale starts at zero, so a small wobble does not look like a collapse.
+function sparkline(values, dropped) {
+  const width = 72;
+  const height = 24;
+  const top = Math.max(...values) || 1;
+  const points = values.map((value, index) => [
+    (1 + (index / (values.length - 1)) * (width - 5)).toFixed(1),
+    (height - 1 - (Math.max(0, value) / top) * (height - 5)).toFixed(1),
+  ]);
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("class", `sparkline${dropped ? " is-down" : ""}`);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label",
+    `吞吐趋势，从 ${formatRate(values[0])} 到 ${formatRate(values[values.length - 1])} TFLOP/s`);
+  const shape = (tag, attributes) => {
+    const node = document.createElementNS(SVG, tag);
+    Object.entries(attributes).forEach(([name, value]) => node.setAttribute(name, value));
+    svg.appendChild(node);
+  };
+  const line = points.map((point) => point.join(",")).join(" ");
+  const [endX, endY] = points[points.length - 1];
+  shape("polygon", { points: `${points[0][0]},${height} ${line} ${endX},${height}` });
+  shape("polyline", { points: line });
+  shape("circle", { cx: endX, cy: endY, r: "2" });
+  return svg;
+}
+
+function rateCell(label, className, value) {
+  const main = element("span", `rate-main${value.empty || value.text === "-" ? " is-missing" : ""}`);
+  main.appendChild(element("span", "", value.text));
+  if (value.drop) {
+    const drop = element("span", "rate-drop", `↓ ${value.drop}%`);
+    drop.title = `比紧邻的前一时段下降 ${value.drop}%`;
+    drop.setAttribute("aria-label", drop.title);
+    main.appendChild(drop);
+  }
+  const text = element("span", `rate-text${value.stale ? " is-stale" : ""}`);
+  text.appendChild(main);
+  if (value.phase) text.appendChild(element("small", "", value.phase));
+  const note = [value.window, value.note].filter(Boolean).join(" · ");
+  if (note) text.appendChild(element("small", value.high ? "is-high" : "", note));
+  const pair = element("div", "rate");
+  pair.appendChild(text);
+  if (value.trend?.length > 1) pair.appendChild(sparkline(value.trend, value.drop));
+  const cell = runningCell(label, className, [pair]);
+  if (value.title) cell.title = value.title;
+  if (value.empty) cell.classList.add(value.text === "-" ? "is-blank" : "is-empty");
+  return cell;
+}
+
+function openRunningJob(row) {
+  if (state.queueMode !== "active") setQueueMode("active");
+  return selectJob(row.id, { server: row.server, reveal: true, from: "overview" });
+}
+
+function renderRunningRow(row) {
+  const line = element("tr", `running-row${row.outdated ? " is-dim" : ""}${row.rank < 2 ? " needs-look" : ""}`);
+  line.setAttribute("role", "row");
+
+  const identity = element("div", "running-identity");
+  const open = element("button", `running-name status-${row.status}`, row.name);
+  open.type = "button";
+  open.title = `${row.name}\n${row.id}`;
+  open.dataset.focusKey = runningJobKey(row.server, row.id);
+  open.addEventListener("click", () => openRunningJob(row));
+  identity.appendChild(open);
+  const about = element("span", "running-about");
+  if (row.tag) {
+    const tag = element("span", `running-tag is-${row.tag.tone}`, row.tag.text);
+    if (row.tag.title) tag.title = row.tag.title;
+    about.appendChild(tag);
+  }
+  about.appendChild(element("small", "", row.project));
+  identity.appendChild(about);
+  line.appendChild(runningCell("作业", "running-job", [identity]));
+
+  const place = element("div", "running-cards");
+  place.appendChild(element("span", "running-server", row.server));
+  row.gpus.forEach((index) => {
+    const card = element("button", "gpu-tile", index);
+    card.type = "button";
+    card.dataset.focusKey = `running:gpu:${row.server}:${row.id}:${index}`;
+    card.title = `在下方查看 ${row.server} GPU ${index}`;
+    card.setAttribute("aria-label", card.title);
+    card.addEventListener("click", () => showGpu(row.server, index));
+    place.appendChild(card);
+  });
+  if (row.shared) {
+    const shared = element("span", "running-shared", "共享");
+    shared.title = "允许与其他作业共用这些卡";
+    place.appendChild(shared);
+  }
+  line.appendChild(runningCell("机器与卡", "running-place", [place]));
+
+  const { progress } = row;
+  if (progress.empty) {
+    line.appendChild(runningCell("进度", "running-progress is-empty", [
+      element("span", "is-missing", progress.text),
+    ]));
+  } else {
+    const heading = element("span", "progress-head");
+    const phase = element("span", "progress-phase", progress.phase);
+    phase.title = progress.phase;
+    heading.appendChild(phase);
+    heading.appendChild(element("small", "", progress.count));
+    heading.appendChild(element("strong", "", progress.percent));
+    line.appendChild(runningCell("进度", `running-progress${progress.stale ? " is-stale" : ""}`, [
+      heading,
+      progress.ratio !== null && meterTrack(progress.ratio),
+      progress.note && element("small", "progress-note", progress.note),
+    ]));
+  }
+
+  const eta = runningCell("预计剩余", `running-eta${row.eta.text === "-" ? " is-empty" : ""}`, [
+    element("span", "", row.eta.text),
+    row.eta.note && element("small", "", row.eta.note),
+  ]);
+  if (row.eta.title) eta.title = row.eta.title;
+  line.appendChild(eta);
+  line.appendChild(rateCell("近 5 分钟 TFLOP/s", "running-recent", row.recent));
+  line.appendChild(rateCell("阶段平均 TFLOP/s", "running-average", row.average));
+  return line;
+}
+
+function renderRunning(payload) {
+  state.running = payload;
+  const model = runningModel(payload);
+  const narrow = window.matchMedia(RUNNING_NARROW).matches;
+  if (!changed("running", [model, state.runningOpen, state.runningExpanded, narrow])) return;
+
+  const reading = model.loading.length === payload.servers.length && model.loading.length > 0;
+  const counts = reading ? [] : [`${model.jobs} 个作业`];
+  if (model.jobs) counts.push(`${model.cards} 张卡`, `${model.reported} 个有算力上报`);
+  if (model.unknown) counts.push(`另有 ${model.unknown} 个状态未知`);
+  if (model.loading.length && !reading) counts.push(`${model.loading.join("、")} 读取中`);
+  if (model.offline.length) counts.push(`${model.offline.join("、")} 离线，作业未知`);
+  if (model.workerErrors.length) counts.push(`${model.workerErrors.join("、")} 作业读取失败`);
+  byId("running-counts").textContent = counts.join(" · ");
+  const alerts = byId("running-alerts");
+  alerts.textContent = model.alerts ? `${model.alerts} 个需要留意` : "";
+  alerts.hidden = !model.alerts;
+
+  const toggle = byId("running-toggle");
+  toggle.setAttribute("aria-expanded", String(state.runningOpen));
+  const body = byId("running-body");
+  body.hidden = !state.runningOpen;
+  if (!state.runningOpen) return;
+  if (!model.rows.length) {
+    body.replaceChildren(element("p", "running-none",
+      model.loading.length ? "读取中…" : model.workerErrors.length ? "作业列表读取不完整"
+        : model.offline.length ? "在线机器上没有正在运行的作业"
+        : "没有正在运行的作业"));
+    return;
+  }
+
+  const table = element("table", "data-table running-table");
+  table.setAttribute("role", "table");
+  table.setAttribute("aria-label", "正在运行的作业");
+  const head = element("thead");
+  head.setAttribute("role", "rowgroup");
+  const headRow = element("tr");
+  headRow.setAttribute("role", "row");
+  [
+    ["作业"], ["机器与卡"], ["进度"],
+    ["预计剩余", "优先采用当前阶段的估计，不代表整个作业结束"],
+    ["近 5 分钟", "TFLOP/s，多卡为合计。作业自己上报的计算量除以用时"],
+    ["阶段平均", "TFLOP/s，从本阶段开始累计到最近一次上报的平均值"],
+  ].forEach(([label, title], index) => {
+    const cell = element("th", "", label);
+    cell.setAttribute("role", "columnheader");
+    if (title) cell.title = title;
+    if (index > 3) cell.appendChild(element("small", "", "TFLOP/s"));
+    headRow.appendChild(cell);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const rows = element("tbody");
+  rows.setAttribute("role", "rowgroup");
+  // Jobs that need a look come first and are never folded away.
+  const first = Math.max(narrow ? RUNNING_FIRST_BLOCKS : RUNNING_FIRST_ROWS,
+    model.rows.filter((row) => row.rank < 3).length);
+  const shown = state.runningExpanded ? model.rows : model.rows.slice(0, first);
+  shown.forEach((row) => rows.appendChild(renderRunningRow(row)));
+  table.appendChild(rows);
+
+  const nodes = [table];
+  if (model.rows.length > first) {
+    const more = element("button", "text-button running-more", state.runningExpanded
+      ? "收起" : `展开其余 ${model.rows.length - first} 个`);
+    more.type = "button";
+    more.dataset.focusKey = "running:more";
+    more.setAttribute("aria-expanded", String(state.runningExpanded));
+    more.addEventListener("click", () => {
+      state.runningExpanded = !state.runningExpanded;
+      renderRunning(state.running);
+      if (!state.runningExpanded) {
+        body.querySelector(".running-more")?.scrollIntoView({ block: "nearest" });
+      }
+    });
+    nodes.push(more);
+  }
+  if (shown.some((row) => row.shared && row.average.text !== "-")) {
+    nodes.push(element("p", "running-footnote", "共享作业的 MFU 按整卡峰值计算，不能相加。"));
+  }
+  replaceKeepingFocus(body, nodes);
+}
+
+function toggleRunning() {
+  state.runningOpen = !state.runningOpen;
+  if (state.running) renderRunning(state.running);
 }
 
 function renderSnapshot(snapshot) {
@@ -892,7 +1328,7 @@ function renderQueue(queue) {
 function clearJobSelection() {
   state.selectedJobId = null;
   state.selectedJobServer = null;
-  state.selectedFromRecap = false;
+  state.selectedFrom = null;
   state.selectedJobAutoRefresh = false;
   forget("job");
   state.detailRequestId += 1;
@@ -1161,12 +1597,11 @@ function recapJob(job) {
 }
 
 function openRecapJob(job) {
-  setView("queue");
   selectJob(job.run_id, {
     autoRefresh: !job.finished_at && job.status !== "failed",
     server: job.server_id,
     reveal: true,
-    fromRecap: true,
+    from: "recap",
   });
 }
 
@@ -1909,14 +2344,16 @@ function detailProgress(job) {
 // On narrow screens the detail sits below the list, so it needs a way back.
 function detailBack(job) {
   const back = element(
-    "button", `text-button detail-back${state.selectedFromRecap ? " is-recap" : ""}`,
-    state.selectedFromRecap ? "‹ 返回项目回顾" : "‹ 返回列表",
+    "button", `text-button detail-back${state.selectedFrom ? " is-return" : ""}`,
+    { recap: "‹ 返回项目回顾", overview: "‹ 返回总览" }[state.selectedFrom] || "‹ 返回列表",
   );
   back.type = "button";
   back.dataset.focusKey = "back";
   back.addEventListener("click", () => {
-    if (state.selectedFromRecap) {
-      setView("recap");
+    if (state.selectedFrom) {
+      setView(state.selectedFrom);
+      focusByKey(byId(`view-${state.selectedFrom}`), state.selectedFrom === "overview"
+        ? runningJobKey(state.selectedJobServer, job.id) : `job:${state.selectedJobServer}:${job.id}`);
       return;
     }
     const row = Array.from(byId("queue-body").children).find((item) => item.dataset.jobId === job.id);
@@ -1948,7 +2385,7 @@ function renderJob(job) {
   const cancelError = state.cancellationErrors.get(job.id);
   if (!changed("job", [
     job.id, job.name, status, cancellable, cancelling, lines, logText, errors, cancelError,
-    state.selectedFromRecap,
+    state.selectedFrom,
   ])) return;
 
   const detail = byId("job-detail");
@@ -2044,12 +2481,13 @@ function jobUrl(jobId, server, suffix = "") {
 }
 
 async function selectJob(jobId, {
-  autoRefresh = true, server = null, reveal = false, fromRecap = false,
+  autoRefresh = true, server = null, reveal = false, from = null,
 } = {}) {
+  if (state.view !== "queue") setView("queue");
   state.selectedJobId = jobId;
   state.selectedJobServer = server;
   state.selectedJobAutoRefresh = autoRefresh;
-  state.selectedFromRecap = fromRecap;
+  state.selectedFrom = from;
   document.querySelectorAll(".queue-row").forEach((row) => {
     row.classList.toggle("is-selected", row.dataset.jobId === jobId);
   });
@@ -2129,7 +2567,7 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
     poll.error = null;
     poll.unconfigured = key === "health" && payload.reason === "no_servers_registered";
     poll.degraded = (key === "health" && payload.status !== "ok")
-      || payload.servers?.some((server) => server.online === false
+      || payload.servers?.some((server) => (server.online === false && !server.loading)
         || ["offline", "degraded"].includes(server.status));
     if (errorId) byId(errorId).replaceChildren();
     const lastRefresh = byId("last-refresh");
@@ -2151,7 +2589,9 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
 }
 
 async function refresh({ manual = false, forceDetails = false } = {}) {
-  if (manual || forceDetails || state.selectedJobAutoRefresh) refreshSelectedJob();
+  if (state.view === "queue" && (manual || forceDetails || state.selectedJobAutoRefresh)) {
+    refreshSelectedJob();
+  }
   if (manual && state.view === "recap") loadRecap({ force: true });
   if (manual && state.view !== "recap" && state.queueMode === "history") {
     loadHistory({
@@ -2173,7 +2613,15 @@ async function refresh({ manual = false, forceDetails = false } = {}) {
     ),
     refreshStream("health", "/healthz", () => {}, null, "健康检查"),
     refreshStream("eta", "/api/v1/process-etas", renderProcessEtas, null, "日志估时"),
+    state.view === "overview" && refreshRunning(),
   ]);
+}
+
+// Each host behind this read costs an SSH call, so only the open overview asks for it.
+function refreshRunning() {
+  return refreshStream(
+    "running", "/api/v1/running", renderRunning, "running-refresh-error", "运行作业",
+  );
 }
 
 function setView(viewName) {
@@ -2192,6 +2640,8 @@ function setView(viewName) {
   });
   if (viewName === "recap") loadRecap();
   if (previous === viewName) return;
+  if (viewName === "overview") refreshRunning();
+  else if (state.polls.running) Object.assign(state.polls.running, { error: null, degraded: false });
   // Coming back to history reads the current page again; its earlier pages may have moved.
   if (viewName === "queue" && state.queueMode === "history") {
     loadHistory({
@@ -2219,6 +2669,7 @@ byId("recap-issues").addEventListener("change", renderRecapJobs);
 byId("history-project").addEventListener("change", changeHistoryProject);
 byId("history-previous").addEventListener("click", showPreviousHistoryPage);
 byId("history-next").addEventListener("click", showNextHistoryPage);
+byId("running-toggle").addEventListener("click", toggleRunning);
 byId("refresh-button").addEventListener("click", () => refresh({ manual: true }));
 
 const pollInterval = Number(document.body.dataset.pollInterval) || 5000;

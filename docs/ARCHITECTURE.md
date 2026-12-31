@@ -76,8 +76,14 @@ removes it.
   a read-only request that also checks declared result paths. No separate
   job or log RPC is needed. The dashboard projects only display fields. Each
   host refreshes independently and keeps its last known rows during outages.
-  The Web host records the receipt time, while each progress and compute
-  observation retains its own timestamp.
+  A manual queue refresh starts a new read even when an earlier one is still
+  pending. After a minute without a fresh roster the overview shows a loading
+  state until that host replies. Worker errors are distinct from SSH failures.
+  The Web host records the receipt time. If a ready Worker's heartbeat differs
+  by more than 20 seconds, the overview uses it to approximate the remote clock
+  for report age. Counter intervals always use the emitter's clock.
+  The overview, queue and matched GPU processes use the phase estimate when
+  available and fall back to an explicitly labeled submitted duration.
 - The Web process keeps the latest ten minutes of compute counters in memory.
   It can fill a cold window from a verified launch's existing ETA log sample.
   The Worker supplies the latest interval and its hardware peak. Recent

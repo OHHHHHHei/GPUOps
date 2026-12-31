@@ -13,7 +13,7 @@ from test_web_history import LocalRpcSsh
 
 from gpuops.control import RemoteTarget
 from gpuops.models import JobStatus, JobSummary
-from gpuops.transport import SshWorkerTransport
+from gpuops.transport import RemoteWorkerError, SshWorkerTransport
 from gpuops.web.app import create_app
 from gpuops.web.control_provider import ControlDashboardProvider
 from gpuops.web.log_eta import LogEtaCollector
@@ -140,6 +140,9 @@ def test_live_overview_matches_job_and_does_not_poll_each_job(tmp_path):
         )
         end = NOW + timedelta(seconds=details["progress"]["eta_seconds"])
         assert job["eta"]["end_at"] == end.isoformat() and job["eta"]["scope"] == "phase"
+        assert job["eta"]["basis"] == job["progress"]["phase"]
+        assert "source" not in job["eta"]
+        assert client.get("/api/v1/queue").json()["items"][0]["eta"]["end_at"] == end.isoformat()
         clock[0] = 10
         assert client.get("/api/v1/running").json()["servers"][0]["jobs"][0]["eta"] == job["eta"]
         assert [p["method"] for _, p in ssh.calls] == ["list", "watch"]
@@ -167,6 +170,7 @@ class Fleet:
         self.offline = set()
         self.stall = {}
         self.watch_error = False
+        self.worker = {"ready": True}
         self.metrics = {
             "progress": {
                 "phase": "train",
@@ -200,7 +204,7 @@ class Fleet:
             raise TimeoutError("private error")
         jobs = {r.run_id: r for r in self.jobs[target.server_id] if r.run_id in run_ids}
         return {
-            "worker": {"ready": True},
+            "worker": self.worker,
             "jobs": jobs,
             "observations": {
                 k: {
@@ -271,7 +275,8 @@ def test_offline_recovery_sampling_error_and_stale_reports():
         f.seconds = 601
         job = (await f.a())["jobs"][0]
         assert job["compute"]["stale"] and job["progress"]["stale"]
-        assert "eta_seconds" not in job["progress"] and not job["eta"]["end_at"]
+        assert "eta_seconds" not in job["progress"]
+        assert job["eta"]["source_kind"] == "submitted"
         assert "recent" not in job
         f.seconds = 631
         f.jobs["gpu01"].clear()
@@ -417,7 +422,10 @@ def test_coverage_and_errors_distinguish_no_work_from_missing_evidence():
         f.seconds = 90
         job = (await f.a())["jobs"][0]
         assert job["progress"]["current"] == 1
-        assert not job["eta"]["end_at"]
+        queued = (await f.provider.get_queue())["items"][0]
+        assert job["eta"]["source_kind"] == "submitted"
+        assert job["eta"]["end_at"] == queued["eta"]["end_at"]
+        assert job["eta"]["basis"] == queued["eta"]["basis"]
 
     asyncio.run(scenario())
 
@@ -439,3 +447,126 @@ def test_decline_threshold_is_inclusive(after, drop):
     for t in range(0, 601, 30):
         window.add(point(t, 710 + min(300, t) * 71 + max(0, t - 300) * after))
     assert window.view(NOW + timedelta(seconds=600), None).get("drop_percent") == drop
+
+
+def test_manual_refresh_bypasses_inflight_roster():
+    async def scenario():
+        f = Fleet()
+        started, finish = asyncio.Event(), asyncio.Event()
+        original = f.list_summaries
+
+        async def read(target, *, statuses):
+            jobs = await original(target, statuses=statuses)
+            if target == A and not started.is_set():
+                started.set()
+                await finish.wait()
+            return jobs
+
+        f.list_summaries = read
+        old = asyncio.create_task(f.provider.get_queue())
+        await started.wait()
+        f.jobs["gpu01"].append(managed_running_job().model_copy(update={"run_id": "new"}))
+        fresh = asyncio.create_task(f.provider.get_queue(fresh=True))
+        await asyncio.sleep(0)
+        finish.set()
+        assert len((await old)["items"]) == 1
+        assert len((await fresh)["items"]) == 2
+        assert len((await f.provider.get_queue())["items"]) == 2
+        assert f.calls.count(("list", "gpu01")) == 2
+
+    asyncio.run(scenario())
+
+
+def test_return_from_long_pause_does_not_show_cached_roster_as_current():
+    async def scenario():
+        f = Fleet()
+        await f.a()
+        f.seconds = 3600
+        f.jobs["gpu02"] = f.jobs["gpu01"]
+        f.jobs["gpu01"] = []
+        f.stall["gpu02"] = asyncio.Event()
+        a, b = (await f.provider.get_running())["servers"]
+        assert a["online"] and not a["jobs"]
+        assert b["loading"] and not b["online"] and not b["jobs"]
+        f.stall["gpu02"].set()
+        a, b = (await f.provider.get_running())["servers"]
+        assert b["online"] and not b["loading"] and b["jobs"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "code,kind", [("version_mismatch", "worker"), ("transport_error", "connection")]
+)
+def test_roster_error_is_classified_without_disclosing_details(code, kind):
+    async def scenario():
+        f = Fleet()
+        await f.a()
+
+        async def error(*args, **kwargs):
+            raise RemoteWorkerError(code, "private worker path")
+
+        f.list_summaries = error
+        f.seconds = 31
+        a, b = (await f.provider.get_running())["servers"]
+        for server in (a, b):
+            assert not server["online"] and server["error_kind"] == kind
+            assert ("Worker" in server["error"]) == (kind == "worker")
+            assert "private" not in json.dumps(server)
+        assert a["jobs"][0]["compute"]["stale"] and not b["jobs"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("offset", [-700, 700])
+def test_remote_report_age_uses_the_ready_worker_clock(offset):
+    async def scenario():
+        f = Fleet()
+        delta = timedelta(seconds=offset)
+        for t in range(0, 121, 30):
+            f.seconds = t
+            when = (f.now() + delta).isoformat()
+            f.worker["heartbeat_at"] = when
+            f.metrics["progress"]["observed_at"] = when
+            f.metrics["compute"] = point(t, 500 + t * 42, observed_at=when)
+            job = (await f.a())["jobs"][0]
+            assert not job["progress"].get("stale")
+            assert job["eta"]["end_at"] == (f.now() + timedelta(seconds=180)).isoformat()
+        assert job["recent"]["tflops_per_second"] == 42
+        for gap in (100, 610):
+            f.seconds = t + gap
+            f.worker["heartbeat_at"] = (f.now() + delta).isoformat()
+            job = (await f.a())["jobs"][0]
+            assert "recent" not in job
+            assert bool(job["compute"].get("stale")) == (gap > 600)
+        assert job["compute"]["age_seconds"] == 610
+
+    asyncio.run(scenario())
+
+
+def test_cancel_preserves_other_job_window_during_inflight_read():
+    async def scenario():
+        f = Fleet()
+        original = f.jobs["gpu01"][0]
+        second = original.model_copy(update={"run_id": "second"})
+        f.jobs["gpu01"].append(second)
+
+        async def cancel(target, job_id):
+            f.jobs[target.server_id] = [second]
+            return original.model_copy(update={"status": JobStatus.CANCELLED})
+
+        f.cancel = cancel
+        for t in range(0, 121, 30):
+            f.seconds = t
+            f.metrics["compute"] = point(t, 500 + t * 42)
+            await f.a()
+        f.seconds = 135
+        f.stall["gpu01"] = asyncio.Event()
+        await f.a()
+        await f.provider.cancel_job(original.run_id, server="gpu01")
+        f.stall["gpu01"].set()
+        (remaining,) = (await f.a())["jobs"]
+        assert remaining["run_id"] == "second"
+        assert remaining["recent"]["tflops_per_second"] == 42
+
+    asyncio.run(scenario())

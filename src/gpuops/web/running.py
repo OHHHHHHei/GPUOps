@@ -48,28 +48,42 @@ def _report(data: JsonObject, fields: tuple[str, ...], now: datetime) -> JsonObj
         age = now - datetime.fromisoformat(row["observed_at"])
         if age.total_seconds() > STALE_SECONDS:
             row["stale"] = True
+            row["age_seconds"] = int(age.total_seconds())
     return row
+
+
+def _clock_offset(worker: JsonObject, received: datetime) -> timedelta:
+    # A ready heartbeat is on the emitter's clock, usually a few seconds
+    # behind the reply. Ignore normal tick and transport delays.
+    heartbeat = worker.get("heartbeat_at")
+    if worker.get("ready") and heartbeat:
+        delta = datetime.fromisoformat(heartbeat) - received
+        if abs(delta.total_seconds()) > 20:
+            return delta
+    return timedelta(0)
 
 
 @dataclass
 class _Job:
     summary: JobSummary
     sampled: datetime | None = None
+    clock_offset: timedelta = timedelta(0)
     status: str = "pending"
     health: str | None = None
     progress: JsonObject = field(default_factory=dict)
     compute: JsonObject = field(default_factory=dict)
     series: RecentCompute = field(default_factory=RecentCompute)
 
-    def update(self, observation: JsonObject, now: datetime) -> None:
+    def update(self, observation: JsonObject, now: datetime, offset: timedelta) -> None:
         # The watch reply also contains commands, environment, result paths and logs
         # of health changes. Keep only the measurements used by this view.
         metrics = observation.get("metrics", {})
         self.sampled = now
+        self.clock_offset = offset
         self.health = observation.get("health", {}).get("status")
-        self.progress = _report(metrics.get("progress", {}), _PROGRESS_FIELDS, now)
+        self.progress = _report(metrics.get("progress", {}), _PROGRESS_FIELDS, now + offset)
         compute = metrics.get("compute", {})
-        self.compute = _report(compute, _COMPUTE_FIELDS, now)
+        self.compute = _report(compute, _COMPUTE_FIELDS, now + offset)
         self.status = metrics.get("report_status", "ok" if self.compute else "none")
         self.series.add(compute)
 
@@ -82,25 +96,29 @@ class _Job:
             or (now - self.sampled).total_seconds() > JOB_LOG_MAX_AGE_SECONDS
         ):
             return None
-        progress = _report(self.progress, _PROGRESS_FIELDS, now)
+        progress = _report(self.progress, _PROGRESS_FIELDS, now + self.clock_offset)
+        evidence = {
+            "format": "gpuops_progress",
+            "progress": {k: progress[k] for k in ("current", "total", "phase")},
+            "observed_at": progress["observed_at"],
+        }
         if progress.get("stale"):
-            return unknown("阶段进度超过 10 分钟未更新")
+            return {**evidence, **unknown("阶段进度超过 10 分钟未更新")}
         seconds = progress.get("eta_seconds")
         if seconds is None:
-            return unknown("当前阶段暂无可靠估计")
+            return {**evidence, **unknown("当前阶段暂无可靠估计")}
         end = self.sampled + timedelta(seconds=seconds)
         if end <= now:
-            return unknown("已超过本阶段预计完成时间")
+            return {**evidence, **unknown("已超过本阶段预计完成时间")}
         return {
+            **evidence,
             "end_at": end.isoformat(),
             "label": "阶段估计",
             "scope": "phase",
-            "format": "gpuops_progress",
             "source_kind": "logs",
             "confidence": "low",
             "basis": progress["phase"],
-            "progress": {k: progress[k] for k in ("current", "total", "phase")},
-            "observed_at": progress["observed_at"],
+            "reason": "仅估计当前阶段的剩余时间",
         }
 
     def row(
@@ -122,12 +140,13 @@ class _Job:
         row["report_status"] = self.status
         if self.health:
             row["health"] = {"status": self.health}
+        remote_now = now + self.clock_offset
         if self.progress:
-            row["progress"] = _report(self.progress, _PROGRESS_FIELDS, now)
+            row["progress"] = _report(self.progress, _PROGRESS_FIELDS, remote_now)
             if row["progress"].get("stale"):
                 row["progress"].pop("eta_seconds", None)
         if self.compute:
-            row["compute"] = _report(self.compute, _COMPUTE_FIELDS, now)
+            row["compute"] = _report(self.compute, _COMPUTE_FIELDS, remote_now)
         if not online or self.status == "error":
             row["eta"] = unknown("暂时无法更新")
             for key in ("progress", "compute"):
@@ -136,13 +155,23 @@ class _Job:
                     row[key].pop("eta_seconds", None)
             return row
         if "tflops_per_second" in self.compute:
-            recent = self.series.view(now, self.compute.get("peak_tflops"))
+            recent = self.series.view(remote_now, self.compute.get("peak_tflops"))
             if recent:
                 row["recent"] = recent
-        eta = self.phase_eta(now) or estimate(job, target, now)
+        eta = estimate(job, target, now)
         row["eta"] = {
             k: eta[k]
-            for k in ("end_at", "label", "scope", "confidence", "source_kind", "format")
+            for k in (
+                "end_at",
+                "label",
+                "scope",
+                "confidence",
+                "source_kind",
+                "format",
+                "basis",
+                "reason",
+                "observed_at",
+            )
             if k in eta
         }
         return row
@@ -156,6 +185,8 @@ class RunningServer:
     jobs: dict[str, _Job] = field(default_factory=dict)
     roster: tuple[JobSummary, ...] | None = None
     online: bool | None = None
+    last_roster: float = 0
+    error_kind: str | None = None
     sampled_at: datetime | None = None
     next_sample: float = 0
     task: asyncio.Task[None] | None = None
@@ -192,12 +223,15 @@ class RunningServer:
         sample = WatchRound(include_metrics=True)
         await sample.collect(transport, {self.target: ids})
         now = clock()
+        offset = _clock_offset(sample.workers.get(self.target, {}), now)
         if self.target not in sample.worker_errors:
             self.sampled_at = now
         for run_id in ids:
             key = self.target, run_id
             record = sample.jobs_observed.get(key)
-            row = current[run_id]
+            row = current.get(run_id)
+            if row is None:  # Removed while this read was in flight.
+                continue
             if not isinstance(record, JobRecord) or self.target in sample.worker_errors:
                 row.status = "error"
                 continue
@@ -210,7 +244,7 @@ class RunningServer:
             ):
                 current[run_id] = _Job(JobSummary.from_record(record))
             else:
-                row.update(sample.observations.get(key, {}), now)
+                row.update(sample.observations.get(key, {}), now, offset)
 
     def view(self, now: datetime, estimate: Estimate, logs: LogEtaCollector | None) -> JsonObject:
         if logs and self.online:
@@ -220,13 +254,21 @@ class RunningServer:
                     content = logs.managed_content(self.target, job.summary.run_id)
                     if content:
                         job.series.seed(content, start)
+        error = None
+        if self.online is False:
+            error = (
+                "Worker 状态异常，作业未知" if self.error_kind == "worker" else "服务器暂时无法连接"
+            )
         return {
             "id": self.target.server_id,
             "online": self.online is True,
             "loading": self.online is None,
             "sampled_at": self.sampled_at.isoformat() if self.sampled_at else None,
-            "error": "服务器暂时无法连接" if self.online is False else None,
+            "error": error,
+            "error_kind": self.error_kind,
             "jobs": [
                 job.row(now, self.target, estimate, bool(self.online)) for job in self.jobs.values()
-            ],
+            ]
+            if self.online is not None
+            else [],
         }

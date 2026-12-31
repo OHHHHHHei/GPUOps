@@ -72,6 +72,7 @@ class _HostJobs:
     jobs: tuple[JobSummary, ...]
     received: float
     error: str | None = None
+    error_kind: str | None = None
 
     @property
     def online(self) -> bool:
@@ -137,7 +138,7 @@ class ControlDashboardProvider:
             for process in server["processes"]:
                 job = panel.jobs.get(ids.get((process["pid"], process["start_time_ticks"]), ""))
                 if job and (eta := job.phase_eta(now)):
-                    process["eta"] = eta
+                    process["eta"] = job_estimate(job.summary, now, eta)
         return data
 
     async def health(self) -> JsonObject:
@@ -285,6 +286,15 @@ class ControlDashboardProvider:
     def _estimate(self, record: JobSummary, target: RemoteTarget, now: datetime) -> JsonObject:
         if record.status != JobStatus.RUNNING or not record.started_at:
             return job_estimate(record, now)
+        panel = self._running.get(target)
+        if panel and panel.online:
+            job = panel.jobs.get(record.run_id)
+            if (
+                job
+                and job.summary.started_at == record.started_at
+                and (phase := job.phase_eta(now))
+            ):
+                return job_estimate(record, now, phase)
         cached = self._log_samples.get((target.server_id, record.run_id))
         detail_time = record.started_at.timestamp()
         if (
@@ -350,7 +360,10 @@ class ControlDashboardProvider:
         if cancelled.run_id != job_id:
             raise ProviderConflict("remote cancellation returned a different run id")
         self._rosters.clear()
-        self._running.pop(target, None)
+        panel = self._running.get(target)
+        if panel:
+            panel.jobs.pop(job_id, None)
+            panel.roster = None
         return {
             "id": cancelled.run_id,
             "server": target.server_id,
@@ -367,13 +380,13 @@ class ControlDashboardProvider:
         for target in self.targets:
             task = self._rosters.get(target)
             if (
-                task is None
+                fresh
+                or task is None
                 or task.cancelled()
                 or (
                     task.done()
                     and (
-                        fresh
-                        or not task.result().online
+                        not task.result().online
                         or self.monotonic() - task.result().received >= self.queue_cache_seconds
                     )
                 )
@@ -388,7 +401,9 @@ class ControlDashboardProvider:
             jobs = await self.transport.list_summaries(target, statuses=ACTIVE_JOB_STATUSES)
             return _HostJobs(target, tuple(jobs), self.monotonic())
         except Exception as error:
-            return _HostJobs(target, (), self.monotonic(), _error_text(error))
+            worker = isinstance(error, RemoteWorkerError) and error.code != "transport_error"
+            kind = "worker" if worker else "connection"
+            return _HostJobs(target, (), self.monotonic(), _error_text(error), kind)
 
     async def get_running(self) -> JsonObject:
         rosters = self._roster_tasks(fresh=False)
@@ -397,6 +412,8 @@ class ControlDashboardProvider:
         for target, roster in rosters.items():
             panel = self._running.get(target) or RunningServer(target)
             panels[target] = panel
+            if panel.online and self.monotonic() - panel.last_roster > JOB_LOG_MAX_AGE_SECONDS:
+                panel.online = None
             if panel.task is None or panel.task.done():
                 panel.task = asyncio.create_task(self._sample_running(panel, roster))
             tasks.append(panel.task)
@@ -416,9 +433,14 @@ class ControlDashboardProvider:
 
     async def _sample_running(self, panel: RunningServer, roster: asyncio.Task[_HostJobs]) -> None:
         host = await asyncio.shield(roster)
+        if self._rosters.get(panel.target) is not roster:
+            # A manual refresh or cancellation superseded this read.
+            return
+        panel.error_kind = host.error_kind
         if not host.online:
             panel.online = False
             return
+        panel.last_roster = host.received
         await panel.update(host.jobs, self.transport, self.clock, self.monotonic)
 
     async def _locate(self, job_id: str) -> tuple[RemoteTarget, JobRecord] | None:

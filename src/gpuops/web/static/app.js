@@ -803,8 +803,8 @@ function formatMfu(value) {
   return Number.isFinite(value) ? `MFU ${value.toFixed(value < 100 ? 1 : 0)}%` : "暂无 MFU";
 }
 
-function formatAge(value, now) {
-  const seconds = (now - Date.parse(value)) / 1000;
+function formatAge(report, now) {
+  const seconds = report.age_seconds ?? (now - Date.parse(report.observed_at)) / 1000;
   return Number.isFinite(seconds) ? `${formatDuration(seconds)}前上报` : "上报已过期";
 }
 
@@ -826,7 +826,7 @@ function runningProgress(job, now) {
     percent: total ? `${Math.floor((current / total) * 100)}%` : "",
     ratio: total ? current / total : null,
     count: `${current} / ${total ?? "总量未知"}`,
-    note: report.stale ? formatAge(report.observed_at, now) : done ? "阶段已完成" : "",
+    note: report.stale ? formatAge(report, now) : done ? "阶段已完成" : "",
     stale: Boolean(report.stale),
   };
 }
@@ -844,7 +844,8 @@ function runningEta(job, now, outdated) {
   return {
     text: remaining < 60 ? "不到 1 分" : formatDuration(remaining),
     note: `${submitted ? "提交时估计" : eta.scope === "phase" ? "阶段" : "约"} ${at}`,
-    title: processEtaDetails(job),
+    title: eta.basis || eta.reason || eta.observed_at ? processEtaDetails(job)
+      : submitted ? "提交时填写的预计时长" : eta.scope === "phase" ? "仅估计当前阶段的剩余时间" : "日志估计",
   };
 }
 
@@ -874,7 +875,7 @@ function runningCompute(job, now) {
   const average = cell(compute);
   if (compute.stale) {
     return {
-      average: { ...average, note: formatAge(compute.observed_at, now), stale: true },
+      average: { ...average, note: formatAge(compute, now), stale: true },
       recent: { text: "-", note: "上报已过期" },
     };
   }
@@ -909,7 +910,8 @@ function runningRow(job, server, now) {
     : server.sampled_at;
   const cutoff = seen ? `数据截至 ${formatMinute(formatClock(seen))}` : "暂无数据";
   let tag = null;
-  if (lost) tag = { tone: "error", text: `离线 · ${cutoff}` };
+  const unavailable = server.error_kind === "worker" ? "作业读取失败" : "离线";
+  if (lost) tag = { tone: "error", text: `${unavailable} · ${cutoff}` };
   else if (failed) tag = { tone: "warning", text: `采样失败 · ${cutoff}` };
   else if (late) tag = { tone: "warning", text: cutoff };
   else if (alert) tag = { tone: "warning", text: HEALTH_LABELS[alert] };
@@ -953,6 +955,7 @@ function runningModel(payload) {
     .flatMap((server) => server.jobs.flatMap((job) => job.gpus
       .map((index) => `${server.id}:${job.gpu_uuids?.[index] || index}`))));
   const known = rows.filter((row) => !row.lost);
+  const unavailable = payload.servers.filter((server) => !server.online && !server.loading && !server.jobs.length);
   return {
     rows,
     jobs: known.length,
@@ -960,9 +963,8 @@ function runningModel(payload) {
     reported: known.filter((row) => row.reported).length,
     unknown: rows.length - known.length,
     loading: payload.servers.filter((server) => server.loading).map((server) => server.id),
-    offline: payload.servers
-      .filter((server) => !server.online && !server.loading && !server.jobs.length)
-      .map((server) => server.id),
+    offline: unavailable.filter((server) => server.error_kind !== "worker").map((server) => server.id),
+    workerErrors: unavailable.filter((server) => server.error_kind === "worker").map((server) => server.id),
     alerts: rows.filter((row) => row.rank < 2).length,
   };
 }
@@ -1030,7 +1032,6 @@ function rateCell(label, className, value) {
 
 function openRunningJob(row) {
   if (state.queueMode !== "active") setQueueMode("active");
-  setView("queue");
   return selectJob(row.id, { server: row.server, reveal: true, from: "overview" });
 }
 
@@ -1115,6 +1116,7 @@ function renderRunning(payload) {
   if (model.unknown) counts.push(`另有 ${model.unknown} 个状态未知`);
   if (model.loading.length && !reading) counts.push(`${model.loading.join("、")} 读取中`);
   if (model.offline.length) counts.push(`${model.offline.join("、")} 离线，作业未知`);
+  if (model.workerErrors.length) counts.push(`${model.workerErrors.join("、")} 作业读取失败`);
   byId("running-counts").textContent = counts.join(" · ");
   const alerts = byId("running-alerts");
   alerts.textContent = model.alerts ? `${model.alerts} 个需要留意` : "";
@@ -1127,7 +1129,8 @@ function renderRunning(payload) {
   if (!state.runningOpen) return;
   if (!model.rows.length) {
     body.replaceChildren(element("p", "running-none",
-      model.loading.length ? "读取中…" : model.offline.length ? "在线机器上没有正在运行的作业"
+      model.loading.length ? "读取中…" : model.workerErrors.length ? "作业列表读取不完整"
+        : model.offline.length ? "在线机器上没有正在运行的作业"
         : "没有正在运行的作业"));
     return;
   }
@@ -1594,7 +1597,6 @@ function recapJob(job) {
 }
 
 function openRecapJob(job) {
-  setView("queue");
   selectJob(job.run_id, {
     autoRefresh: !job.finished_at && job.status !== "failed",
     server: job.server_id,
@@ -2481,6 +2483,7 @@ function jobUrl(jobId, server, suffix = "") {
 async function selectJob(jobId, {
   autoRefresh = true, server = null, reveal = false, from = null,
 } = {}) {
+  if (state.view !== "queue") setView("queue");
   state.selectedJobId = jobId;
   state.selectedJobServer = server;
   state.selectedJobAutoRefresh = autoRefresh;
@@ -2564,7 +2567,7 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
     poll.error = null;
     poll.unconfigured = key === "health" && payload.reason === "no_servers_registered";
     poll.degraded = (key === "health" && payload.status !== "ok")
-      || payload.servers?.some((server) => server.online === false
+      || payload.servers?.some((server) => (server.online === false && !server.loading)
         || ["offline", "degraded"].includes(server.status));
     if (errorId) byId(errorId).replaceChildren();
     const lastRefresh = byId("last-refresh");
@@ -2586,7 +2589,9 @@ async function refreshStream(key, url, render, errorId, label, { force = false }
 }
 
 async function refresh({ manual = false, forceDetails = false } = {}) {
-  if (manual || forceDetails || state.selectedJobAutoRefresh) refreshSelectedJob();
+  if (state.view === "queue" && (manual || forceDetails || state.selectedJobAutoRefresh)) {
+    refreshSelectedJob();
+  }
   if (manual && state.view === "recap") loadRecap({ force: true });
   if (manual && state.view !== "recap" && state.queueMode === "history") {
     loadHistory({

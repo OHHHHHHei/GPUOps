@@ -1925,6 +1925,13 @@ test("loading, offline and empty hosts are told apart", async () => {
     runningHost("gpu03", [], { online: false, loading: true, sampled_at: null }),
   );
   assert.equal(counts(), "0 个作业 · gpu03 读取中 · gpu02 离线，作业未知");
+  const workerError = { online: false, error_kind: "worker", error: "Worker 状态异常，作业未知" };
+  await show(runningHost("gpu01", [], workerError));
+  assert.match(counts(), /gpu01 作业读取失败/);
+  assert.doesNotMatch(body(), /没有正在运行|离线/);
+  await show(runningHost("gpu01", [runningJob("lost")], workerError));
+  assert.match(body(), /作业读取失败 · 数据截至/);
+  assert.doesNotMatch(body(), /离线/);
   await show(runningHost("gpu01", []), runningHost("gpu02", [], { online: false }));
   assert.match(body(), /在线机器上没有正在运行的作业/);
   await show(runningHost("gpu01", []));
@@ -1980,11 +1987,18 @@ test("a running row shows progress, remaining time and both rates", async () => 
   const shown = texts(row("run-a"));
   assert.match(shown, /training.*30 \/ 100.*30%/);
   assert.match(shown, /2小时 10分.*阶段 /);
+  assert.match(row("run-a").querySelector(".running-eta").title, /当前阶段/);
   assert.match(shown, /38\.0.*MFU 53\.5%.*40\.0.*MFU 56\.3%/);
   assert.ok(row("run-a").querySelector(".rate").children[1].attributes.viewBox);
   const drawn = rows()[0];
   await show(runningHost("gpu01", [runningJob("run-a")]));
   assert.equal(rows()[0], drawn);
+  await show(runningHost("gpu01", [runningJob("run-a", {
+    eta: { end_at: before(-3600), source_kind: "submitted", basis: "实际启动时间 + 提交时填写的预计时长" },
+    progress: { phase: "train", current: 5, total: 8, observed_at: before(2000), stale: true, age_seconds: 720 },
+  })]));
+  assert.match(texts(row("run-a")), /12分前上报.*提交时估计/);
+  assert.match(row("run-a").querySelector(".running-eta").title, /实际启动时间/);
 });
 
 test("running rows explain missing, old, short and implausible measurements", async () => {
@@ -2048,4 +2062,10 @@ test("a running job opens its details and the way back returns to the overview",
   back.onclick();
   assert.equal(app.run("state.view"), "overview");
   assert.ok(row("run-a").querySelector(".running-name").focusOptions);
+  const reads = () => app.requests.filter((url) => url.startsWith("/api/v1/jobs/")).length;
+  await app.poll();
+  assert.equal(reads(), 1, "returning to the overview must stop fetching hidden logs");
+  app.run('setView("queue")');
+  await app.poll();
+  assert.equal(reads(), 2, "a visible, active detail panel can resume refreshing");
 });

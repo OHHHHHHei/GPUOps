@@ -10,7 +10,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -197,6 +197,7 @@ class WorkerRuntime:
         sampler_factory: Callable[[], RuntimeSampler] | None = None,
         notifier_factory: Callable[[], RuntimeNotifier] | None = None,
         on_terminal: Callable[[str], None] | None = None,
+        report_backfill: Iterator[None] | None = None,
     ):
         if not server_id.strip() or not worker_id.strip():
             raise ValueError("server_id and worker_id cannot be empty")
@@ -215,6 +216,7 @@ class WorkerRuntime:
         self.sampler_factory = sampler_factory
         self.notifier_factory = notifier_factory
         self.on_terminal = on_terminal
+        self.report_backfill = report_backfill
 
     def _report(self, run_id: str) -> None:
         assert self.on_terminal is not None
@@ -222,6 +224,18 @@ class WorkerRuntime:
             self.on_terminal(run_id)
         except Exception:
             logger.warning("Could not save reports for %s", run_id, exc_info=True)
+
+    def _backfill(self) -> None:
+        assert self.report_backfill is not None
+        if self.stop_event.is_set():
+            return
+        try:
+            next(self.report_backfill)
+        except StopIteration:
+            self.report_backfill = None
+        except Exception:
+            self.report_backfill = None
+            logger.warning("Could not scan previous run reports", exc_info=True)
 
     def stop(self) -> None:
         """Request loop shutdown without signalling or inspecting any experiment."""
@@ -260,6 +274,7 @@ class WorkerRuntime:
             write_heartbeat(self.paths.heartbeat_path, heartbeat)
             sampler: RuntimeSampler | None = None
             notifier: RuntimeNotifier | None = None
+            backfill = None
             previous_handlers: dict[int, Any] = {}
             try:
                 if self.sampler_factory is not None:
@@ -300,6 +315,12 @@ class WorkerRuntime:
                                     reports.submit(self._report, run_id)
                                 except RuntimeError:
                                     logger.warning("Could not schedule run summary", exc_info=True)
+                    # New exits go first. Never queue the whole history behind them.
+                    if (backfill is None or backfill.done()) and self.report_backfill is not None:
+                        try:
+                            backfill = reports.submit(self._backfill)
+                        except RuntimeError:
+                            logger.warning("Could not schedule report backfill", exc_info=True)
                     tick_finished_at = self.clock()
                     heartbeat = heartbeat.model_copy(
                         update={

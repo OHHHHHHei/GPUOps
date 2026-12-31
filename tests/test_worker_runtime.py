@@ -562,3 +562,45 @@ def test_terminal_reports_run_off_the_tick_and_failure_does_not_block_next_job(t
     assert all(thread != main_thread for _, thread in calls)
     assert "Could not save reports" in caplog.text
     assert json.loads(runtime.paths.heartbeat_path.read_text())["tick_failures"] == 0
+
+
+def test_worker_gives_new_exits_priority_and_leaves_history_for_restart(tmp_path):
+    from threading import Event, get_ident
+
+    started, release = Event(), Event()
+    calls = []
+    ticks = []
+    main_thread = get_ident()
+
+    def history():
+        calls.append(("older", get_ident()))
+        started.set()
+        if not release.wait(3):
+            calls.append(("blocked", get_ident()))
+        yield
+        calls.append(("oldest", get_ident()))
+
+    def tick():
+        ticks.append(str(len(ticks)))
+        return WorkerTickResult(completed=[ticks[-1]])
+
+    def sleep(_):
+        if len(ticks) == 1:
+            assert started.wait(3)
+        else:
+            runtime.stop()
+            release.set()
+
+    runtime = WorkerRuntime(
+        server_id="gpu01",
+        worker_id="test",
+        paths=RuntimePaths.from_state_directory(tmp_path),
+        tick=tick,
+        sleeper=sleep,
+        identity_reader=lambda pid: ProcessIdentity(pid, 1, "boot"),
+        on_terminal=lambda run_id: calls.append((run_id, get_ident())),
+        report_backfill=history(),
+    )
+    assert runtime.run_foreground(install_signal_handlers=False) == 2
+    assert [name for name, _ in calls] == ["0", "older", "1"]
+    assert {thread for _, thread in calls} == {calls[0][1]} and calls[0][1] != main_thread

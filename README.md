@@ -16,7 +16,7 @@ Windows control machines and non-NVIDIA accelerators are outside this release.
 
 Use Python 3.10+, OpenSSH (`ssh` and `scp`), Git and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) on your control
-machine. Version 0.7.8 is in development. Install this checkout with the Web
+machine. Version 0.7.9 is in development. Install this checkout with the Web
 console to use the features described here.
 
 ```bash
@@ -125,6 +125,7 @@ gpuops batch resume BATCH_ID --json  # only to recover incomplete submissions
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
 gpuops recap --since 30d --summary --json
+gpuops recap --since all --project NAME --summary --json
 ```
 
 For a comparison submitted in stages, create a named batch with
@@ -143,6 +144,11 @@ coverage before reporting training GPU hours. The project recap plots
 deduplicated time and links the three costliest failures. Jobs that emit
 [compute records](docs/COMPUTE.md) also show average TFLOP/s and, when
 the hardware peak is known, MFU in the job details.
+
+Choose **全部时间** for all retained project history. The recap adds model
+FLOPs reported by jobs ending in the period, including failed attempts.
+Read [coverage and limitations](docs/CLI_CONTRACT.md#reported-model-flops)
+before quoting a total. Older summaries are recovered in the background.
 
 On a rerun, change both the program's output destination and `result_path`.
 Changing the working directory leaves an absolute output path unchanged.

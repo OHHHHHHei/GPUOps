@@ -751,7 +751,7 @@ def test_submit_and_health_fail_closed_without_a_live_worker(tmp_path) -> None:
     assert rpc.queue.list() == [existing]
 
 
-@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7"])
+@pytest.mark.parametrize("release", ["0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", "0.7.8"])
 def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01")
     assert submit(rpc)["ok"]
@@ -759,7 +759,13 @@ def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release)
     old = rpc.handle({**request, "release": release})
     assert old["result"]["jobs"] == rpc.handle(request)["result"]["jobs"]
     advanced = envelope("watch", {"run_ids": ["run-001"], "metrics": True})
-    assert rpc.handle({**advanced, "release": release})["error"]["code"] == "version_mismatch"
+    metrics = rpc.handle({**advanced, "release": release})
+    if release == "0.7.8":
+        assert metrics["result"]["jobs"] == old["result"]["jobs"]
+    else:
+        assert metrics["error"]["code"] == "version_mismatch"
+    recap = envelope("recap", {"since": "2026-01-01T00:00:00+00:00"})
+    assert rpc.handle({**recap, "release": release})["error"]["code"] == "version_mismatch"
     assert rpc.handle({**request, "release": "0.7.2"})["error"]["code"] == "version_mismatch"
     cancel = envelope("cancel", {"run_id": "run-001"})
     assert rpc.handle({**cancel, "release": release})["error"]["code"] == "version_mismatch"
@@ -767,7 +773,7 @@ def test_previous_wait_can_read_unchanged_jobs_during_rollout(tmp_path, release)
 
 
 @pytest.mark.parametrize(
-    "client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", None]
+    "client_release", ["0.3.0", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", "0.7.8", None]
 )
 def test_rpc_rejects_mismatched_or_unversioned_client_before_dispatch(tmp_path, client_release):
     rpc = WorkerRpc(tmp_path, server_id="gpu01", readiness_probe=lambda: (True, "ready"))

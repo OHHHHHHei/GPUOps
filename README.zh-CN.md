@@ -10,7 +10,7 @@ GPUOps 负责运行已经准备好的实验命令。实验项目负责代码、�
 
 ## 安装
 
-控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.8 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
+控制端需要 Python 3.10+、OpenSSH（`ssh` 和 `scp`）、Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。当前 0.7.9 仍在开发中。要使用本文介绍的功能，请从源码安装，以下命令包含 Web 控制台。
 
 ```bash
 git clone https://github.com/OHHHHHHei/GPUOps.git
@@ -100,6 +100,7 @@ gpuops batch resume BATCH_ID --json  # 仅在中断或接收状态不明时使�
 gpuops wait --batch BATCH_ID --json
 gpuops recap --since 24h --json
 gpuops recap --since 30d --summary --json
+gpuops recap --since all --project NAME --summary --json
 ```
 
 分次提交同一组对照实验时，首次就用 `gpuops submit baseline.json --batch comparison-01 --json` 创建新批次。后续在同一控制端沿用这个批次名，可以跨服务器。每次 `submit` 都会增加新作业。提交中断时用 `batch resume`，它沿用原始清单和 ID，已接收的作业即使运行失败也不会重跑。
@@ -180,6 +181,8 @@ gpuops web
 **GPU 总览** 顶部按作业显示正在运行的实验。点卡号定位显卡，点作业名查看详情。双卡训练只占一行，同卡上的不同作业分别显示。阶段预计结束时间只覆盖当前阶段。外部进程和临时占卡仍在下方硬件表中。
 
 上报 [GPUOPS_COMPUTE](docs/COMPUTE.md) 后，可对照阶段平均和近期的 TFLOP/s、MFU，查看吞吐走势。近期按最近一段连续上报计算，最长 5 分钟，至少需要 2 分钟。较前一窗口下降 30% 以上时页面会提醒。多卡吞吐为合计，允许共享时 MFU 仍按整卡峰值计算。未上报、采样失败和离线分别显示。
+
+「项目回顾」顶部和项目行显示已上报的模型计算量。选「全部时间」可查全部保留记录。作业的计算量按结束时间计入一次，包含失败和重试。覆盖率按已结束作业的全程卡时计算。展开「数据与统计口径」可查分类、缺报和异常。旧作业的汇总会在后台从保留的日志补全，日志已清理或程序从未上报的部分无法恢复。
 
 在「项目回顾」选择时段和项目后，可以按作业、批次、用途或代码版本搜索，也可以只看需查看的作业。搜索包含尚未展开的批次，顶部统计仍覆盖所选项目和时段。完整回顾在 60 秒内可以复用。「历史」在同一次浏览中复用已看过的页面。点击「立即刷新」可重新查询。只想查卡时，可用 `gpuops recap --since 30d --summary --json` 跳过结果文件检查。
 

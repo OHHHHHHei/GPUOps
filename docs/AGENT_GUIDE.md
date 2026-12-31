@@ -193,6 +193,11 @@ label coverage. Read `totals.by_workload.training.card_hours` for the
 deduplicated time of tagged training jobs, including failures. For trends
 and the three costliest failures, use the Web recap or `--full`.
 
+For [reported model FLOPs](CLI_CONTRACT.md#reported-model-flops), use
+`gpuops recap --since all --project NAME --summary --json`. Quote
+`totals.compute.flops` with coverage and incomplete or excluded counts.
+A window assigns each run to its exit time. Running jobs appear separately.
+
 Before submitting training, check the code and callbacks the job will actually
 run. Reuse existing reports. When authorized to edit the training code, wire
 missing emitters into the loop or a public trainer callback by default.

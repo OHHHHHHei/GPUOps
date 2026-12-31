@@ -1,5 +1,18 @@
 # Release Validation
 
+## 0.7.9 project compute and history recovery
+
+- Compare full, paginated, summary and Web project totals for cross-window,
+  shared, multi-GPU, failed and cancelled runs. Include a missing host and
+  more than 32 phases. Check adjacent windows and all retained history.
+- Confirm report coverage weights whole runs. Exclude unlaunched and active
+  jobs. Distinguish absent reports, missing files, gaps and above-peak values.
+- Recover historical reports on the report thread with live exits first.
+  Check low space, retained rotations, missing logs, interruption and restart.
+  Verify an existing summary stays untouched and recap never opens console logs.
+- Check a 0.7.8 read-only watch during rollout. Compare Worker and supervisor
+  identities, launch times and GPU allocations before and after activation.
+
 ## Running experiments in the GPU overview
 
 - Compare a two-card job with its Worker explanation. Check phase ETA, stage

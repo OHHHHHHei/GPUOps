@@ -138,6 +138,15 @@ def test_time_window_shared_accounting_and_cross_host_identity(tmp_path):
     assert not value["partial"]
     assert value["totals"] == {
         "count": 4,
+        "compute": {
+            "flops": None,
+            "coverage_percent": 0.0,
+            "jobs": {"reported": 0, "incomplete": 0, "none": 0, "not_saved": 2, "implausible": 0},
+            "started_before_window": 0,
+            "running_excluded": 1,
+            "by_workload": {},
+            "by_status": {},
+        },
         "counts": {"queued": 1, "failed": 1, "running": 1, "succeeded": 1},
         "issues": 3,
         "job_gpu_hours": 27,
@@ -269,7 +278,8 @@ def test_cli_and_web_read_same_filtered_fleet(monkeypatch, tmp_path, capsys):
     compact = json.loads(capsys.readouterr().out)
     assert compact["ok"] and compact["totals"]["count"] == 1
     assert compact["projects"][0]["project"] == "alpha"
-    assert '"jobs"' not in json.dumps(compact) and '"notes"' not in json.dumps(compact)
+    assert all("jobs" not in p and "notes" not in p for p in [compact, *compact["projects"]])
+    assert compact["totals"]["compute"]["jobs"]["not_saved"] == 1
     assert not {"next_offset", "trend", "top_failures"} & compact.keys()
     for flag in (["--full"], ["--limit", "2"], ["--offset", "0"]):
         assert main(["recap", "--summary", "--json", *flag]) != 0

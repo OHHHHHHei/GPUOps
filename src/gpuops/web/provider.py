@@ -648,6 +648,14 @@ class DemoProvider:
                     "status": job.get("raw_state", job["state"]),
                     "finished_at": finished,
                     "created_at": job["submitted_at"],
+                    "started_at": None if queued else job["submitted_at"],
+                    **(
+                        {"workload": "training", "compute": {"status": "reported", "flops": 2.4e17}}
+                        if job["state"] == "finished"
+                        else {"compute": {"status": "none"}}
+                        if finished
+                        else {}
+                    ),
                     "issues": ["failed"] if job["state"] == "failed" else [],
                     "allows_sharing": not job.get("exclusive", True),
                     "_cards": job["gpus"],

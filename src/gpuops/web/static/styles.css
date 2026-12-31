@@ -1272,6 +1272,10 @@ main {
   grid-template-columns: 1.3fr 1.3fr 1fr 1fr;
 }
 
+.recap-metrics.has-compute { grid-template-columns: 1.3fr 1.3fr 1.75fr 1fr 1fr; }
+.recap-metrics.has-compute .recap-metric:nth-child(3) { font-variant-numeric: tabular-nums; }
+.recap-metrics.has-compute .recap-metric:nth-child(3) strong { font-size: clamp(20px, 2.35vw, 28px); }
+
 .recap-metric { padding: 14px 20px 16px; min-width: 0; }
 .recap-metric + .recap-metric { border-left: 1px solid var(--divider); }
 .recap-metric span { color: var(--muted); }
@@ -1445,6 +1449,11 @@ main {
 
 .usage-method summary { padding: 9px 20px; }
 .usage-method p { max-width: 76ch; padding: 0 20px 12px; }
+.usage-compute { padding: 4px 0 2px; margin-bottom: 12px; border-bottom: 1px solid var(--divider); }
+.usage-compute > div { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0 20px 10px; }
+.usage-compute strong { color: var(--text); font-weight: 600; }
+.usage-compute span { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.usage-compute p { max-width: 96ch; }
 .usage-table { max-height: 260px; overflow: auto; margin: 0 20px 16px; }
 .usage-table table { border-collapse: collapse; }
 .usage-table :is(th, td) { padding: 4px 28px 4px 0; text-align: right; font-weight: 400; }
@@ -1644,6 +1653,7 @@ details[open] > summary::before { transform: translate(0, -2px) rotate(45deg); }
 }
 
 @media (max-width: 1060px) {
+  .recap-metrics.has-compute .recap-metric { padding-inline: 14px; }
   .recap-usage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-chart { grid-column: 1 / -1; grid-row: auto; border-bottom: 1px solid var(--divider); }
   .usage-breakdown { border-left: 0; }
@@ -1806,9 +1816,13 @@ details[open] > summary::before { transform: translate(0, -2px) rotate(45deg); }
   .log-output,
   .detail-back { margin-inline: 16px; }
 
-  .recap-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .recap-metrics,
+  .recap-metrics.has-compute { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .recap-metric { padding: 12px 16px; }
   .recap-metric strong { font-size: 24px; }
+  .recap-metrics.has-compute .recap-metric:nth-child(3) { grid-column: 1 / -1; }
+  .recap-metrics.has-compute .recap-metric:nth-child(3) strong { font-size: 24px; }
+  .recap-metrics.has-compute .recap-metric:nth-child(4) { border-left: 0; }
   .recap-metric:nth-child(3) { border-left: 0; }
   .recap-metric:nth-child(n + 3) { border-top: 1px solid var(--divider); }
 
@@ -1823,6 +1837,8 @@ details[open] > summary::before { transform: translate(0, -2px) rotate(45deg); }
 
   .usage-method summary { padding-inline: 16px; }
   .usage-method p { padding-inline: 16px; }
+  .usage-compute > div { margin-inline: 16px; gap: 2px 14px; }
+  .usage-compute strong { width: 100%; }
   .usage-table { margin-inline: 16px; }
 
   .recap-note { grid-template-columns: minmax(0, 1fr); padding-inline: 16px; }
@@ -1851,6 +1867,8 @@ details[open] > summary::before { transform: translate(0, -2px) rotate(45deg); }
   .segmented-control { flex: 1 1 100%; }
   .segmented-control > :is(button, label) { flex: 1 1 0; }
   .segmented-control label span { min-width: 0; padding: 0 6px; }
+  #recap-since label { flex-basis: auto; }
+  #recap-since label span { padding-inline: 3px; }
 
   #recap-project { flex: 1 1 auto; max-width: none; }
   input[type="search"] { width: 100%; }

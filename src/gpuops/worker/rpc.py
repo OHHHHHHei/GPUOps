@@ -9,6 +9,7 @@ import shutil
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,13 @@ from gpuops.worker.console import filter_reports, read_console
 from gpuops.worker.explanations import add_observation, explain_job
 from gpuops.worker.failure import failure_hint
 from gpuops.worker.memory import memory_peaks
-from gpuops.worker.metrics import RETAINED_BYTES, batch_metrics, reports, saved_reports
+from gpuops.worker.metrics import (
+    RETAINED_BYTES,
+    batch_metrics,
+    recap_compute,
+    reports,
+    saved_reports,
+)
 from gpuops.worker.observation import observe_jobs
 from gpuops.worker.runtime import RuntimePaths, WorkerProcessStatus, inspect_worker
 from gpuops.worker.sampling import CachedGpuProbe
@@ -440,6 +447,8 @@ class WorkerRpc:
     ) -> builtins.list[RecapItem]:
         items = []
         records = []
+        probe = self.resource_probe
+        models = cache(probe.gpu_models) if isinstance(probe, CachedGpuProbe) else dict
         for run_id, summary in summaries.items():
             try:
                 record = self._get_job(run_id)
@@ -464,6 +473,7 @@ class WorkerRpc:
                 RecapItem(
                     summary=current,
                     details=details,
+                    compute=recap_compute(record, self.runs_directory, models),
                     queue_wait=None if summary_only else queue_wait(self.queue.root, record),
                     exit_code=record.exit_code,
                     console_incomplete=record.console_incomplete,
@@ -772,10 +782,15 @@ class WorkerRpc:
         # In-flight waits keep using the unchanged read-only watch schema.
         compatible_watch = (
             method == "watch"
-            and release in ("0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7")
-            and __version__ == "0.7.8"
+            and __version__ == "0.7.9"
             and isinstance(request.get("params"), dict)
-            and "metrics" not in request["params"]
+            and (
+                release == "0.7.8"
+                or (
+                    release in ("0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7")
+                    and "metrics" not in request["params"]
+                )
+            )
         )
         if release != __version__ and not compatible_watch:
             raise VersionMismatch(release_mismatch_message(release, __version__, self.server_id))

@@ -10,8 +10,9 @@ permissions; GPUOps does not sandbox untrusted code.
 Run `gpuops version --json` to inspect the installed release and interface names.
 GPUOps requires the same published release on the controller, server CLI,
 and running Worker. RPC requests carry `release`; a mismatch is rejected with
-`version_mismatch` without retrying an older interface. The 0.7.8 server also
-accepts `watch` from 0.7.3 through 0.7.7 to preserve in-flight waits. This exception is limited
+`version_mismatch` without retrying an older interface. The 0.7.9 server also
+accepts `watch` from 0.7.3 through 0.7.8 to preserve in-flight waits. Only
+0.7.8 and 0.7.9 clients can request metrics. This exception is limited
 to the unchanged read-only request. A rejected submission is
 not accepted. Check which side is older. Update an older client first.
 For an authorized server upgrade, run `gpuops deploy install --server ID --json`
@@ -135,7 +136,7 @@ printed as human-readable text on stderr.
 | `batch resume ID` | `batch_id`, `submissions[]` | Reconcile unresolved receipts and submit unattempted jobs. |
 | `batch note ID --summary TEXT [--needs-user]` | `batch_id`, `note_at`, `needs_user` | Replace the local conclusion and decision flag. |
 | `wait --batch ID` | `batch_id`, `jobs[]`, `skipped_indices`, `pending_run_ids` | Wait for the accepted members. |
-| `recap [--since 24h] [--project NAME] [--server ID] [--summary]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions and GPU hours. |
+| `recap [--since DURATION_OR_ALL] [--project NAME] [--server ID] [--summary]` | `from`, `to`, `totals`, `projects[]`, `partial`, `errors` | Recent activity, exceptions, conclusions, GPU hours and reported model FLOPs. |
 | `wait RUN_ID ...` | `ok`, `all_terminal`, `pending_run_ids`, `jobs[]` | Wait in this process for the requested jobs. |
 | `watch RUN_ID ...` or `watch --batch ID` | `ok`, `all_terminal`, `jobs[]` | Read selected states and allocations. Add `--until-change` for the next status change. |
 | `queue` | `ok`, `outcome`, `view: "active"`, `servers[]` with `server_id`, `online`, `jobs` | Active summaries only; a failed server carries its error rather than proving an empty queue. |
@@ -657,6 +658,39 @@ Project rows include `training_card_hours` when labeled training exists
 and `failed_job_gpu_hours` for positive failure cost. Undefined coverage is
 omitted. The same partial-result and exit rules apply. This excludes `--full`,
 `--limit` and `--offset`.
+
+### Reported model FLOPs
+
+Use `gpuops recap --since all --project NAME --summary --json` to cover
+all retained jobs in a project. The range starts at the first visible job
+creation. The default window remains 24 hours.
+
+`totals.compute` and `projects[].compute` are independent of CLI pagination
+and available in both normal and summary views. The Worker sends only a
+status and an optional count per eligible run. Recap never parses logs.
+
+- `flops` sums saved phase counters for jobs that started and finished.
+  A window includes exits at or after its start confirmed by each Worker
+  when it reads the records. This includes jobs that finish during the request.
+  Each run contributes its entire count once, including failed, cancelled,
+  retried and shared runs. A sum is `null` when no count is usable or
+  the result exceeds the numeric range.
+- `by_workload` and `by_status` break this sum down by job label and terminal
+  status. A training job can include evaluation. Values are operation counts
+  over all ranks.
+- `jobs` counts mutually exclusive categories. `reported` and `incomplete`
+  contribute to the sum. Check `incomplete` for gaps and ambiguous counters.
+  `none` has no usable reported work, `not_saved` has no usable saved summary,
+  and `implausible` covers invalid data or a known above-peak reading in any
+  phase. These last three categories contribute no count.
+- `coverage_percent` is the share of full-run job GPU hours belonging to
+  contributing jobs, among started jobs that ended in the window. It is null
+  when the denominator is zero. Overlapping jobs count separately. Even 100%
+  coverage cannot establish that every operation was reported exactly once.
+- `started_before_window` counts eligible runs crossing the left boundary.
+  `running_excluded` counts launched runs awaiting a terminal outcome.
+  GPU hours are clipped to the window, so dividing FLOPs by those hours
+  can misstate throughput. Check fleet `partial` separately from coverage.
 
 The Web response and `--full` include `top_failures` and `trend` at the root
 and on each project. They rank up to three failures with positive windowed

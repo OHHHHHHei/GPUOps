@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
-from math import ceil
+from math import ceil, fsum
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -19,6 +19,7 @@ from gpuops.models import WORKLOADS, JobStatus, parse_duration, utc_now
 from gpuops.watch import flag_reused_results
 
 Row = dict[str, Any]
+ALL_HISTORY = datetime.min.replace(tzinfo=timezone.utc)
 
 
 class RecapTransport(Protocol):
@@ -105,6 +106,14 @@ def _job_row(target: RemoteTarget, item: RecapItem, since: datetime, now: dateti
         gpu_seconds=seconds * len(summary.allocated_gpus),
         wait_seconds=wait,
     )
+    # The Worker can observe an exit after the controller started its query.
+    # Use that terminal snapshot, even if the two clocks disagree.
+    if started and summary.finished_at and since <= summary.finished_at:
+        row["compute"] = (
+            item.compute.model_dump(exclude_none=True) if item.compute else {"status": "not_saved"}
+        )
+        if started < since:
+            row["compute"]["started_before_window"] = True
     issues = []
     if summary.status == JobStatus.FAILED:
         issues.append("failed")
@@ -202,6 +211,55 @@ def _top_failures(rows: list[Row]) -> list[Row]:
     ]
 
 
+def _sum_flops(values: Iterable[float]) -> float | None:
+    try:
+        return fsum(values)
+    except OverflowError:
+        return None
+
+
+def _compute_account(rows: list[Row]) -> Row:
+    counts = dict.fromkeys(("reported", "incomplete", "none", "not_saved", "implausible"), 0)
+    by_workload: dict[str, list[float]] = defaultdict(list)
+    by_status: dict[str, list[float]] = defaultdict(list)
+    covered = total = 0.0
+    earlier = running = 0
+    for row in rows:
+        if not row.get("started_at"):
+            continue
+        if not row.get("finished_at"):
+            running += 1
+            continue
+        report = row.get("compute")
+        if not report:
+            continue
+        counts[report["status"]] += 1
+        duration = datetime.fromisoformat(row["finished_at"]) - datetime.fromisoformat(
+            row["started_at"]
+        )
+        # Coverage weights the whole job, even when it started before the window.
+        cost = max(0.0, duration.total_seconds()) * len(row["_cards"])
+        total += cost
+        if report.get("started_before_window"):
+            earlier += 1
+        if report["status"] in ("reported", "incomplete"):
+            covered += cost
+            workload = row.get("workload")
+            by_workload[workload if workload in WORKLOADS else "unlabeled"].append(report["flops"])
+            by_status[row["status"]].append(report["flops"])
+    return {
+        "flops": _sum_flops(v for group in by_status.values() for v in group)
+        if by_status
+        else None,
+        "coverage_percent": round(100 * covered / total, 2) if total else None,
+        "jobs": counts,
+        "started_before_window": earlier,
+        "running_excluded": running,
+        "by_workload": {key: _sum_flops(group) for key, group in by_workload.items()},
+        "by_status": {key: _sum_flops(group) for key, group in by_status.items()},
+    }
+
+
 def _account(rows: list[Row]) -> Row:
     by_status: Counter[str] = Counter()
     by_server: Counter[str] = Counter()
@@ -222,6 +280,7 @@ def _account(rows: list[Row]) -> Row:
     labeled = sum(row["gpu_seconds"] for row in rows if row.get("workload") in WORKLOADS)
     result: Row = {
         "count": len(rows),
+        "compute": _compute_account(rows),
         "by_workload": {
             key: {
                 "count": len(group),
@@ -312,6 +371,8 @@ def _notes(
 
 
 def window_start(now: datetime, since: str) -> datetime:
+    if since == "all":
+        return ALL_HISTORY
     try:
         return now - parse_duration(since)
     except OverflowError as error:
@@ -366,6 +427,10 @@ def project_view(
     *,
     include_charts: bool = True,
 ) -> Row:
+    if start == ALL_HISTORY:
+        # An empty period before the first recorded job should not flatten the chart.
+        start = min((datetime.fromisoformat(row["created_at"]) for row in rows), default=now)
+
     def charts(group: list[Row]) -> Row:
         if not include_charts:
             return {}

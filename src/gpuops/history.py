@@ -6,7 +6,7 @@ import base64
 import binascii
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -15,11 +15,19 @@ from gpuops.models import JobSummary, StrictModel
 HistoryKey = tuple[datetime, str, str]
 
 
+class RecapCompute(StrictModel):
+    """One whole-run model FLOP count, without per-phase measurements."""
+
+    status: Literal["reported", "incomplete", "none", "not_saved", "implausible"]
+    flops: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
 class RecapItem(StrictModel):
     """The selected fields for one run, without its executable or environment."""
 
     summary: JobSummary
     details: dict[str, str] = Field(default_factory=dict)
+    compute: RecapCompute | None = None
     queue_wait: dict[str, Any] | None = None
     exit_code: int | None = None
     console_incomplete: bool = False
